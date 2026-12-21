@@ -14,36 +14,43 @@ import {
 } from "@narrative-maestro/shared";
 import type { Page } from "playwright-core";
 import { z } from "zod";
-import { meta } from "../maestro/results.ts";
+import { meta, readResult, type Action } from "../maestro/results.ts";
 import { sendFrame } from "../maestro/transport.ts";
 import { button } from "./chapter-fixture.ts";
 import { api, open } from "./cli-browser.ts";
 
-async function pending(assistant: CliAssistant) {
+export async function pending(assistant: CliAssistant) {
   const key = randomBytes(32);
   const pair_code = createHash("sha256").update("nm-pair-v2", "ascii").update(key).digest("base64url");
   const session_id = createUuidV7();
-  const send = <T>(op: string, payload: object, schema: z.ZodType<T>) =>
+  const frame = <T>(op: string, payload: object, schema: z.ZodType<T>) =>
     sendFrame(
       {
         body: JSON.stringify({ v: 2, session_id, proof: key.toString("base64url"), op, payload }),
         port: Number(new URL(api).port),
         signal: AbortSignal.timeout(15000),
-        success: op === "pair.begin" ? 201 : 200,
+        success: ["pair.begin", "director.chat", "director.reply", "submit"].includes(op) ? 201 : 200,
         limit: 65536
       },
-      z.strictObject({ data: schema, meta })
+      schema
     );
-  const result = await send(
+  const result = await frame(
     "pair.begin",
     { assistant, entry_id: createUuidV7(), mode: "foreground", pair_code },
-    CliPairPendingSchema
+    z.strictObject({ data: CliPairPendingSchema, meta })
   );
   assert.ok(
     "data" in result && result.data.session_id === session_id && result.data.pair_code === pair_code,
     "登记失败"
   );
-  return { code: pair_code, status: () => send("status", {}, CliSessionStatusSchema) };
+  return {
+    code: pair_code,
+    status: () => frame("status", {}, z.strictObject({ data: CliSessionStatusSchema, meta })),
+    send: (cmd: Action) => {
+      const { op, ...payload } = cmd;
+      return readResult(cmd, 2, (schema) => frame(op, payload, schema));
+    }
+  };
 }
 
 export async function verifyRegistration(page: Page, projectId: string, title: string) {

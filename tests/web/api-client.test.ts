@@ -241,8 +241,16 @@ describe("requestJson", () => {
   });
 
   it("只有授权列表的新版读取携带协议头，预览、写入和通用查询禁止混用", async () => {
-    const { calls } = stubFetch(() => successEnvelope({ value: "ok" }));
     const grants = "/api/v1/projects/" + PROJECT_ID + "/cli-grants";
+    const { calls } = stubFetch((call) =>
+      call.input === grants + "?limit=20"
+        ? Response.json({
+            data: { value: "ok" },
+            meta: { request_id: REQUEST_ID, trace_id: TRACE_ID, active_grant_id: null },
+            page: { limit: 20, cursor: null, next_cursor: null, has_more: false }
+          })
+        : successEnvelope({ value: "ok" })
+    );
     const send = (path: string, method: "GET" | "POST" = "GET") =>
       requestJson(
         defineEndpoint({

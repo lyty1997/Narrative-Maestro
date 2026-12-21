@@ -32,7 +32,7 @@ function key(id = createUuidV7()) {
   return "cli.contribution.create:" + id;
 }
 const text = "🌒\r\n第一行\n  留下两格  ";
-async function pair(a: CliAuthor, allow: CliKind[] = kinds, withChapter = true, p = pairing()) {
+async function pair(a: CliAuthor, allow: CliKind[] = kinds, withChapter = true, p = pairing(), revision = 2) {
   const created = await f.web(
     a,
     a.grants,
@@ -40,7 +40,7 @@ async function pair(a: CliAuthor, allow: CliKind[] = kinds, withChapter = true, 
       pair_code: p.code,
       question: "请试写一段。",
       allow,
-      materials: withChapter ? [{ kind: "draft", id: a.chapter, revision: 2 }] : [],
+      materials: withChapter ? [{ kind: "draft", id: a.chapter, revision }] : [],
       ...(withChapter ? { chapter_id: a.chapter } : {})
     },
     "cli.grant.create:" + createUuidV7()
@@ -251,7 +251,6 @@ describe("#406 外部助手交回与回执", () => {
     const a = await f.author(),
       b = await f.author();
     const p = await pair(a),
-      second = await pair(a),
       other = await pair(b);
     const op = createUuidV7(),
       get = "receipts/" + op;
@@ -263,11 +262,12 @@ describe("#406 外部助手交回与回执", () => {
       cache: "no-store",
       body: { data: receipt }
     });
-    for (const target of [second, other]) {
+    const inaccessible = async (target: typeof p) => {
       const denied = await f.cli(target.secret, get);
       expect(denied).toMatchObject({ status: 404, body: { error_code: "cli.resource_not_found" } });
       expect(JSON.stringify(denied)).not.toContain(receipt.contribution_id);
-    }
+    };
+    await inaccessible(other);
     const independent = await f.cli(other.secret, path, { ...other.body, kind: "review_note" }, key(op));
     expect(independent.status).toBe(201);
     expect(await f.cli(other.secret, get)).toMatchObject({
@@ -288,6 +288,7 @@ describe("#406 外部助手交回与回执", () => {
       });
     }
     expect((await p.revoke()).status).toBe(200);
+    await inaccessible(await pair(a, kinds, true, pairing(), 3));
     await f.logout(b.token);
     for (const target of [p, other]) {
       expect(await f.cli(target.secret, get)).toMatchObject({
@@ -405,10 +406,9 @@ describe("#406 外部助手交回与回执", () => {
 
   it("先验原授权、只读范围和入站限制，再处理提交。身份、来源与正式决定均不可指定", async () => {
     const a = await f.author(),
-      p = await pair(a),
       other = await pair(a, [], false),
       op = key();
-    const tooBig = { ...p.body, text: "x".repeat(4 * 1024 * 1024) };
+    const tooBig = { ...other.body, text: "x".repeat(4 * 1024 * 1024) };
     expect(await f.cli(pairing().secret, path, tooBig, op)).toMatchObject({
       status: 401,
       body: { error_code: "cli.grant_invalid" }
@@ -417,7 +417,9 @@ describe("#406 外部助手交回与回执", () => {
       status: 403,
       body: { error_code: "cli.scope_denied" }
     });
-    expect(await f.cli(p.secret, path, tooBig, op)).toMatchObject({
+    expect((await other.revoke()).status).toBe(200);
+    const p = await pair(a);
+    expect(await f.cli(p.secret, path, { ...tooBig, basis_id: p.basis_id }, op)).toMatchObject({
       status: 413,
       body: { error_code: "request.body_too_large" }
     });
@@ -460,30 +462,10 @@ describe("#406 外部助手交回与回执", () => {
   });
   it("已有回执不会随换稿被改写。另一次授权同号、越权和撤权后的原键不能取走结果", async () => {
     const a = await f.author(),
-      p = await pair(a),
-      p2 = await pair(a),
-      scope = await pair(a, ["discussion"], false);
+      p = await pair(a);
     const op = key();
     const first = await f.cli(p.secret, path, p.body, op);
     expect(first.status).toBe(201);
-    expect(await f.cli(p2.secret, path, p2.body, op)).toMatchObject({
-      status: 409,
-      body: { error_code: "request.idempotency_conflict" }
-    });
-    expect(await f.cli(p.secret, path, p2.body, key())).toMatchObject({
-      status: 409,
-      body: { error_code: "cli.basis_changed" }
-    });
-    for (const kind of ["draft", "review_note"]) {
-      expect(await f.cli(scope.secret, path, { ...scope.body, kind }, key())).toMatchObject({
-        status: 403,
-        body: { error_code: "cli.scope_denied" }
-      });
-    }
-    expect(await f.cli(scope.secret, path, { ...scope.body, kind: "discussion" }, key())).toMatchObject({
-      status: 201,
-      body: { data: { chapter_id: null } }
-    });
     await f.admin`UPDATE chapters SET draft_content_temp='新稿',draft_revision=3 WHERE id=${a.chapter}`;
     expect(await f.cli(p.secret, path, p.body, key())).toMatchObject({
       status: 409,
@@ -497,6 +479,27 @@ describe("#406 外部助手交回与回执", () => {
     expect(await f.cli(p.secret, path, p.body, op)).toMatchObject({
       status: 401,
       body: { error_code: "cli.grant_invalid" }
+    });
+    const p2 = await pair(a, kinds, true, pairing(), 3);
+    expect(await f.cli(p2.secret, path, p2.body, op)).toMatchObject({
+      status: 409,
+      body: { error_code: "request.idempotency_conflict" }
+    });
+    expect(await f.cli(p2.secret, path, p.body, key())).toMatchObject({
+      status: 409,
+      body: { error_code: "cli.basis_changed" }
+    });
+    expect((await p2.revoke()).status).toBe(200);
+    const scope = await pair(a, ["discussion"], false);
+    for (const kind of ["draft", "review_note"]) {
+      expect(await f.cli(scope.secret, path, { ...scope.body, kind }, key())).toMatchObject({
+        status: 403,
+        body: { error_code: "cli.scope_denied" }
+      });
+    }
+    expect(await f.cli(scope.secret, path, { ...scope.body, kind: "discussion" }, key())).toMatchObject({
+      status: 201,
+      body: { data: { chapter_id: null } }
     });
     const rows =
       await f.admin`SELECT grant_id,body FROM cli_contributions WHERE project_id=${a.project} ORDER BY created_at`;
@@ -551,7 +554,6 @@ describe("#406 外部助手交回与回执", () => {
     const a = await f.author(),
       other = await f.author(),
       p = await pair(a),
-      second = await pair(a),
       op = key();
     const results = await Promise.all(Array.from({ length: 4 }, () => f.cli(p.secret, path, p.body, op)));
     expect(results.some((r) => r.status === 201)).toBe(true);
@@ -568,6 +570,8 @@ describe("#406 外部助手交回与回执", () => {
       await tx`SELECT set_config('app.tenant_id',${other.tenantId},true),set_config('app.user_id',${other.userId},true)`;
       expect(await tx`SELECT id FROM cli_contributions WHERE grant_id=${p.grant_id}`).toHaveLength(0);
     });
+    expect((await p.revoke()).status).toBe(200);
+    const second = await pair(a);
     await expect(f.admin`INSERT INTO cli_contributions(id,tenant_id,user_id,project_id,grant_id,basis_id,operation_id,kind,body,source)
    VALUES(${createUuidV7()},${a.tenantId},${a.userId},${a.project},${p.grant_id},${second.basis_id},${createUuidV7()},'draft','样本','external_cli')`).rejects.toMatchObject(
       { code: "23503" }

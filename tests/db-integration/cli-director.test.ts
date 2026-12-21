@@ -36,12 +36,13 @@ async function author() {
   await f.admin`INSERT INTO conversations(id,tenant_id,project_id) VALUES(${uuid()},${a.tenantId},${a.project})`;
   return a;
 }
-async function grant(a: CliAuthor, code: string, enable = true) {
+async function grant(a: CliAuthor, code: string, enable = true, expectedGrantId?: string) {
   const issued = await f.web(
     a,
     a.grants,
     {
       pair_code: code,
+      ...(expectedGrantId && { expected_grant_id: expectedGrantId }),
       allow: ["discussion"],
       question: "先核对原稿，不自动发送",
       materials: [{ kind: "draft", id: a.chapter, revision: 2 }],
@@ -286,9 +287,10 @@ it("同版双问和双答只提交一对，旧轮失效，另一授权只能重�
   const a = await author(),
     p = pairing(),
     other = pairing();
-  const g = await grant(a, p.code),
-    h = await grant(a, other.code);
+  const h = await grant(a, other.code);
   const pending = readTurn(await question(other.secret, ask(h.basis_id)));
+  const g = await grant(a, p.code, true, h.grant_id);
+  expect((await answer(p.secret, pending, reply(g.basis_id))).status).toBe(404);
   const requests = await Promise.all([
     question(p.secret, ask(g.basis_id)),
     question(p.secret, ask(g.basis_id))
@@ -300,7 +302,7 @@ it("同版双问和双答只提交一对，旧轮失效，另一授权只能重�
   const selected = requests.find((r) => r.status === 201);
   if (!selected) throw new Error("提问失败");
   const t = readTurn(selected);
-  expect((await answer(other.secret, t, reply(h.basis_id))).status).toBe(404);
+  expect((await answer(other.secret, t, reply(h.basis_id))).status).toBe(401);
   const replies = await Promise.all([
     answer(p.secret, t, reply(g.basis_id)),
     answer(p.secret, t, reply(g.basis_id, 0, "天亮时。"))
@@ -310,9 +312,12 @@ it("同版双问和双答只提交一对，旧轮失效，另一授权只能重�
     error_code: "director.turn_superseded"
   });
   expect((await answer(other.secret, pending, reply(h.basis_id))).body).toMatchObject({
-    error_code: "director.turn_superseded"
+    error_code: "cli.grant_invalid"
   });
-  expect((await question(other.secret, ask(h.basis_id, 2))).status).toBe(201);
+  const fresh = pairing();
+  const next = await grant(a, fresh.code, true, g.grant_id);
+  expect((await answer(fresh.secret, t, reply(next.basis_id, 2))).status).toBe(404);
+  expect((await question(fresh.secret, ask(next.basis_id, 2))).status).toBe(201);
   await verify(a, 2);
 });
 
@@ -320,9 +325,9 @@ it("未勾选时关闭，换稿和撤权后拒绝原轮与原回执", async () =
   const a = await author(),
     p = pairing(),
     q = pairing();
-  const g = await grant(a, p.code),
-    h = await grant(a, q.code, false);
+  const h = await grant(a, q.code, false);
   expect((await question(q.secret, ask(h.basis_id))).status).toBe(403);
+  const g = await grant(a, p.code, true, h.grant_id);
   const id = uuid(),
     t = readTurn(await question(p.secret, ask(g.basis_id), id));
   await f.admin`UPDATE chapters SET draft_revision=3 WHERE id=${a.chapter}`;

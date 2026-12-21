@@ -44,7 +44,7 @@ async function book() {
    VALUES(${createUuidV7()},${a.tenantId},${a.project},${a.chapter},${ref},'author',${a.userId})`;
   return a;
 }
-function access(a: CliAuthor, code: string, allow: CliKind[] = selected) {
+function access(a: CliAuthor, code: string, allow: CliKind[] = selected, revision = 2) {
   return {
     pair_code: code,
     question: "从另一种结局看，有哪处需要照应？",
@@ -52,12 +52,17 @@ function access(a: CliAuthor, code: string, allow: CliKind[] = selected) {
     allow,
     materials: [
       { kind: "chapter", id: a.chapter, revision: 1 },
-      { kind: "draft", id: a.chapter, revision: 2 }
+      { kind: "draft", id: a.chapter, revision }
     ]
   };
 }
-async function grant(a: CliAuthor, code: string, allow?: CliKind[]) {
-  const response = await f.web(a, a.grants, access(a, code, allow), "cli.grant.create:" + createUuidV7());
+async function grant(a: CliAuthor, code: string, allow?: CliKind[], revision = 2) {
+  const response = await f.web(
+    a,
+    a.grants,
+    access(a, code, allow, revision),
+    "cli.grant.create:" + createUuidV7()
+  );
   expect(response.status).toBe(201);
   return z.object({ data: CliGrantSchema }).parse(response.body).data;
 }
@@ -96,8 +101,6 @@ describe("#406 同一授权下交稿、查回与版本变更", () => {
     const operation_id = createUuidV7();
     await withTerminal(f.origin, async ({ code, send }) => {
       const g = await grant(a, code);
-      const other = pairing(),
-        another = await grant(a, other.code);
       const basis_id = g.basis_id;
       const context = CliContextSchema.parse(await send({ op: "context" }));
       expect(context.basis_id).toBe(basis_id);
@@ -160,6 +163,9 @@ describe("#406 同一授权下交稿、查回与版本变更", () => {
       const fresh = createUuidV7();
       expect(await send({ ...submit, operation_id: fresh })).toEqual({ error_code: "cli.basis_changed" });
       expect(await send({ ...check, operation_id: fresh })).toEqual({ error_code: "cli.resource_not_found" });
+      expect((await revoke(a, g.grant_id)).status).toBe(200);
+      const other = pairing(),
+        another = await grant(a, other.code, selected, 3);
       expect(
         await f.cli(
           other.secret,
@@ -169,7 +175,6 @@ describe("#406 同一授权下交稿、查回与版本变更", () => {
         )
       ).toMatchObject({ status: 409, body: { error_code: "request.idempotency_conflict" } });
       expect((await f.cli(other.secret, "receipts/" + operation_id)).status).toBe(404);
-      expect((await revoke(a, g.grant_id)).status).toBe(200);
       for (const cmd of [submit, check]) expect(await send(cmd)).toEqual({ error_code: "cli.grant_invalid" });
       expect(await state(a)).toEqual(changed);
       const rows = await f.admin<
@@ -218,6 +223,7 @@ describe("#406 同一授权下交稿、查回与版本变更", () => {
       )
     ).toMatchObject({ status: 400, body: { error_code: "request.validation_failed" } });
     expect((await f.cli(unselected.secret)).status).toBe(401);
+    expect((await revoke(a, g.grant_id)).status).toBe(200);
     const requested = pairing(),
       target = await grant(a, requested.code);
     for (const kind of ["review.user_decided", "review.report_created"])
@@ -227,6 +233,7 @@ describe("#406 同一授权下交稿、查回与版本变更", () => {
     }
     expect(await f.admin`SELECT id FROM cli_contributions WHERE project_id=${a.project}`).toHaveLength(0);
     expect(await state(a)).toEqual(base);
+    expect((await revoke(a, target.grant_id)).status).toBe(200);
     await withTerminal(f.origin, async ({ code, send }) => {
       const race = await grant(a, code);
       const operation_id = createUuidV7();

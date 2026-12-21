@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { roles } from "./test-roles.ts";
-import { openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
+import { revokeSingle, openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
 
 let f: CliFixture;
 beforeAll(async () => {
@@ -215,6 +215,10 @@ describe("#512 授权书目", () => {
     const dual = await Promise.all([single(a, p.code), f.web(b, web, same, create())]);
     expect(dual.map((r) => r.status).sort()).toEqual([201, 409]);
     expect(dual.find((r) => r.status === 409)?.body).toMatchObject({ error_code: "cli.pair_used" });
+    if (dual[0].status === 201) {
+      const { data } = z.object({ data: z.object({ grant_id: z.uuid() }) }).parse(dual[0].body);
+      await revokeSingle(f, a, data.grant_id);
+    }
     const singleCode = pairing();
     expect((await single(a, singleCode.code)).status).toBe(201);
     expect(

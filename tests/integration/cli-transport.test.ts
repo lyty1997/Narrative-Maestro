@@ -79,6 +79,7 @@ const cliService: NonNullable<AppDeps["cliService"]> = {
   contribution: () => Promise.reject(new Error("意外查看详情")),
   create: () => Promise.reject(new Error("unexpected create")),
   list: () => Promise.reject(new Error("unexpected list")),
+  detail: () => Promise.reject(new Error("旧 CLI 不应查看网页授权")),
   revoke: () => Promise.reject(new Error("unexpected revoke"))
 };
 const valkeyClient: NonNullable<AppDeps["valkeyClient"]> = {

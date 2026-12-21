@@ -4,7 +4,7 @@
  * 文件摘要：按摘要引导 CLI 身份，租户事务内锁定授权、检查原登录并保存一次性配对。
  */
 
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
   CliAllowSchema,
@@ -21,6 +21,7 @@ import { cliGrants as grants, cliContributions as contributions, projects } from
 import { DomainError } from "../../errors.ts";
 import type {
   CliGrantInsert,
+  CliGrantPage,
   CliGrantRecord,
   CliRepository,
   CliContributionInput,
@@ -36,7 +37,7 @@ import { isInsufficientPrivilege, isUniqueViolation } from "./errors.ts";
 import {
   tenantId,
   userId,
-  preparePair,
+  prepareHandoff,
   grantBinding,
   sessionFields,
   pairConflict,
@@ -134,14 +135,15 @@ export class PgCliRepository implements CliRepository {
     this.director = new PgCliDirectorRepository(tx);
     this.history = new PgCliHistoryRepository(tx);
   }
-  private query() {
+  private query(list?: { range: SQL | undefined }) {
     return this.tx
       .select({
         record: grants,
         time: cursorTime(grants.createdAt),
         title: projects.title,
         binding: grantBinding(grants),
-        state: grantState(grants)
+        state: list ? sql<string>`public.cli_list_state(${grants.id})` : grantState(grants),
+        inRange: list?.range ? sql<boolean>`${list.range}` : sql<boolean>`true`
       })
       .from(grants)
       .innerJoin(
@@ -168,7 +170,7 @@ export class PgCliRepository implements CliRepository {
     return z.boolean().parse(row?.["updated"]);
   }
   async insert(input: CliGrantInsert): Promise<void> {
-    await preparePair(this.tx, input);
+    await prepareHandoff(this.tx, input);
     const fields = await sessionFields(this.tx, input.sessionDigest);
     const [created] = await this.tx
       .insert(grants)
@@ -196,7 +198,7 @@ export class PgCliRepository implements CliRepository {
     return this.tx
       .select({ id: grants.id, projectId: grants.projectId })
       .from(grants)
-      .where(and(owner, eq(grants.pairCode, pairCode), isNull(grants.revokedAt)));
+      .where(and(owner, eq(grants.pairCode, pairCode), isNull(grants.revokedAt), isNull(grants.retiredAt)));
   }
   async findByCode(pairCode: string) {
     const [ref] = await this.byCode(pairCode);
@@ -213,14 +215,22 @@ export class PgCliRepository implements CliRepository {
     const [row] = await this.query().where(and(owner, eq(grants.projectId, projectId), eq(grants.id, id)));
     return row ? mapGrant(row) : null;
   }
-  async list(projectId: string, input: PageQuery): Promise<Page<CliGrantRecord>> {
+  async list(projectId: string, input: PageQuery): Promise<CliGrantPage> {
     const cursor = input.cursor === undefined ? null : decodeAndParseCursor(input.cursor, GrantCursor);
     if (cursor && cursor.project !== projectId) throw new DomainError("request.invalid_cursor");
-    const rows = await this.query()
-      .where(and(owner, eq(grants.projectId, projectId), before(grants, cursor)))
+    // 在同一快照内多取至多一行，页外记录只用于确认交接，不参与本页游标。
+    const range = before(grants, cursor);
+    const book = and(owner, eq(grants.projectId, projectId));
+    const ids = this.tx
+      .select({ id: grants.id })
+      .from(grants)
+      .where(and(book, range))
       .orderBy(desc(grants.createdAt), desc(grants.id))
       .limit(input.limit + 1);
-    const page = toPage(rows, input.limit, (row) =>
+    const rows = await this.query({ range })
+      .where(and(book, or(inArray(grants.id, ids), and(isNull(grants.revokedAt), isNull(grants.retiredAt)))))
+      .orderBy(desc(grants.createdAt), desc(grants.id));
+    const page = toPage(rows.filter((r) => r.inRange).slice(0, input.limit + 1), input.limit, (row) =>
       encodeCursor({
         v: 1,
         list: "grants",
@@ -230,13 +240,22 @@ export class PgCliRepository implements CliRepository {
         id: row.record.id
       })
     );
-    return { ...page, items: page.items.map(mapGrant) };
+    const activeGrantId = rows.find((row) => row.state === "active")?.record.id ?? null;
+    return { ...page, items: page.items.map(mapGrant), activeGrantId };
   }
   async revoke(projectId: string, id: string): Promise<void> {
     await this.tx
       .update(grants)
       .set({ revokedAt: sql`clock_timestamp()` })
-      .where(and(owner, eq(grants.projectId, projectId), eq(grants.id, id), isNull(grants.revokedAt)));
+      .where(
+        and(
+          owner,
+          eq(grants.projectId, projectId),
+          eq(grants.id, id),
+          isNull(grants.revokedAt),
+          isNull(grants.retiredAt)
+        )
+      );
   }
   async receipt(grant: CliGrantRecord, operationId: string): Promise<CliReceiptRecord | null> {
     // 只读同一授权已落库的回执字段。原章来自不可修改的授权，查询不取正文。

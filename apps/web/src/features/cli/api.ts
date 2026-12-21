@@ -44,6 +44,13 @@ const remove = defineEndpoint({
   policy: writePolicy
 });
 const limit = 20;
+const detail = defineEndpoint({
+  method: "GET",
+  requestSchema: z.strictObject({ projectId: UuidSchema, id: UuidSchema }),
+  path: ({ projectId, id }) => grantPath(projectId) + "/" + encodeURIComponent(id),
+  responseSchema: CliBoundGrantSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 2 }
+});
 const list = defineEndpoint({
   method: "GET",
   requestSchema: z.strictObject({ projectId: UuidSchema, cursor: z.string().min(1).nullable() }),
@@ -65,6 +72,7 @@ export async function createGrant(
   operation: CliMutation
 ): Promise<CliGrant> {
   const snapshot = CliGrantRequestSchema.parse(body);
+  if (snapshot.expected_grant_id === undefined) throw new Error("请先核对当前助手");
   const { data } = await requestJson(create, { input: { projectId, body: snapshot }, ...operation });
   if (
     data.project_id !== projectId ||
@@ -88,15 +96,44 @@ export async function grantPage(
   projectId: string,
   cursor: string | null,
   context: RequestContext
-): Promise<{ items: CliBoundGrant[]; next: string | null }> {
-  const { data, page } = await requestJson(list, { input: { projectId, cursor }, context });
+): Promise<{ items: CliBoundGrant[]; next: string | null; activeId: string | null }> {
+  const { data, page, meta } = await requestJson(list, { input: { projectId, cursor }, context });
   const checked = validateCursorPageMeta(
     page,
     { limit, ...(cursor === null ? {} : { cursor }) },
     data.length
   );
-  if (data.some((grant) => grant.project_id !== projectId)) throw new Error("授权列表与作品不符");
-  return { items: data, next: checked.next_cursor };
+  const activeId = meta.active_grant_id;
+  if (
+    activeId === undefined ||
+    new Set(data.map((g) => g.grant_id)).size !== data.length ||
+    (cursor === null &&
+      !checked.has_more &&
+      activeId !== null &&
+      !data.some((g) => g.grant_id === activeId)) ||
+    data.some(
+      (grant) =>
+        grant.project_id !== projectId || (grant.state === "active") !== (grant.grant_id === activeId)
+    )
+  )
+    throw new Error("授权列表与作品或当前授权不符");
+  return { items: data, next: checked.next_cursor, activeId };
+}
+
+// 首屏内没有活动行并不代表当前没有助手。页外记录必须仍属于这本书和原指针。
+export async function grantOverview(projectId: string, context: RequestContext) {
+  const page = await grantPage(projectId, null, context);
+  const { items, activeId } = page;
+  const active = items.find((g) => g.grant_id === activeId) ?? null;
+  if (activeId === null || active) return { ...page, active };
+  context.signal?.throwIfAborted();
+  const { data } = await requestJson(detail, { input: { projectId, id: activeId }, context });
+  if (data.project_id !== projectId || data.grant_id !== activeId || data.state !== "active")
+    throw new Error("授权已变化，请重新核对");
+  return { ...page, items: [data, ...items], active: data };
+}
+export async function activeGrant(projectId: string, context: RequestContext): Promise<CliBoundGrant | null> {
+  return (await grantOverview(projectId, context)).active;
 }
 
 const ask = defineEndpoint({

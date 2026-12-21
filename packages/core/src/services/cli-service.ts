@@ -17,6 +17,7 @@ import type {
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type {
   CliGrantInput,
+  CliGrantPage,
   CliListedGrantRecord,
   CliTurnReceiptRecord,
   CliCatalogRecord,
@@ -76,7 +77,8 @@ export interface CliService {
     grant: CliGrantInput,
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
-  list(ctx: TenantContext, projectId: string, query: PageQuery): Promise<Page<CliListedGrantRecord>>;
+  list(ctx: TenantContext, projectId: string, query: PageQuery): Promise<CliGrantPage<CliListedGrantRecord>>;
+  detail(ctx: TenantContext, projectId: string, id: string): Promise<CliListedGrantRecord>;
   revoke(
     ctx: TenantContext,
     projectId: string,
@@ -113,9 +115,23 @@ export interface CliServiceDeps {
   readonly contentSafetyService: ContentSafetyService;
   readonly toReceiptSnapshot: (receipt: CliReceiptRecord) => unknown;
 }
-async function checkProject(tx: TenantDb, projectId: string): Promise<void> {
-  if (!(await tx.projects.lockActiveProjectById(projectId, "share")))
+async function checkProject(
+  tx: TenantDb,
+  projectId: string,
+  mode: "share" | "update" = "share"
+): Promise<void> {
+  if (!(await tx.projects.lockActiveProjectById(projectId, mode)))
     throw new DomainError("cli.resource_not_found");
+}
+
+async function withPending(tx: TenantDb, grants: readonly CliGrantRecord[]): Promise<CliListedGrantRecord[]> {
+  const turns = await tx.cli.director.latest(
+    grants.filter((g) => g.directorChat && g.state === "active").map((g) => g.id)
+  );
+  return grants.map((g) => {
+    const pendingTurn = turns.get(g.id);
+    return pendingTurn ? { ...g, pendingTurn } : g;
+  });
 }
 
 export function createCliService(deps: CliServiceDeps): CliService {
@@ -163,7 +179,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
           toSnapshot: deps.toGrantSnapshot
         },
         async (tx) => {
-          await checkProject(tx, grant.projectId);
+          await checkProject(tx, grant.projectId, "update");
           const { target } = await lockCliBasis(tx, grant);
           await tx.cli.history.checkSelection(grant.projectId, grant.historyMessageIds ?? []);
           const id = createUuidV7();
@@ -178,14 +194,15 @@ export function createCliService(deps: CliServiceDeps): CliService {
       return deps.withTenantTransaction(ctx, async (tx) => {
         await checkProject(tx, projectId);
         const page = await tx.cli.list(projectId, query);
-        const turns = await tx.cli.director.latest(
-          page.items.filter((g) => g.directorChat && g.state === "active").map((g) => g.id)
-        );
-        const items = page.items.map((g) => {
-          const pendingTurn = turns.get(g.id);
-          return pendingTurn ? { ...g, pendingTurn } : g;
-        });
-        return { ...page, items };
+        return { ...page, items: await withPending(tx, page.items) };
+      });
+    },
+    detail(ctx, projectId, id) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        await checkProject(tx, projectId);
+        const [item] = await withPending(tx, [await readGrant(tx, projectId, id)]);
+        if (!item) throw new DomainError("cli.resource_not_found");
+        return item;
       });
     },
     revoke(ctx, projectId, id, opts) {

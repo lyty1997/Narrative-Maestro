@@ -708,4 +708,56 @@ grep -Fq 'cannot discard CLI devices or pair sessions' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessions")" "1" "0042 申请仍在"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_codes")" "3" "0042 保留两份旧码和一份新码"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_codes c JOIN cli_pair_sessions p ON (p.id,p.pair_code)=(c.session_id,c.pair_code) WHERE c.consumed_at IS NULL")" "1" "0042 新申请仅预留"
-echo "✓ 旧库升级、回退保护及 0020–0042 升级通过"
+echo "▶ #542 旧库多份有效授权不得代选，明示撤回后保留过期、结束与禁用历史"
+link_migrations 43 43
+handoff_down="$TEST_ROOT/packages/core/migrations/0043_cli_single_grant.down.sql"
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO sessions(session_token,user_id,expires)
+  SELECT 'temporary-test-login',user_id,now()+interval '2 hours' FROM cli_grants;
+INSERT INTO cli_grants(id,tenant_id,user_id,project_id,pair_code,session_digest,basis_id,
+  question,materials,allowed,created_at,expires_at)
+  SELECT gen_random_uuid(),g.tenant_id,g.user_id,g.project_id,repeat(mark,42)||'A',
+    encode(sha256(convert_to(CASE WHEN mark='S' THEN 'ended' ELSE 'temporary-test-login' END,'UTF8')),'hex'),
+    gen_random_uuid(),'migration-private-question','[]','{}',now(),now()+interval '30 minutes'
+  FROM cli_grants g CROSS JOIN (VALUES ('J'),('K'),('S')) labels(mark);
+-- 旧申请已消费，后来设备被移除。不能把仍在原时限内的记录当成第三份有效授权。
+DO $retired$
+DECLARE device uuid:=gen_random_uuid(); ref uuid:='00000000-0000-7000-8000-000000000002';
+BEGIN
+  INSERT INTO cli_devices(id,display_name,ssh_key_fingerprint) VALUES(device,'书房','migration-test');
+  PERFORM public.cli_begin_pair(ref,device,gen_random_uuid(),'codex','independent',
+      repeat('W',42)||'A',repeat('F',42)||'A');
+  INSERT INTO cli_grants(id,tenant_id,user_id,project_id,pair_session_id,pair_code,session_digest,basis_id,
+    question,materials,allowed,created_at,expires_at)
+    SELECT gen_random_uuid(),tenant_id,user_id,project_id,ref,repeat('W',42)||'A',session_digest,gen_random_uuid(),
+      'migration-private-question','[]','{}',now(),now()+interval '30 minutes' FROM cli_grants WHERE pair_code=repeat('J',42)||'A';
+  UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=device;
+END
+$retired$;
+SQL
+before_handoff="$(psql_db "$TEST_DB" -tAX <<< "$old_grants")"
+if output="$(cd "$TEST_ROOT" && bash scripts/db-migrate.sh 2>&1)"; then
+  echo "✗ 0043 不应在多份有效授权间代选" >&2
+  exit 1
+fi
+grep -Fq 'CLI handoff blocked: 1 books have multiple active grants' <<< "$output"
+if grep -Eq 'migration-private-question|temporary-test-login|00000000-0000-7000|JJJJJJJJ' <<< "$output"; then
+  echo "✗ 0043 迁移诊断不应携带原件或身份" >&2
+  exit 1
+fi
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_grants")" "$before_handoff" "0043 失败后授权不变"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations WHERE version='0043_cli_single_grant'")" "0" "0043 失败不登记"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM pg_attribute WHERE attrelid='cli_grants'::regclass AND attname='retired_at' AND NOT attisdropped")" "0" "0043 失败不留归档列"
+psql_db "$TEST_DB" <<< "UPDATE cli_grants SET revoked_at=clock_timestamp() WHERE pair_code=repeat('J',42)||'A'"
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT string_agg(left(pair_code,1),',' ORDER BY pair_code) FROM cli_grants WHERE retired_at IS NOT NULL AND revoked_at IS NULL")" "A,S,W" "0043 只归档过期、登录结束和已禁用授权"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT left(pair_code,1) FROM cli_grants WHERE retired_at IS NULL AND revoked_at IS NULL")" "K" "0043 保留本人留下的有效授权"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_codes")" "7" "0043 保留新旧配对记录"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0043 不改已交建议和采纳"
+if output="$(psql_db "$TEST_DB" < "$handoff_down" 2>&1)"; then
+  echo "✗ 0043 不能通过回退使归档行再次有效" >&2
+  exit 1
+fi
+grep -Fq 'cannot restore retired CLI grants' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_grants WHERE retired_at IS NOT NULL")" "3" "0043 回退失败保留归档"
+echo "✓ 旧库升级、回退保护及 0020–0043 升级通过"

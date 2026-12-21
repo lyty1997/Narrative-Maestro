@@ -73,12 +73,6 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
             {refresh.grants.map((item) => (
               <option key={item.grant_id} value={item.grant_id}>
                 {grantName(item)}
-                {refresh.grants.some(
-                  (g) =>
-                    g.grant_id !== item.grant_id && g.created_at.slice(0, 19) === item.created_at.slice(0, 19)
-                )
-                  ? " · " + item.grant_id.slice(-6)
-                  : ""}
               </option>
             ))}
           </select>
@@ -86,17 +80,6 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
         <button type="button" disabled={busy} onClick={read}>
           刷新问答
         </button>
-        {refresh.next ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              void refresh.reload(true);
-            }}
-          >
-            更早的授权
-          </button>
-        ) : null}
       </div>
       {refresh.readError ? (
         <p className={styles["notice"]} role="alert">

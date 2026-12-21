@@ -12,7 +12,7 @@ import {
   CliChatReceiptSchema,
   CliReplyReceiptSchema
 } from "@narrative-maestro/shared";
-import { openCliFixture, pairing, type CliFixture, type CliAuthor } from "./cli-fixture.ts";
+import { revokeSingle, openCliFixture, pairing, type CliFixture, type CliAuthor } from "./cli-fixture.ts";
 import { roles } from "./test-roles.ts";
 
 let f: CliFixture;
@@ -81,9 +81,7 @@ const read = z.object({
 });
 it("只读两组获准历史，按完整问答分页，消息与游标不得跨许可", async () => {
   const { a, share } = await book();
-  const g = await issue(a, share),
-    other = await issue(a, share),
-    nothing = await issue(a, []);
+  const g = await issue(a, share);
   const result = await f.cli(g.secret, history + "?limit=1");
   expect(result.status).toBe(200);
   expect(result.cache).toBe("no-store");
@@ -101,11 +99,6 @@ it("只读两组获准历史，按完整问答分页，消息与游标不得跨�
   const tail = read.parse((await f.cli(g.secret, next)).body);
   expect(tail.data.messages.map((m) => m.id)).toEqual(share.slice(0, 2));
   expect(tail.page.next_cursor).toBeNull();
-  expect(await f.cli(other.secret, next)).toMatchObject({
-    status: 400,
-    body: { error_code: "request.invalid_cursor" }
-  });
-  expect((await f.cli(nothing.secret, history)).status).toBe(403);
   expect(
     (
       await f.cli(
@@ -120,6 +113,14 @@ it("只读两组获准历史，按完整问答分页，消息与游标不得跨�
     (await f.web(a, a.grants + "/" + g.grant_id + "/revoke", {}, "cli.grant.revoke:" + uuid())).status
   ).toBe(200);
   expect((await f.cli(g.secret, next)).status).toBe(401);
+  const other = await issue(a, share);
+  expect(await f.cli(other.secret, next)).toMatchObject({
+    status: 400,
+    body: { error_code: "request.invalid_cursor" }
+  });
+  await revokeSingle(f, a, other.grant_id);
+  const nothing = await issue(a, []);
+  expect((await f.cli(nothing.secret, history)).status).toBe(403);
 });
 
 it("半对、重复、拼接、跨账号和未知消息都不能取得授权，原码仍可授权整对", async () => {
@@ -144,8 +145,7 @@ it("半对、重复、拼接、跨账号和未知消息都不能取得授权，�
 
 it("单独允许对话只看本次原轮，新授权只能按作者实际选择续接，换稿停止历史读取", async () => {
   const { a } = await book(),
-    g = await issue(a, [], true),
-    peer = await issue(a, [], true);
+    g = await issue(a, [], true);
   const empty = read.parse((await f.cli(g.secret, history)).body);
   expect(empty.data.messages).toHaveLength(0);
   const body = {
@@ -169,7 +169,6 @@ it("单独允许对话只看本次原轮，新授权只能按作者实际选择�
     client_message_id: body.client_message_id,
     basis_id: g.basis_id
   });
-  expect(read.parse((await f.cli(peer.secret, history)).body).data.pending_turn).toBeNull();
   const replied = await f.cli(
     g.secret,
     "director/turns/" + question.turn_id + "/reply",
@@ -183,7 +182,13 @@ it("单独允许对话只看本次原轮，新授权只能按作者实际选择�
   expect(next.data.messages.every((m) => m.source === "external_cli")).toBe(true);
   expect(next.data.pending_turn).toBeNull();
   expect(next.data.conversation_revision).toBe(8);
-  expect(read.parse((await f.cli(peer.secret, history)).body).data.messages).toHaveLength(0);
+  await revokeSingle(f, a, g.grant_id);
+  const peer = await issue(a, [], true);
+  expect(read.parse((await f.cli(peer.secret, history)).body).data).toMatchObject({
+    messages: [],
+    pending_turn: null
+  });
+  await revokeSingle(f, a, peer.grant_id);
   const selected = await issue(a, ids, false, true);
   expect(read.parse((await f.cli(selected.secret, history)).body).data.messages).toEqual(next.data.messages);
   const path = "/api/v1/projects/" + a.project + "/director/messages?include_source=true&limit=1";
@@ -226,6 +231,11 @@ it("临时库的普通应用角色也不能跳过服务层把拼接的问答灌�
     });
   await expect(direct(share.slice(1, 3))).rejects.toMatchObject({ code: "42501" });
   await expect(direct([...share, ...share])).rejects.toMatchObject({ code: "42501" });
+  await expect(direct(share)).rejects.toMatchObject({
+    code: "23505",
+    constraint_name: "cli_single_active_book"
+  });
+  await revokeSingle(f, a, g.grant_id);
   expect(await direct(share)).toHaveLength(1);
   expect(read.parse((await f.cli(next.secret, history)).body).data.messages.map((m) => m.id)).toEqual(share);
 });

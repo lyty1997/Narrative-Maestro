@@ -23,6 +23,7 @@ export interface CliGrantInput {
   readonly historyMessageIds?: readonly string[];
   readonly pairCode: string;
   readonly pairSessionId?: string;
+  readonly expectedGrantId?: string | null;
   readonly question: string;
   readonly materials: readonly CliMaterial[];
   readonly allow: readonly CliKind[];
@@ -142,6 +143,9 @@ export type CliTurnReceiptRecord = CliQuestionRecord | CliAnswerRecord;
 export interface CliListedGrantRecord extends CliGrantRecord {
   readonly pendingTurn?: CliQuestionRecord;
 }
+export interface CliGrantPage<T extends CliGrantRecord = CliGrantRecord> extends Page<T> {
+  readonly activeGrantId: string | null;
+}
 export interface SourcedMessage {
   readonly message: ConversationMessageRecord;
   readonly executor: CliReplyInput["executor"] | null;
@@ -190,7 +194,7 @@ export interface CliRepository {
     mode: "share" | "update"
   ): Promise<Pick<CliGrantRecord, "id" | "projectId"> | null>;
   findById(projectId: string, id: string): Promise<CliGrantRecord | null>;
-  list(projectId: string, input: PageQuery): Promise<Page<CliGrantRecord>>;
+  list(projectId: string, input: PageQuery): Promise<CliGrantPage>;
   revoke(projectId: string, id: string): Promise<void>;
   receipt(grant: CliGrantRecord, operationId: string): Promise<CliReceiptRecord | null>;
   contributions(projectId: string, input: CliContributionQuery): Promise<Page<CliReceiptRecord>>;

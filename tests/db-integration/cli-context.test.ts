@@ -9,7 +9,7 @@ import { z } from "zod";
 import type { GitContentStore } from "@narrative-maestro/core";
 import { CliGrantSchema, createUuidV7, type CliMaterial } from "@narrative-maestro/shared";
 import { device, entry, grantKey, trusted } from "./cli-session-fixture.ts";
-import { openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
+import { revokeSingle, openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
 
 let f: CliFixture;
 const getFile = vi.fn<GitContentStore["getFile"]>();
@@ -121,6 +121,7 @@ describe("#405 授权材料交付", () => {
       status: 409,
       body: { error_code: "cli.basis_changed" }
     });
+    await revokeSingle(f, a, blank.id);
     const empty = await pair(a, [draft(a)]);
     expect(await f.cli(empty.secret, context)).toMatchObject({
       status: 200,
@@ -224,7 +225,7 @@ describe("#405 授权材料交付", () => {
     });
     expect(getFile).toHaveBeenCalledTimes(1);
   });
-  it.each(["撤回", "撤回且文件缺失", "撤回且文件服务失败", "换稿", "退出"] as const)(
+  it.each(["撤回", "撤回且文件缺失", "撤回且文件服务失败", "交接", "换稿", "退出"] as const)(
     "文件读取期间%s可完成，迟到的原文不交付",
     async (mode) => {
       const a = await f.author();
@@ -255,6 +256,19 @@ describe("#405 授权材料交付", () => {
             "cli.grant.revoke:" + createUuidV7()
           );
           expect(revoked.status).toBe(200);
+        } else if (mode === "交接") {
+          const next = pairing();
+          const body = {
+            pair_code: next.code,
+            expected_grant_id: p.id,
+            question: "新的问题",
+            materials: [],
+            allow: []
+          };
+          expect((await f.web(a, a.grants, body, grantKey())).status).toBe(201);
+          const fresh = await f.cli(next.secret, context);
+          expect(fresh.body).toMatchObject({ data: { materials: [], question: "新的问题" } });
+          expect(getFile).toHaveBeenCalledTimes(1);
         } else if (mode === "换稿") {
           await f.admin`UPDATE chapters SET draft_revision=draft_revision+1 WHERE id=${a.chapter}`;
         } else await f.logout(a.token);

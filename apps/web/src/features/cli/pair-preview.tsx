@@ -12,12 +12,14 @@ import {
   CliPreviewRequestSchema,
   CliPreviewSchema,
   cliExecutorLabel,
+  type CliBoundGrant,
   type CliPreview,
   type CliBinding
 } from "@narrative-maestro/shared";
 import { defineEndpoint, requestJson } from "../../api/client.ts";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
+import { activeGrant } from "./api.ts";
 import type { CliLifetime } from "./lifetime.ts";
 import styles from "./assistant.module.css";
 const endpoint = defineEndpoint({
@@ -28,6 +30,10 @@ const endpoint = defineEndpoint({
   responseSchema: CliPreviewSchema,
   policy: { csrf: "required", idempotency: "forbidden", response: "json" }
 });
+
+export function assistantName(source: CliBinding | CliPreview | null | undefined): string {
+  return cliExecutorLabel(source?.assistant).replace(/^外部助手 · /u, "");
+}
 
 export function pairName(source: CliBinding | CliPreview | null): string {
   return source ? cliExecutorLabel(source.assistant) + " · " + source.device_name : "外部助手";
@@ -49,12 +55,17 @@ function PairNotice({ detail }: { detail: CliPreview | null }): React.ReactEleme
   );
 }
 
-export function usePairReview<T extends { pair_code: string }>(owner: CliLifetime) {
+export function usePairReview<T extends { pair_code: string }>(owner: CliLifetime, projectId?: string) {
   const [code, setCode] = React.useState("");
   const [legacy, setLegacy] = React.useState(false);
   const [checking, setChecking] = React.useState(false);
   const [error, setError] = React.useState("");
-  const [review, setReview] = React.useState<{ input: T; detail: CliPreview | null } | null>(null);
+  const [review, setReview] = React.useState<{
+    input: T;
+    detail: CliPreview | null;
+    previous: CliBoundGrant | null;
+    conflict: string;
+  } | null>(null);
   const pending = React.useRef<AbortController | null>(null);
   const title = React.useRef<HTMLHeadingElement>(null);
   React.useLayoutEffect(() => {
@@ -73,10 +84,11 @@ export function usePairReview<T extends { pair_code: string }>(owner: CliLifetim
     setReview(null);
     setError("");
   };
-  async function check(input: T) {
-    if (pending.current || review) return;
+  async function check(input: T, conflict = "") {
+    if (pending.current || (review && !conflict)) return;
     const controller = new AbortController();
     pending.current = controller;
+    setReview(null);
     setChecking(true);
     setError("");
     try {
@@ -93,16 +105,26 @@ export function usePairReview<T extends { pair_code: string }>(owner: CliLifetim
           ).data;
       signal.throwIfAborted();
       owner.check();
-      const snapshot = detail ? { ...input, session_id: detail.session_id } : input;
+      const previous =
+        projectId === undefined
+          ? null
+          : await activeGrant(projectId, createQueryOperationContextOwner()(signal));
+      signal.throwIfAborted();
+      owner.check();
+      const snapshot = {
+        ...input,
+        ...(detail && { session_id: detail.session_id }),
+        ...(projectId !== undefined && { expected_grant_id: previous?.grant_id ?? null })
+      };
       if (new TextEncoder().encode(JSON.stringify(snapshot)).length > 32 * 1024) {
         setError("这次选择的内容太多，请减少后再核对。");
         return;
       }
-      setReview({ input: snapshot, detail });
+      setReview({ input: snapshot, detail, previous, conflict });
     } catch (reason) {
       if (controller.signal.aborted || owner.signal.aborted) return;
       const issue = presentApiError(reason);
-      setError(issue.kind === "api_error" ? issue.message : "暂时无法核对配对申请，请重试。");
+      setError(conflict + (issue.kind === "api_error" ? issue.message : "暂时无法核对配对申请，请重试。"));
     } finally {
       if (!controller.signal.aborted && !owner.signal.aborted) {
         pending.current = null;
@@ -167,8 +189,22 @@ export function usePairReview<T extends { pair_code: string }>(owner: CliLifetim
     field,
     waiting,
     preview: review?.input,
+    previous: review?.previous,
+    assistant: assistantName(review?.detail),
+    recheck: (message: string) => {
+      if (review) void check(review.input, message);
+    },
     title,
-    notice: review ? <PairNotice detail={review.detail} /> : null,
+    notice: review ? (
+      <>
+        {review.conflict ? (
+          <p className={styles["warning"]} role="alert">
+            {review.conflict}
+          </p>
+        ) : null}
+        <PairNotice detail={review.detail} />
+      </>
+    ) : null,
     check,
     reset
   };

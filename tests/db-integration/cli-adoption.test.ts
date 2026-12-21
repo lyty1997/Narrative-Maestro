@@ -220,14 +220,18 @@ it("只采用第二份中的一个字。撤权和重登不影响已交付结果�
 
 it("讨论、意见、他书、同书别章、匿名或 CLI 凭据均不能替作者选稿，引用只能二选一", async () => {
   const b = await prepare(),
-    alt = await prepare({ who: b.who, n: 2 }),
     stranger = await prepare();
   const chosen = await b.send("新文字"),
     body = b.input(chosen);
+  const discussion = await b.send("建议", "discussion"),
+    review = await b.send("意见", "review_note");
+  expect((await cli.cli(b.secret, "draft/adoptions", body, op())).status).toBe(404);
+  expect((await b.revoke()).status).toBe(200);
+  const alt = await prepare({ who: b.who, n: 2 });
   for (const id of [
     uuid(),
-    await b.send("建议", "discussion"),
-    await b.send("意见", "review_note"),
+    discussion,
+    review,
     await alt.send("一章", "draft"),
     await stranger.send("他人原文")
   ]) {
@@ -237,7 +241,6 @@ it("讨论、意见、他书、同书别章、匿名或 CLI 凭据均不能替�
   expect((await b.apply({ ...body, cli_contribution_id: undefined })).status).toBe(400);
   expect((await b.apply(body, op(), stranger.who)).status).toBe(404);
   expect((await f.request({ ...b.who, cookie: "" }, b.path, body, op())).status).toBe(401);
-  expect((await cli.cli(b.secret, "draft/adoptions", body, op())).status).toBe(404);
   expect((await b.at()).last_adoption).toBeNull();
   expect(await b.rows()).toHaveLength(0);
 });
@@ -257,8 +260,9 @@ it("旧稿晚到或用新版号重交，均无法把已改回原文的手稿当�
 });
 
 it("作者勾选的另章发生变化，只能对照，即使目标章版本未变", async () => {
-  const a = await prepare(),
-    b = await prepare({ who: a.who, n: 2, extra: a.id });
+  const a = await prepare();
+  expect((await a.revoke()).status).toBe(200);
+  const b = await prepare({ who: a.who, n: 2, extra: a.id });
   const input = b.input(await b.send("守门人"));
   expect((await a.edit("改了上一章", 2)).status).toBe(200);
   expect(await b.apply(input)).toMatchObject(stale);
@@ -324,7 +328,6 @@ it.each([true, false])(
 it("数据库复核候选所属的作者和章节，拒绝把讨论、审阅或他章交付改作本章采纳", async () => {
   const b = await prepare(),
     w = b.who,
-    other = await prepare({ who: w, n: 2 }),
     outsider = await prepare();
   const before = await f.tx(w, async (tx) => {
     const current = await tx.chapters.findChapterById(b.id);
@@ -338,12 +341,11 @@ it("数据库复核候选所属的作者和章节，拒绝把讨论、审阅或�
       traceId: uuid()
     });
   });
-  for (const cliContributionId of [
-    await b.send("想法", "discussion"),
-    await b.send("检查", "review_note"),
-    await other.send("另一章"),
-    await outsider.send("另一人")
-  ]) {
+  const note = await b.send("想法", "discussion"),
+    review = await b.send("检查", "review_note");
+  expect((await b.revoke()).status).toBe(200);
+  const other = await prepare({ who: w, n: 2 });
+  for (const cliContributionId of [note, review, await other.send("另一章"), await outsider.send("另一人")]) {
     await expect(
       f.tx(w, (tx) =>
         tx.materials.recordAdoption({

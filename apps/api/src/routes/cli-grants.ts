@@ -220,6 +220,7 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
         projectId,
         pairCode: body.pair_code,
         ...(body.session_id !== undefined && { pairSessionId: body.session_id }),
+        ...(body.expected_grant_id !== undefined && { expectedGrantId: body.expected_grant_id }),
         question: body.question,
         materials: body.materials,
         allow: body.allow,
@@ -238,12 +239,26 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
     const { query, cursor } = parsePageQuery(c);
     const v2 = versioned(c);
     const page = await service.list(c.get("tenantContext"), projectId, query);
-    return okList(
+    return okPage(
       c,
       page.items.map((g) =>
         v2 ? CliBoundGrantSchema.parse({ ...listedGrant(g), binding: g.binding ?? null }) : listedGrant(g)
       ),
-      toPageMeta(page.nextCursor, query.limit, cursor)
+      toPageMeta(page.nextCursor, query.limit, cursor),
+      v2 ? { active_grant_id: page.activeGrantId } : undefined
+    );
+  });
+  routes.get("/:projectId/cli-grants/:grantId", async (c) => {
+    strictQuery(c);
+    const v2 = versioned(c);
+    const g = await service.detail(
+      c.get("tenantContext"),
+      resourceId(c.req.param("projectId")),
+      resourceId(c.req.param("grantId"))
+    );
+    return ok(
+      c,
+      v2 ? CliBoundGrantSchema.parse({ ...listedGrant(g), binding: g.binding ?? null }) : listedGrant(g)
     );
   });
   routes.post("/:projectId/cli-grants/:grantId/director/turns", (c) =>

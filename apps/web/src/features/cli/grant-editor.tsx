@@ -23,7 +23,7 @@ import {
 } from "./materials.ts";
 import { HistoryPicker, SharedHistory, type SharedPair } from "./history-picker.tsx";
 import type { CliLifetime } from "./lifetime.ts";
-import { usePairReview } from "./pair-preview.tsx";
+import { assistantName, pairName, usePairReview } from "./pair-preview.tsx";
 import styles from "./assistant.module.css";
 
 interface EditorProps {
@@ -32,7 +32,7 @@ interface EditorProps {
   readonly canChat: boolean;
   readonly menu: SelectionMenu | null;
   readonly busy: boolean;
-  readonly submit: (body: CliGrantRequest) => void;
+  readonly submit: (body: CliGrantRequest, recheck: (message: string) => void) => void;
   readonly cancel: () => void;
 }
 const kinds: readonly CliKind[] = ["discussion", "draft", "review_note"];
@@ -46,8 +46,8 @@ export function GrantEditor({
   submit,
   cancel
 }: EditorProps): React.ReactElement {
-  const pair = usePairReview<CliGrantRequest>(owner);
-  const { code, preview } = pair;
+  const pair = usePairReview<CliGrantRequest>(owner, projectId);
+  const { code, preview, previous, assistant } = pair;
   const [question, setQuestion] = React.useState("");
   const [history, setHistory] = React.useState<SharedPair[]>([]);
   const [chat, setChat] = React.useState(false);
@@ -85,6 +85,18 @@ export function GrantEditor({
           请核对本次授权
         </h3>
         {pair.notice}
+        {previous ? (
+          <div className={styles["warning"]}>
+            <strong>当前授权给{pairName(previous.binding)}</strong>
+            <p>
+              {assistantName(previous.binding) === assistant
+                ? "确认后，上一次授权的 " + assistant
+                : "交给 " + assistant + " 后，" + assistantName(previous.binding)}{" "}
+              将无法继续读取或交稿。之前收到的内容会保留。
+            </p>
+            <p>新助手只能看到本次选中的材料和问答。未回答的问题需要重新发起。</p>
+          </div>
+        ) : null}
         <p>
           配对码 {preview.pair_code.slice(0, 5)}…{preview.pair_code.slice(-5)} · {target}
         </p>
@@ -136,10 +148,10 @@ export function GrantEditor({
             className={styles["primary"]}
             disabled={busy}
             onClick={() => {
-              submit(preview);
+              submit(preview, pair.recheck);
             }}
           >
-            确认授权
+            {previous ? "交给 " + assistant : "确认授权"}
           </button>
         </div>
       </div>

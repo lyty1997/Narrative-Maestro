@@ -112,6 +112,7 @@ export interface EndpointRequestOptions<TRequestSchema extends z.ZodType, TPolic
 export interface ResponseMeta {
   readonly request_id: UUIDv7;
   readonly trace_id: UUIDv7;
+  readonly active_grant_id?: string | null;
 }
 
 export interface PageMeta {
@@ -262,6 +263,11 @@ const SUCCESS_ENVELOPE_SHELL_SCHEMA = z
     page: PAGE_META_SCHEMA.optional()
   })
   .strict();
+
+const CLI_BOOK_PAGE_SCHEMA = SUCCESS_ENVELOPE_SHELL_SCHEMA.extend({
+  page: PAGE_META_SCHEMA,
+  meta: RESPONSE_META_SCHEMA.extend({ active_grant_id: UuidSchema.nullable() })
+});
 
 const ERROR_PARAM_VALUE_SCHEMA = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 const ERROR_ENVELOPE_SCHEMA = z
@@ -733,10 +739,14 @@ function isDirectorMessageResponse(prepared: PreparedRequest): boolean {
 
 async function parseSuccessEnvelope<TResponseSchema extends z.ZodType>(
   response: Response,
-  responseSchema: TResponseSchema
+  responseSchema: TResponseSchema,
+  request?: PreparedRequest
 ): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
   const rawBody = await readJsonBody(response);
-  const envelopeResult = SUCCESS_ENVELOPE_SHELL_SCHEMA.safeParse(rawBody);
+  const bookPage =
+    request?.policy.cliReadVersion === 2 &&
+    /^\/api\/v1\/projects\/[^/]+\/cli-grants$/u.test(request.pathname);
+  const envelopeResult = (bookPage ? CLI_BOOK_PAGE_SCHEMA : SUCCESS_ENVELOPE_SHELL_SCHEMA).safeParse(rawBody);
   if (!envelopeResult.success || !hasOwn(envelopeResult.data, "data")) {
     throw contractError("malformed_success_envelope", "success envelope 未通过通用 schema 校验");
   }
@@ -1146,7 +1156,7 @@ export async function requestJson<
   return runWithinBusinessAuthBoundary(prepared.pathname, async () => {
     const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
     return consumeResponseWithinSessionEpoch(response, epochCoordinator, sessionEpoch, () =>
-      parseSuccessEnvelope(response, endpoint.responseSchema)
+      parseSuccessEnvelope(response, endpoint.responseSchema, prepared)
     );
   });
 }

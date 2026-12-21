@@ -8,7 +8,7 @@ import * as React from "react";
 import { createUuidV7, type CliBoundGrant } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
-import { grantPage, askExternalDirector, type CliMutation } from "./api.ts";
+import { activeGrant, askExternalDirector, type CliMutation } from "./api.ts";
 import { beginCliLifetime, cliMutation, grantChangeEvent, type CliLifetime } from "./lifetime.ts";
 
 interface Attempt {
@@ -24,57 +24,36 @@ export function useExternalQuestions(projectId: string) {
   const [readError, setReadError] = React.useState(false);
   const [error, setError] = React.useState("");
   const [uncertain, setUncertain] = React.useState<Attempt | null>(null);
-  const [next, setNext] = React.useState<string | null>(null);
   const ref = React.useRef<CliLifetime | null>(null);
   const reading = React.useRef<AbortController | null>(null);
   const sending = React.useRef(false);
   const [saving, setSaving] = React.useState(false);
 
-  // 刷新时重建已经浏览的页，避免因新授权挤到下一页而切换接收方。
-  const depth = React.useRef(1);
-  const reload = React.useCallback(
-    async (more = false) => {
-      const owner = ref.current;
-      if (!owner || owner.signal.aborted) return;
-      reading.current?.abort();
-      const current = new AbortController();
-      reading.current = current;
-      const signal = AbortSignal.any([current.signal, owner.signal]);
-      setBusy(true);
-      try {
-        const visible: CliBoundGrant[] = [];
-        let cursor: string | null = null;
-        const seen = new Set<string>();
-        const pages = depth.current + (more ? 1 : 0);
-        let count = 0;
-        do {
-          owner.check();
-          const page = await grantPage(
-            projectId,
-            cursor,
-            createQueryOperationContextOwner()(AbortSignal.any([signal, AbortSignal.timeout(20000)]))
-          );
-          signal.throwIfAborted();
-          visible.push(...page.items.filter((g) => g.director_chat && g.state === "active"));
-          cursor = page.next;
-          count++;
-          if (cursor) {
-            if (seen.has(cursor)) throw new Error("授权列表未推进");
-            seen.add(cursor);
-          }
-        } while (cursor && count < pages);
-        depth.current = count;
-        setNext(cursor);
-        setGrants(visible);
-        setReadError(false);
-      } catch {
-        if (!signal.aborted) setReadError(true);
-      } finally {
-        if (!signal.aborted) setBusy(false);
-      }
-    },
-    [projectId]
-  );
+  // 提问只允许指向当前单书授权。保留用户选择的原 ID，不能自动把问题转给下一位。
+  const reload = React.useCallback(async () => {
+    const owner = ref.current;
+    if (!owner || owner.signal.aborted) return;
+    reading.current?.abort();
+    const current = new AbortController();
+    reading.current = current;
+    const signal = AbortSignal.any([current.signal, owner.signal]);
+    setBusy(true);
+    try {
+      owner.check();
+      const currentGrant = await activeGrant(
+        projectId,
+        createQueryOperationContextOwner()(AbortSignal.any([signal, AbortSignal.timeout(20000)]))
+      );
+      signal.throwIfAborted();
+      owner.check();
+      setGrants(currentGrant?.director_chat ? [currentGrant] : []);
+      setReadError(false);
+    } catch {
+      if (!signal.aborted) setReadError(true);
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }, [projectId]);
 
   React.useEffect(() => {
     const owner = beginCliLifetime();
@@ -151,7 +130,6 @@ export function useExternalQuestions(projectId: string) {
     },
     error,
     readError,
-    next,
     grants,
     reload,
     send,

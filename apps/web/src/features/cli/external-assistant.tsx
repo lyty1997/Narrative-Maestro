@@ -11,7 +11,7 @@ import type { CliBoundGrant, CliGrantRequest, ProjectResource } from "@narrative
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { CliLauncher, useGrantClocks } from "./launcher.tsx";
-import { createGrant, grantPage, revokeGrant, type CliMutation } from "./api.ts";
+import { createGrant, grantOverview, grantPage, revokeGrant, type CliMutation } from "./api.ts";
 import { GrantEditor } from "./grant-editor.tsx";
 import { Suggestions } from "./suggestions.tsx";
 import { announceGrantChange, cliMutation, type CliLifetime } from "./lifetime.ts";
@@ -48,6 +48,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
   const [menu, setMenu] = React.useState<SelectionMenu | null>(null);
   const [menuFailed, setMenuFailed] = React.useState(false);
   const [items, setItems] = React.useState<CliBoundGrant[]>([]);
+  const displayed = React.useRef<string | null>(null);
   const [next, setNext] = React.useState<string | null>(null);
   const [editing, setEditing] = React.useState(false);
   const [reading, setReading] = React.useState(false);
@@ -58,23 +59,26 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
   const pending = React.useRef<{ input: string | CliGrantRequest; operation: CliMutation } | null>(null);
   const id = project.id;
   const refresh = React.useCallback(
-    async (cursor: string | null, signal: AbortSignal): Promise<void> => {
+    async (cursor: string | null, signal: AbortSignal, keepEditing = false): Promise<void> => {
       try {
         owner.check();
-        const page = await grantPage(
-          id,
-          cursor,
-          createQueryOperationContextOwner()(AbortSignal.any([signal, AbortSignal.timeout(15000)]))
+        const context = createQueryOperationContextOwner()(
+          AbortSignal.any([signal, AbortSignal.timeout(15000)])
         );
+        const more = cursor === null ? null : await grantPage(id, cursor, context);
+        // 翻页期间其他登录可能已经换人。此时从新首屏开始，不能把两次授权都显示成有效。
+        const append = more !== null && more.activeId === displayed.current;
+        const page = append ? more : await grantOverview(id, context);
         signal.throwIfAborted();
         owner.check();
+        displayed.current = page.activeId;
         setItems((old) =>
-          cursor === null
+          !append
             ? page.items
             : [...old, ...page.items.filter((g) => !old.some((a) => a.grant_id === g.grant_id))]
         );
         setNext(page.next);
-        if (cursor === null) setEditing(page.items.length === 0);
+        if (cursor === null && !keepEditing) setEditing(page.items.length === 0);
       } catch (reason) {
         if (!signal.aborted) setError(presentApiError(reason).message + " 请重新打开核对授权。");
       } finally {
@@ -102,7 +106,10 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
       current?.close();
     };
   }, [id, owner, refresh]);
-  const save = async (input: CliGrantRequest | string): Promise<void> => {
+  const save = async (
+    input: CliGrantRequest | string,
+    recheck?: (message: string) => void
+  ): Promise<void> => {
     if (saving.current || busy) return;
     saving.current = true;
     setBusy(true);
@@ -118,6 +125,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
       if (typeof input === "string") {
         const revoked = await revokeGrant(id, input, operation);
         owner.check();
+        if (displayed.current === input) displayed.current = null;
         setItems((prev) => prev.map((g) => (g.grant_id === input ? { ...g, ...revoked } : g)));
       } else {
         await createGrant(id, input, operation);
@@ -130,9 +138,17 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
     } catch (reason) {
       if (!owner.signal.aborted) {
         const info = presentApiError(reason);
-        setError(
-          info.kind === "api_error" ? info.message : "没有收到确认。可以重试这次操作，或重新打开核对授权。"
-        );
+        if (info.kind === "api_error" && info.errorCode === "cli.handoff_changed" && recheck) {
+          // 旧确认不再有效。保留本次选材，重读双方供本人再确认，不重发授权。
+          pending.current = null;
+          announceGrantChange(id, null);
+          recheck(info.message);
+          await refresh(null, owner.signal, true);
+        } else {
+          setError(
+            info.kind === "api_error" ? info.message : "没有收到确认。可以重试这次操作，或重新打开核对授权。"
+          );
+        }
       }
     } finally {
       saving.current = false;
@@ -189,8 +205,8 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
             canChat={project.status === "INSPIRATION" || project.status === "OUTLINE"}
             menu={menu}
             busy={busy}
-            submit={(body) => {
-              void save(body);
+            submit={(body, recheck) => {
+              void save(body, recheck);
             }}
             cancel={() => {
               pending.current = null;

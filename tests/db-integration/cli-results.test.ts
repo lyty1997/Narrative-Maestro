@@ -12,7 +12,7 @@ import {
   createUuidV7,
   type CliKind
 } from "@narrative-maestro/shared";
-import { openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
+import { revokeSingle, openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
 
 let f: CliFixture;
 beforeAll(async () => {
@@ -119,8 +119,9 @@ describe("#407 本人的外部助手历史", () => {
   it("授权列表也按真实时刻而非发号顺序翻页，两类列表的游标不可混用", async () => {
     const a = await f.author();
     const p = await authorized(a);
-    const q = await authorized(a);
     await p.submit("draft");
+    await revokeSingle(f, a, p.grant);
+    const q = await authorized(a);
     await q.submit("draft");
     const [latest, earlier] = [p.grant, q.grant].sort();
     if (!latest || !earlier) throw new Error("授权样本不足");

@@ -9,6 +9,7 @@ import { sql, type SQLWrapper } from "drizzle-orm";
 import type { cliGrants, cliCatalogGrants } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import { DomainError } from "../../errors.ts";
+import type { CliGrantInsert } from "../cli-repository.ts";
 import { isCheckViolation, isUniqueViolation } from "./errors.ts";
 
 export const tenantId = sql<string>`current_setting('app.tenant_id', true)::uuid`;
@@ -29,11 +30,26 @@ export async function preparePair(tx: DbTransaction, input: { pairCode: string; 
   if (row?.["result"] !== "pending") throw new DomainError("cli.grant_invalid");
 }
 
+export async function prepareHandoff(tx: DbTransaction, input: CliGrantInsert) {
+  const [row] = await tx.execute(sql`SELECT public.cli_prepare_handoff(
+     ${input.projectId}::uuid,${input.expectedGrantId ?? null}::uuid,${input.pairSessionId ?? null}::uuid,
+     ${input.pairCode},${input.sessionDigest}) AS result`);
+  const result = row?.["result"];
+  if (result === "ready") return;
+  if (result === "invalid") throw new DomainError("cli.grant_invalid");
+  if (result === "used") throw new DomainError("cli.pair_used");
+  if (result === "changed") throw new DomainError("cli.handoff_changed");
+  if (result === "login_ended") throw new DomainError("auth.session_expired");
+  if (result === "missing") throw new DomainError("cli.resource_not_found");
+  throw new Error("无法核实单书授权交接结果");
+}
+
 export function grantState(row: typeof cliGrants | typeof cliCatalogGrants) {
   return sql<string>`CASE WHEN ${row.revokedAt} IS NOT NULL THEN 'revoked'
         WHEN ${row.pairSessionId} IS NOT NULL AND NOT EXISTS(SELECT FROM public.cli_owned_pair(${row.pairSessionId}) WHERE enabled) THEN 'revoked'
         WHEN public.cli_session_deadline(${row.sessionDigest}) IS NULL THEN 'session_ended'
         WHEN ${row.expiresAt} <= clock_timestamp() THEN 'expired'
+        ${"retiredAt" in row ? sql`WHEN ${row.retiredAt} IS NOT NULL THEN 'session_ended'` : sql.empty()}
         ELSE 'active' END`;
 }
 export async function sessionFields(tx: DbTransaction, sessionDigest: string) {
@@ -52,6 +68,7 @@ export async function sessionFields(tx: DbTransaction, sessionDigest: string) {
 }
 
 export function pairConflict(error: unknown): never {
+  if (isUniqueViolation(error, "cli_single_active_book")) throw new DomainError("cli.handoff_changed");
   if (isCheckViolation(error, "cli_pair_pending")) throw new DomainError("cli.grant_invalid");
   if (
     [

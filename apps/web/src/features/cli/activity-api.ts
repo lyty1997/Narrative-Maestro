@@ -24,16 +24,23 @@ export async function readClocks(
   signal: AbortSignal
 ): Promise<ReadonlyMap<string, GrantClock>> {
   const context = createQueryOperationContextOwner()(signal);
+  let observed: string | null | undefined;
   const entries = await pages(async ({ cursor }) => {
     const page =
       scope === "catalog"
         ? await catalogPage(cursor ?? null, context)
         : await grantPage(scope, cursor ?? null, context);
+    if ("activeId" in page) {
+      if (observed !== undefined && page.activeId !== observed) throw new Error("授权列表已变化");
+      observed = page.activeId;
+    }
     return {
       items: page.items.map(({ grant_id, state, expires_at }) => ({ id: grant_id, state, expires_at })),
       next_cursor: page.next
     };
   });
+  if (observed && !entries.some((item) => item.id === observed && item.state === "active"))
+    throw new Error("授权列表已变化");
   return new Map(entries.map(({ id, state, expires_at }) => [id, { state, expires_at }]));
 }
 

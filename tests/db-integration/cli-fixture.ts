@@ -91,6 +91,12 @@ export interface CliFixture {
   close: () => Promise<void>;
 }
 
+// 同书的下一次独立授权须先从真实网页入口收回前一份。自动交接行为由单独的测试显式确认。
+export async function revokeSingle(f: CliFixture, a: CliAuthor, id: string) {
+  const response = await f.web(a, a.grants + "/" + id + "/revoke", {}, "cli.grant.revoke:" + createUuidV7());
+  if (response.status !== 200) throw new Error("旧授权未能收回");
+}
+
 export async function openCliFixture(
   gitContentStore: Pick<GitContentStore, "getFile"> = {
     getFile: () => Promise.reject(new Error("意外读取章节"))

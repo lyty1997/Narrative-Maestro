@@ -381,7 +381,9 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await emptyQuestion(dialog, pending.code);
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
-      await button(page, "确认授权").waitFor();
+      await dialog.getByText("当前授权给外部助手", { exact: true }).waitFor();
+      await button(page, "交给 外部助手").waitFor();
+      assert.equal(await button(page, "确认授权").count(), 0);
       const tab = await context.newPage();
       await tab.goto("/projects/" + project + "/chapters");
       const logout = tab.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/logout");

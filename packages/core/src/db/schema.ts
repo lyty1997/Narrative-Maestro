@@ -711,7 +711,8 @@ export const cliGrants = pgTable("cli_grants", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   lastAuthorActivityAt: timestamp("last_author_activity_at", { withTimezone: true }).notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-  revokedAt: timestamp("revoked_at", { withTimezone: true })
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  retiredAt: timestamp("retired_at", { withTimezone: true })
 });
 
 export const cliDirectorTurns = pgTable("cli_director_turns", {

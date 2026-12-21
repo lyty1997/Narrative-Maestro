@@ -28,6 +28,7 @@ export const CliGrantRequestSchema = z
   .strictObject({
     pair_code: CliPairCodeSchema,
     session_id: z.uuidv7().toLowerCase().optional(),
+    expected_grant_id: UuidSchema.toLowerCase().nullable().optional(),
     director_chat: z.boolean().optional(),
     history_message_ids: HistoryIds.optional(),
     question: Question,

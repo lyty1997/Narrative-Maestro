@@ -17,6 +17,7 @@ import { z } from "zod";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { verifyGrantSwitch } from "./cli-grant-switch.ts";
 import { verifyRegistration } from "./cli-registration.ts";
 import { verifyExternalAdoption } from "./cli-adoption.ts";
 import { checkBrowsers, api, env } from "./cli-browser.ts";
@@ -145,6 +146,7 @@ async function switchAuthor(page: Page, book: SampleBook, twin: string) {
 
 const shots = await mkdtemp(join(tmpdir(), "nm-cli-adopt-"));
 console.log("外部候选验收目录", shots);
+await checkBrowsers((context, _peer, width) => verifyGrantSwitch(context, width, shots));
 await checkBrowsers(async (context, peer, width) => {
   const title = "冬夜渡口 · " + String(width);
   const twin = await author(peer.request, title, true);

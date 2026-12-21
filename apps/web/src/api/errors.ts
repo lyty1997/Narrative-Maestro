@@ -25,6 +25,7 @@ export const ERROR_MESSAGES = {
   "cli.resource_not_found": "找不到所选内容，或当前账号已无法查看。",
   "cli.basis_changed": "原稿或所选材料已经变化，请重新核对后授权。",
   "cli.pair_used": "这个配对码已用过，请重新打开本机工具获取新码。",
+  "cli.handoff_changed": "这本书的授权已变化，请重新核对。",
   "project.not_found": "项目不存在或已不可访问。",
   "project.title_conflict": "已有同名项目，请修改标题。",
   "project.invalid_transition": "项目当前阶段不允许执行此操作。",
