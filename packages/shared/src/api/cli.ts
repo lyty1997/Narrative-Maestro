@@ -149,6 +149,7 @@ export const CliOperationIdSchema = z.uuidv7().toLowerCase();
 export const CliContributionRequestSchema = z.strictObject({
   basis_id: UuidSchema.toLowerCase(),
   kind: CliKindSchema,
+  executor: CliExecutorSchema.optional(),
   text: PostgresTextSchema.refine((text) => text.trim() !== "" && Array.from(text).length <= CLI_TEXT_LIMIT)
 });
 export type CliContributionRequest = z.infer<typeof CliContributionRequestSchema>;
@@ -159,6 +160,7 @@ export const CliContributionReceiptSchema = z.strictObject({
   chapter_id: UuidSchema.nullable(),
   basis_id: UuidSchema,
   kind: CliKindSchema,
+  executor: CliExecutorSchema.optional(),
   source: z.literal("external_cli"),
   created_at: IsoDateSchema
 });

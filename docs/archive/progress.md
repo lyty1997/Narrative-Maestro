@@ -7647,3 +7647,11 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 - 二审与复核。交接脚本将所有非 Codex 原回答都写成子代理。虚构问答反例复现，改用逐条声明后，中文历史、交接和回执均按原件显示。网页和 CLI 严格拒绝同一问答中两个不同的合法署名。未执行外部助手。
 - `pnpm test:db tests/db-integration/cli-director.test.ts tests/db-integration/cli-history.test.ts` 15 项、`pnpm exec vitest run tests/scripts/cli-handoff.test.ts tests/integration/cli-transport.test.ts` 24 项、`pnpm test:migrations` 和 `bash scripts/test-migration-0019.sh` 通过。
 - 受管全量数据库 57 文件通过 854 项，条件跳过 3 项，本轮库和角色清零，测试组织返回 404。首次静态检查发现测试直接返回未定型的字段，改为整行比对。一次验证跨越交接脚本变更，读端加载的模块不同步，重新执行。`pnpm verify` 在固定版本通过 4,330 项，跳过 1 项。
+
+### 2026-12-21 | #523 候选稿和建议按原件保存署名
+
+- #523 扩展 `submit` 和交稿接口的可选执行方。服务端对原授权、依据、原文和声明共同计算摘要，在同一事务保存原件及回执。0040 的旧行保持空值，旧请求省略字段，回执仍为八个字段。与 #522 共用五值，保持原归属、允许的交稿种类和采纳条件。
+- 旧接口收到同号新增声明误报 400，前台不能返回带声明的回执。首审沿命令、接口、数据库和网页投影核对。18 组交稿的原始摘要、重放、列表和详情一致。非法值 400，换签或撤去声明 409，撤权 401。前台发现回执缺少、增加或更换署名时不报成功，不自动重投。
+- 二审实测错误使用受行权限约束的表所有者时，可漏看已署名的记录而删列。隔离库事务回退后按 0023 的方式让数据库在无法核对全表时拒绝降级。复测受限所有者、管理员、未署名旧行、未知声明和已署名通用助手。额外实测等待写者提交后拒绝降级，四轮四方同号竞交仅一份原件，回执一致。
+- `pnpm verify` 4,331 项通过、1 项跳过，`pnpm test:db` 指定 cli-contributions、cli-results、cli-adoption 31 项通过，`pnpm exec vitest run tests/integration/cli-transport.test.ts` 16 项通过。Chrome 145 隔离副本的 cli-results 夹具以不同声明和未署名对照，1440 与 390 宽度撤权重登后声明、全文与原交稿一致，跨作者隔离。本轮浏览器的临时库与角色清零，组织回读 404。网页名称展示交给 #525，入口固定交给 #524。
+- `pnpm test:migrations` 和 `bash scripts/test-migration-0019.sh` 升级回退复测通过。`node --experimental-transform-types scripts/test-db-runner.ts` 全量 57 文件通过 856 项，按条件跳过 3 项。

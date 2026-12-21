@@ -4,10 +4,12 @@
  * 文件摘要：核对外部提交、原授权的幂等原子性、竞争裁决与业务零副作用。
  */
 
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   CliContributionReceiptSchema,
+  CliContributionDetailSchema,
   CliGrantSchema,
   createUuidV7,
   type CliKind
@@ -95,6 +97,118 @@ async function expireWhileWaiting(grantId: string, start: () => ReturnType<CliFi
   return pending;
 }
 describe("#406 外部助手交回与回执", () => {
+  it("#523 旧摘要与响应原样保留，三类交稿按原记录署名，重放与撤权不补签", async () => {
+    const a = await f.author();
+    const p = await pair(a);
+    const root = "/api/v1/projects/" + a.project + "/cli-contributions";
+    const list = z.object({ data: z.array(CliContributionReceiptSchema) });
+    const detail = z.object({ data: CliContributionDetailSchema });
+    const received = [];
+    for (const kind of kinds) {
+      const input = { basis_id: p.basis_id, kind, text };
+      for (const executor of [
+        undefined,
+        "antigravity",
+        "codex",
+        "codex_subagent",
+        "claude_code",
+        "external_agent"
+      ]) {
+        const op = createUuidV7();
+        const declaration = executor === undefined ? {} : { executor };
+        const submit = (extra: object) => f.cli(p.secret, path, { ...input, ...extra }, key(op));
+        if (executor === undefined) {
+          for (const invalid of [null, "unknown", "Codex", ""]) {
+            expect(await submit({ executor: invalid })).toMatchObject({
+              status: 400,
+              body: { error_code: "request.validation_failed" }
+            });
+          }
+        }
+        const accepted = await submit(declaration);
+        expect(accepted.status, kind + " " + (executor ?? "legacy")).toBe(201);
+        const receipt = z.object({ data: CliContributionReceiptSchema }).parse(accepted.body).data;
+        expect(receipt).toEqual({
+          operation_id: op,
+          contribution_id: receipt.contribution_id,
+          project_id: a.project,
+          chapter_id: a.chapter,
+          basis_id: p.basis_id,
+          kind,
+          source: "external_cli",
+          created_at: receipt.created_at,
+          ...declaration
+        });
+        expect(Object.hasOwn(receipt, "executor")).toBe(executor !== undefined);
+        received.push(receipt);
+        // 直接按旧版规范计算，避免实现和测试一起增加默认字段却无法重放旧键。
+        const canonical = JSON.stringify({
+          basisId: p.basis_id,
+          ...declaration,
+          grantId: p.grant_id,
+          kind,
+          text
+        });
+        const digest = createHash("sha256")
+          .update("cli.contribution.create\u0000")
+          .update(canonical)
+          .digest("hex");
+        const stored = await f.admin`SELECT request_hash, response_body FROM idempotency_keys
+          WHERE tenant_id=${a.tenantId} AND user_id=${a.userId} AND idempotency_key=${key(op)}`;
+        expect(stored).toEqual([{ request_hash: digest, response_body: receipt }]);
+        expect(await submit(declaration)).toMatchObject({ status: 201, body: { data: receipt } });
+        expect(await f.cli(p.secret, "receipts/" + op)).toMatchObject({
+          status: 200,
+          body: { data: receipt }
+        });
+        const changed = { executor: executor === "codex" ? "external_agent" : "codex" };
+        for (const delta of executor === undefined ? [changed] : [changed, {}]) {
+          expect(await submit(delta)).toMatchObject({
+            status: 409,
+            body: { error_code: "request.idempotency_conflict" }
+          });
+        }
+      }
+    }
+    expect((await p.revoke()).status).toBe(200);
+    const page = list.parse((await f.web(a, root)).body);
+    expect(page.data).toEqual(received.toReversed());
+    for (const receipt of received) {
+      const { operation_id, contribution_id, kind, executor } = receipt;
+      expect((await f.cli(p.secret, "receipts/" + operation_id)).status).toBe(401);
+      expect((await f.cli(p.secret, path, { ...p.body, kind, executor }, key(operation_id))).status).toBe(
+        401
+      );
+      const view = detail.parse((await f.web(a, root + "/" + contribution_id)).body).data;
+      expect(view).toEqual({
+        ...receipt,
+        question: "请试写一段。",
+        text,
+        materials: [{ kind: "draft", id: a.chapter, revision: 2 }],
+        stale: false
+      });
+    }
+    await untouched(a);
+  }, 30000);
+
+  it("#523 前台新进程交回的声明原样进入原号回执与作者网页", async () => {
+    const a = await f.author();
+    await withTerminal(f.origin, async ({ code, send }) => {
+      const p = await pair(a, kinds, true, { code, secret: "" });
+      const operation_id = createUuidV7();
+      const input = { op: "submit", operation_id, ...p.body, executor: "claude_code" };
+      const receipt = CliContributionReceiptSchema.parse(await send(input));
+      expect(receipt).toMatchObject({ operation_id, executor: input.executor });
+      expect(await send({ op: "receipt", operation_id })).toEqual(receipt);
+      expect(await send({ ...input, executor: "codex" })).toMatchObject({
+        error_code: "request.idempotency_conflict"
+      });
+      const page = await f.web(a, "/api/v1/projects/" + a.project + "/cli-contributions");
+      expect(page.body).toMatchObject({ data: [receipt] });
+    });
+    await untouched(a);
+  }, 30000);
+
   it("#414 真实写入已提交才断开，独立进程只查询，不补交或修改历史", async () => {
     const a = await f.author(),
       operation_id = createUuidV7();

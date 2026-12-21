@@ -101,7 +101,10 @@ export async function submit(
   });
   if (
     !("error_code" in data) &&
-    (data.operation_id !== operationId || data.basis_id !== input.basis_id || data.kind !== input.kind)
+    (data.operation_id !== operationId ||
+      data.basis_id !== input.basis_id ||
+      data.kind !== input.kind ||
+      data.executor !== input.executor)
   )
     throw new Error("回执与本次交稿不符");
   return data;

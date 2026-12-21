@@ -41,12 +41,14 @@ export interface CliGrantRecord extends CliGrantInsert {
 export interface CliContributionInput {
   readonly basisId: string;
   readonly kind: CliKind;
+  readonly executor?: CliExecutor;
   readonly text: string;
 }
 export interface CliReceiptRecord {
   readonly operationId: string;
   readonly id: string;
   readonly kind: CliKind;
+  readonly executor?: CliExecutor;
   readonly projectId: string;
   readonly chapterId: string | null;
   readonly basisId: string;
@@ -191,7 +193,6 @@ export interface CliRepository {
   contribute(
     grant: CliGrantRecord,
     operationId: string,
-    kind: CliKind,
-    text: string
+    input: CliContributionInput
   ): Promise<CliReceiptRecord>;
 }

@@ -61,6 +61,7 @@ export function contributionReceipt(record: CliReceiptRecord): CliContributionRe
     chapter_id: record.chapterId,
     basis_id: record.basisId,
     kind: record.kind,
+    ...(record.executor !== undefined && { executor: record.executor }),
     source: "external_cli",
     created_at: record.createdAt.toISOString()
   });

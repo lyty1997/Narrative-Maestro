@@ -755,6 +755,7 @@ export const cliContributions = pgTable("cli_contributions", {
   basisId: uuid("basis_id").notNull(),
   operationId: uuid("operation_id").notNull(),
   kind: text("kind").notNull(),
+  executor: text("executor"),
   body: text("body").notNull(),
   source: text("source").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true })

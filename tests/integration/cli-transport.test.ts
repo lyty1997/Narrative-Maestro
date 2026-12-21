@@ -405,6 +405,53 @@ describe("#410 本机协作", () => {
       /external_cli|原稿未改动|伪造回执正文|basis_id|operation_id|\.{2}\/context/u
     );
   }, 30000);
+  it("#523 交稿回执漏签、换签或补签均不能用作成功依据，也不自动重投", async () => {
+    const basis_id = createUuidV7();
+    const calls: unknown[] = [];
+    const cases = [
+      { send: "antigravity", receive: undefined },
+      { send: "codex", receive: "claude_code" },
+      { send: undefined, receive: "external_agent" }
+    ];
+    const origin = await start(
+      createServer((req, res) => {
+        let body = "";
+        req.setEncoding("utf8").on("data", (s: string) => {
+          body += s;
+        });
+        req.on("end", () => {
+          const executor = cases[calls.length]?.receive;
+          calls.push(JSON.parse(body) as unknown);
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              meta: { request_id: createUuidV7(), trace_id: createUuidV7() },
+              data: {
+                operation_id: req.headers["idempotency-key"]?.toString().split(":")[1],
+                contribution_id: createUuidV7(),
+                project_id: createUuidV7(),
+                chapter_id: null,
+                basis_id,
+                kind: "discussion",
+                source: "external_cli",
+                executor,
+                created_at: new Date().toISOString()
+              }
+            })
+          );
+        });
+      })
+    );
+    const input = { basis_id, kind: "discussion", text: "保留空行\r\n\n尾空格  " };
+    await withTerminal(origin, async ({ send }) => {
+      for (const { send: executor } of cases) {
+        expect(await send({ op: "submit", operation_id: createUuidV7(), ...input, executor })).toEqual({
+          error_code: "system.dependency_unavailable"
+        });
+      }
+    });
+    expect(calls).toStrictEqual(cases.map(({ send }) => (send ? { ...input, executor: send } : input)));
+  }, 30000);
   it("#414 丢失提交响应时只发一个 POST，查回两次都能定位首条记录", async () => {
     const operation_id = createUuidV7(),
       basis_id = createUuidV7();

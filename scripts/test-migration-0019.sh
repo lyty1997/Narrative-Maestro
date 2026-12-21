@@ -593,4 +593,45 @@ if output="$(psql_db "$TEST_DB" < "$director_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove persisted Director executors' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT string_agg(executor,',' ORDER BY expected_revision) FROM cli_director_turns")" "codex,antigravity" "0039 拒绝回退后保留全部署名"
-echo "✓ 旧库升级、回退保护及 0020–0039 升级通过"
+echo "▶ #523 旧稿无署名且原采纳引用保留，已署名原件不允许有损降级"
+link_migrations 40 40
+contribution_down=packages/core/migrations/0040_cli_contribution_executors.down.sql
+old_contributions="SELECT sha256(convert_to(jsonb_agg(to_jsonb(c)-'executor' ORDER BY c.id)::text,'UTF8'))
+                   FROM cli_contributions c JOIN draft_adoptions a ON a.cli_contribution_id=c.id"
+prior_contributions="$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")"
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_contributions WHERE executor IS NULL")" "1" "0040 旧稿保持未声明"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0040 升级保留原件"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$contribution_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0040_cli_contribution_executors';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$contribution_down"
+    expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0040 回退保留旧稿"
+  fi
+done
+if output="$(psql_db "$TEST_DB" <<< "UPDATE cli_contributions SET executor='unknown'" 2>&1)"; then
+  echo "✗ 0040 接受未知署名" >&2
+  exit 1
+fi
+grep -Fq 'cli_contribution_executor' <<< "$output"
+psql_db "$TEST_DB" <<< "UPDATE cli_contributions SET executor='external_agent'"
+# 只有迁移管理员能看全表。模拟误用受行权限限制的表所有者，不能把不可见的旧稿当作未署名。
+if output="$({
+  printf 'ALTER TABLE public.cli_contributions OWNER TO :"fixture_owner";\nSET LOCAL ROLE :"fixture_owner";\n'
+  cat "$contribution_down"
+  echo "ROLLBACK;"
+} | psql_db "$TEST_DB" -v fixture_owner="$TEST_APP_ROLE" 2>&1)"; then
+  echo "✗ 0040 受行权限限制时仍能删除署名列" >&2
+  exit 1
+fi
+grep -Fq 'query would be affected by row-level security policy for table "cli_contributions"' <<< "$output"
+if output="$(psql_db "$TEST_DB" < "$contribution_down" 2>&1)"; then
+  echo "✗ 0040 丢失已声明的通用助手署名" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove persisted contribution executors' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT executor FROM cli_contributions")" "external_agent" "0040 保留通用助手声明"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0040 拒绝降级后原稿与采纳不变"
+echo "✓ 旧库升级、回退保护及 0020–0040 升级通过"

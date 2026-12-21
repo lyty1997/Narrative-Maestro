@@ -180,13 +180,13 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     async (c) => {
       if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
       const operationId = cliOperationId(c, "cli.contribution.create");
-      const { basis_id, kind, text } = await parseJsonBody(c, CliContributionRequestSchema, {
+      const { basis_id, kind, text, executor } = await parseJsonBody(c, CliContributionRequestSchema, {
         strictUtf8: true
       });
       const outcome = await service.submit(
         digest(c.req.header("Authorization")),
         operationId,
-        { basisId: basis_id, kind, text },
+        { basisId: basis_id, kind, text, ...(executor !== undefined && { executor }) },
         c.get("requestContext")
       );
       if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);

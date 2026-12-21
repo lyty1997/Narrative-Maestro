@@ -260,11 +260,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
           const checked = parseContentSafetyResult(await deps.contentSafetyService.check(input.text, source));
           if (!checked.ok) throw new ContentSafetyDomainError(source, checked);
           await currentCliGrant(tx, current);
-          return confirmCliWrite(
-            tx,
-            current,
-            await tx.cli.contribute(current, operationId, input.kind, input.text)
-          );
+          return confirmCliWrite(tx, current, await tx.cli.contribute(current, operationId, input));
         }
       );
       // 命中幂等快照时没有执行写事务。撤权后不交付历史回执，原章后来变更不抹去成功事实。

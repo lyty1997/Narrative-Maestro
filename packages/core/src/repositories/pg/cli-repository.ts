@@ -8,9 +8,9 @@ import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CliAllowSchema,
+  CliExecutorSchema,
   CliKindSchema,
   createUuidV7,
-  type CliKind,
   CliGrantStateSchema,
   CliMaterialsSchema,
   UuidSchema
@@ -24,6 +24,7 @@ import type {
   CliGrantRecord,
   CliIdentityReader,
   CliRepository,
+  CliContributionInput,
   CliContributionQuery,
   CliStoredContribution,
   CliReceiptRecord
@@ -51,15 +52,31 @@ const Target = z.strictObject({
   hasDraft: z.boolean()
 });
 const owner = and(eq(grants.tenantId, tenantId), eq(grants.userId, userId));
-const historyFields = {
+const receiptFields = {
   id: contributions.id,
   operationId: contributions.operationId,
   projectId: contributions.projectId,
-  chapterId: grants.chapterId,
   basisId: contributions.basisId,
   kind: contributions.kind,
+  executor: contributions.executor,
   createdAt: contributions.createdAt
 };
+const historyFields = { ...receiptFields, chapterId: grants.chapterId };
+type ReceiptRow = Pick<typeof contributions.$inferSelect, keyof typeof receiptFields>;
+
+// 只取交稿当时的声明。旧记录在响应和幂等快照中都必须省略该字段。
+function mapReceipt(row: ReceiptRow, chapterId: string | null): CliReceiptRecord {
+  return {
+    id: row.id,
+    operationId: row.operationId,
+    projectId: row.projectId,
+    chapterId,
+    basisId: row.basisId,
+    kind: CliKindSchema.parse(row.kind),
+    ...(row.executor !== null && { executor: CliExecutorSchema.parse(row.executor) }),
+    createdAt: row.createdAt
+  };
+}
 const historyOwner = and(owner, eq(contributions.tenantId, tenantId), eq(contributions.userId, userId));
 const historyLink = and(
   eq(contributions.grantId, grants.id),
@@ -210,14 +227,7 @@ export class PgCliRepository implements CliRepository {
   async receipt(grant: CliGrantRecord, operationId: string): Promise<CliReceiptRecord | null> {
     // 只读同一授权已落库的回执字段。原章来自不可修改的授权，查询不取正文。
     const [row] = await this.tx
-      .select({
-        id: contributions.id,
-        operationId: contributions.operationId,
-        kind: contributions.kind,
-        projectId: contributions.projectId,
-        basisId: contributions.basisId,
-        createdAt: contributions.createdAt
-      })
+      .select(receiptFields)
       .from(contributions)
       .where(
         and(
@@ -229,7 +239,7 @@ export class PgCliRepository implements CliRepository {
           eq(contributions.basisId, grant.basisId)
         )
       );
-    return row ? { ...row, kind: CliKindSchema.parse(row.kind), chapterId: grant.chapterId } : null;
+    return row ? mapReceipt(row, grant.chapterId) : null;
   }
   async contributions(projectId: string, input: CliContributionQuery): Promise<Page<CliReceiptRecord>> {
     const filter = {
@@ -276,7 +286,7 @@ export class PgCliRepository implements CliRepository {
     );
     return {
       ...page,
-      items: page.items.map(({ record }) => ({ ...record, kind: CliKindSchema.parse(record.kind) }))
+      items: page.items.map(({ record }) => mapReceipt(record, record.chapterId))
     };
   }
   async contribution(projectId: string, id: string): Promise<CliStoredContribution | null> {
@@ -285,13 +295,12 @@ export class PgCliRepository implements CliRepository {
       .from(contributions)
       .innerJoin(grants, historyLink)
       .where(and(historyOwner, eq(contributions.projectId, projectId), eq(contributions.id, id)));
-    return row ? { ...row, kind: CliKindSchema.parse(row.kind) } : null;
+    return row ? { ...mapReceipt(row, row.chapterId), grantId: row.grantId, text: row.text } : null;
   }
   async contribute(
     grant: CliGrantRecord,
     operationId: string,
-    kind: CliKind,
-    text: string
+    input: CliContributionInput
   ): Promise<CliReceiptRecord> {
     // RLS 在真正写入时才判定时限。回滚本次 INSERT 后用原事务复查，不能将其他权限错误吞作过期。
     const [row] = await this.tx
@@ -306,12 +315,13 @@ export class PgCliRepository implements CliRepository {
             grantId: grant.id,
             basisId: grant.basisId,
             operationId,
-            kind,
-            body: text,
+            kind: input.kind,
+            executor: input.executor ?? null,
+            body: input.text,
             source: "external_cli"
           })
           .onConflictDoNothing({ target: [contributions.grantId, contributions.operationId] })
-          .returning({ id: contributions.id, createdAt: contributions.createdAt })
+          .returning(receiptFields)
       )
       .catch(async (error: unknown) => {
         if (
@@ -324,13 +334,6 @@ export class PgCliRepository implements CliRepository {
         throw error;
       });
     if (!row) throw new DomainError("request.idempotency_conflict");
-    return {
-      ...row,
-      operationId,
-      kind,
-      projectId: grant.projectId,
-      chapterId: grant.chapterId,
-      basisId: grant.basisId
-    };
+    return mapReceipt(row, grant.chapterId);
   }
 }

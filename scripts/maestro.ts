@@ -131,11 +131,12 @@ function explain(result: Result, action?: Command["op"]): string {
   if ("project_id" in result && !("scope" in result) && !("contribution_id" in result))
     return bookLine(result);
   if ("contribution_id" in result) {
+    const author = cliExecutorLabel(result.executor);
     if (action === "receipt") {
       const time = new Date(result.created_at).toLocaleString("zh-CN");
-      return `已核对，${time} 已收到外部助手的${titles[result.kind]}。本次查询不会改稿。操作号 ${result.operation_id}。`;
+      return `已核对，${time} 已收到${author}的${titles[result.kind]}。本次查询不会改稿。操作号 ${result.operation_id}。`;
     }
-    return `已收到外部助手的${titles[result.kind]}。原稿未改动。操作号 ${result.operation_id}。`;
+    return `已收到${author}的${titles[result.kind]}。原稿未改动。操作号 ${result.operation_id}。`;
   }
   if ("question" in result)
     return ["作者的问题", safe(result.question), ...result.materials.map(showOriginal)].join("\n\n");
@@ -277,8 +278,8 @@ async function main(): Promise<number> {
                 pending: result.operation === "cli.director.chat" ? result.turn_id : null
               };
           } else {
-            const { operation_id, basis_id, kind, text } = command;
-            result = await submit(connection, operation_id, { basis_id, kind, text });
+            const { operation_id, basis_id, kind, text, executor } = command;
+            result = await submit(connection, operation_id, { basis_id, kind, text, executor });
           }
         } catch {
           controller.signal.throwIfAborted();
