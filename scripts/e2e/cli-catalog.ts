@@ -63,6 +63,7 @@ await checkBrowsers(async (context, peer, width) => {
         for (const label of [title, "雨中灯火 · 续篇 " + String(width)])
           await dialog.getByRole("checkbox", { name: label, exact: true }).check();
       } else await dialog.getByRole("checkbox", { name: /勾选当前全部/u }).check();
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对书目").click();
       return dialog;
     };
@@ -115,12 +116,14 @@ await checkBrowsers(async (context, peer, width) => {
     const single = await open(page);
     await single.getByLabel("配对码").fill(code);
     await single.getByLabel("想请助手做什么").fill("讨论开场。");
+    await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
     await button(page, "核对授权").click();
     await button(page, "确认授权").click();
     await single.getByText(/配对码已用过/u).waitFor();
     await button(page, "返回修改").click();
     await withTerminal(api, async (terminal) => {
       await single.getByLabel("配对码").fill(terminal.code);
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "确认授权").click();
       await button(page, "收回授权").waitFor();

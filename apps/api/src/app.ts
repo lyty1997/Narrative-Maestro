@@ -15,6 +15,7 @@ import type {
   AuthService,
   ChapterService,
   CliService,
+  ValkeyClient,
   DirectorService,
   DirectorSideService,
   OutlineService,
@@ -34,6 +35,7 @@ import { dynamicJsonBodyLimit } from "./middleware/json-body-limit.ts";
 import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
+import { createPreviewRoutes, previewRateLimit } from "./routes/cli-preview.ts";
 import { createCliRoutes } from "./routes/cli.ts";
 import { createActivityRoutes, createGrantRoutes, createCatalogGrantRoutes } from "./routes/cli-grants.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
@@ -45,6 +47,7 @@ import type { AppEnv } from "./types.ts";
 
 export interface AppDeps {
   readonly cliService?: CliService;
+  readonly valkeyClient?: Pick<ValkeyClient, "eval">;
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
@@ -72,6 +75,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   if (cliEnabled)
     for (const scopedPath of [
       CLI_GRANT_ACTIVITY_PATH,
+      "/api/v1/cli-pair-previews",
       "/api/v1/cli-catalog-grants/*",
       "/api/v1/projects/:projectId/cli-grants/*",
       "/api/v1/projects/:projectId/cli-contributions/*",
@@ -109,10 +113,15 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 注册顺序即执行顺序：use 必须先于 route，否则中间件不覆盖后挂的路由。
   // 业务 DomainError → AppError 的翻译在全局 onError 里做（经 app.route 挂载的子 app handler 抛错直达根 onError）。
   app.use("/api/v1/*", authBoundary(deps.authService, deps.config));
+  if (cliEnabled) {
+    if (!deps.valkeyClient) throw new Error("本机协作缺少预览频控连接");
+    app.use("/api/v1/cli-pair-previews", previewRateLimit(deps.valkeyClient));
+  }
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.use("/api/v1/*", guardCliGrantKeys);
   app.use("/api/v1/*", dynamicJsonBodyLimit);
   if (cliEnabled && deps.cliService) {
+    app.route("/api/v1/cli-pair-previews", createPreviewRoutes(deps.cliService));
     app.route(CLI_GRANT_ACTIVITY_PATH, createActivityRoutes(deps.cliService, deps.config));
     app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService, deps.config));
     app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));

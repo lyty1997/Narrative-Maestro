@@ -45,6 +45,16 @@ export class AppError extends Error {
   }
 }
 
+export class RateLimitError extends AppError {
+  constructor(
+    readonly limit: number,
+    readonly remaining: number,
+    readonly retryAfter: number
+  ) {
+    super("request.rate_limit_exceeded");
+  }
+}
+
 /**
  * 409 冲突错误：额外携带服务端当前值快照 current（供前端对比 / 覆盖 / 放弃，§2.2a）。
  * onError 命中本类时在响应体加 `current` 字段。

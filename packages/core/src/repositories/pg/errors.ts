@@ -46,6 +46,11 @@ function readPgError(err: unknown): postgres.PostgresError | null {
   return null;
 }
 
+export function isCheckViolation(err: unknown, name: string): boolean {
+  const pg = readPgError(err);
+  return pg?.code === "23514" && pg.constraint_name === name;
+}
+
 export function isInsufficientPrivilege(err: unknown): boolean {
   return readPgError(err)?.code === "42501";
 }

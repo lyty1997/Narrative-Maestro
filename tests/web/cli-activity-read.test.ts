@@ -5,7 +5,11 @@
  */
 
 import { afterEach, expect, it, vi } from "vitest";
-import { createUuidV7 as uuid, type CliCatalogGrant, type CliListedGrant } from "@narrative-maestro/shared";
+import {
+  createUuidV7 as uuid,
+  type CliBoundCatalogGrant,
+  type CliBoundGrant
+} from "@narrative-maestro/shared";
 import { readClocks } from "../../apps/web/src/features/cli/activity-api.ts";
 import { grantPage } from "../../apps/web/src/features/cli/api.ts";
 import { catalogPage } from "../../apps/web/src/features/cli/catalog-api.ts";
@@ -15,13 +19,14 @@ vi.mock("../../apps/web/src/features/cli/catalog-api.ts", () => ({ catalogPage: 
 
 const book = uuid();
 const signal = new AbortController().signal;
-const base = (state: CliListedGrant["state"]) => ({
+const base = (state: CliBoundGrant["state"]) => ({
   grant_id: uuid(),
+  binding: null,
   state,
   created_at: new Date().toISOString(),
   expires_at: new Date(Date.now() + 3600000).toISOString()
 });
-const grant = (state: CliListedGrant["state"]): CliListedGrant => ({
+const grant = (state: CliBoundGrant["state"]): CliBoundGrant => ({
   ...base(state),
   scope: "project",
   project_id: book,
@@ -31,7 +36,7 @@ const grant = (state: CliListedGrant["state"]): CliListedGrant => ({
   materials: [],
   chapter_id: null
 });
-const catalog = (): CliCatalogGrant => ({ ...base("active"), project_ids: [book] });
+const catalog = (): CliBoundCatalogGrant => ({ ...base("active"), project_ids: [book] });
 afterEach(() => {
   vi.resetAllMocks();
 });

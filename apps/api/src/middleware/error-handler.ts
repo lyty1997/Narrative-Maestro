@@ -14,7 +14,7 @@ import type { Context } from "hono";
 import { databaseErrorDiagnostic } from "@narrative-maestro/core";
 import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 
-import { AppError, ConflictError, ContentSafetyError } from "../lib/app-error.ts";
+import { AppError, ConflictError, ContentSafetyError, RateLimitError } from "../lib/app-error.ts";
 import { isDomainError, translateDomainError } from "../lib/domain-error-translator.ts";
 import { errorLogFields, logPath } from "../lib/logger.ts";
 import { stringifyJsonWithFallback } from "../lib/stack-safe-json.ts";
@@ -52,7 +52,7 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
       // message（人读）由 pino msg 参数承载，避免与结构化字段同名重复；缺 logMessage 时退化为 code。
       database === null ? (normalized.logMessage ?? normalized.code) : normalized.code
     );
-    return jsonResponse(
+    const response = jsonResponse(
       {
         error_code: normalized.code,
         params: normalized.params,
@@ -70,6 +70,12 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
       },
       normalized.httpStatus
     );
+    if (normalized instanceof RateLimitError) {
+      response.headers.set("Retry-After", String(normalized.retryAfter));
+      response.headers.set("RateLimit-Limit", String(normalized.limit));
+      response.headers.set("RateLimit-Remaining", String(normalized.remaining));
+    }
+    return response;
   }
 
   // 日志和响应均不序列化驱动异常本身。

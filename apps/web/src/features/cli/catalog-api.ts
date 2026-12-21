@@ -7,6 +7,7 @@
 import { z } from "zod";
 import {
   CliCatalogGrantSchema,
+  CliBoundCatalogGrantSchema,
   CliCatalogRequestSchema,
   UuidSchema,
   type CliCatalogGrant,
@@ -46,8 +47,8 @@ const list = defineEndpoint({
     if (cursor) query.set("cursor", cursor);
     return url + "?" + query.toString();
   },
-  responseSchema: z.array(CliCatalogGrantSchema).max(limit),
-  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+  responseSchema: z.array(CliBoundCatalogGrantSchema).max(limit),
+  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 2 }
 });
 export interface BookChoice {
   id: string;

@@ -129,6 +129,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await denied(first);
       let dialog = await open(page);
       await emptyQuestion(dialog, first.code);
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "取消").click();
       await dialog.waitFor({ state: "hidden" });
@@ -151,9 +152,11 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.ok(!(await chat.isChecked()));
       await chat.check();
       await dialog.getByRole("checkbox", { name: "讨论建议" }).check();
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "返回修改").click();
       await dialog.getByLabel("配对码").fill(second.code);
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await dialog.getByText(/只交出问题/u).waitFor();
       await dialog.getByText(/上面的问题不会自动发送/u).waitFor();
@@ -209,6 +212,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await dialog.getByLabel("目标章节").selectOption(fixture.chapter.id);
       await dialog.locator("summary").click();
       await dialog.getByRole("checkbox", { name: /第1章安排/u }).check();
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await dialog.getByText(/只交出上面/u).waitFor();
       await cleanShot(dialog, String(width) + "-review");
@@ -274,6 +278,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await denied(second);
       await button(page, "新增授权").click();
       await emptyQuestion(dialog, first.code);
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "确认授权").click();
       await dialog.getByText(/这个配对码已用过/u).waitFor();
@@ -355,6 +360,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
     await original.locator("summary").click();
     await original.getByRole("checkbox", { name: /秋雨入城 · 正式版/u }).check();
     await original.getByRole("checkbox", { name: "整章候选稿" }).check();
+    await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
     await button(page, "核对授权").click();
     await button(page, "确认授权").click();
     await button(page, "收回授权").waitFor();
@@ -373,6 +379,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       const dialog = await open(page);
       await button(page, "新增授权").click();
       await emptyQuestion(dialog, pending.code);
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "确认授权").waitFor();
       const tab = await context.newPage();

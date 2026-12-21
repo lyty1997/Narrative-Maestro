@@ -8,6 +8,8 @@ import { createHash } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
 import {
+  CliBoundGrantSchema,
+  CliBoundCatalogGrantSchema,
   CliGrantRequestSchema,
   CliGrantActivitySchema,
   CliGrantActivityResultSchema,
@@ -34,6 +36,12 @@ import {
 } from "../lib/wire/cli-mapper.ts";
 import type { AppEnv } from "../types.ts";
 import { parseJsonBody } from "../lib/parse.ts";
+
+function versioned(c: Context<AppEnv>) {
+  const v = c.req.header("X-Maestro-Version");
+  if (v !== undefined && v !== "2") throw new AppError("request.validation_failed");
+  return v === "2";
+}
 
 export function cliOperationId(
   c: Context<AppEnv>,
@@ -109,8 +117,17 @@ export function createCatalogGrantRoutes(service: CliService, config: AppConfig)
   routes.get("/", async (c) => {
     strictQuery(c, ["limit", "cursor"]);
     const { query, cursor } = parsePageQuery(c);
+    const v2 = versioned(c);
     const page = await service.catalog.list(c.get("tenantContext"), query);
-    return okList(c, page.items.map(catalogResource), toPageMeta(page.nextCursor, query.limit, cursor));
+    return okList(
+      c,
+      page.items.map((g) =>
+        v2
+          ? CliBoundCatalogGrantSchema.parse({ ...catalogResource(g), binding: g.binding ?? null })
+          : catalogResource(g)
+      ),
+      toPageMeta(page.nextCursor, query.limit, cursor)
+    );
   });
   routes.post("/", async (c) => {
     strictQuery(c);
@@ -120,6 +137,7 @@ export function createCatalogGrantRoutes(service: CliService, config: AppConfig)
       issuingSession(c, config),
       {
         pairCode: body.pair_code,
+        ...(body.session_id !== undefined && { pairSessionId: body.session_id }),
         projectIds: body.project_ids
       },
       requireCommandContext(c, "cli.catalog.authorize")
@@ -201,6 +219,7 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
       {
         projectId,
         pairCode: body.pair_code,
+        ...(body.session_id !== undefined && { pairSessionId: body.session_id }),
         question: body.question,
         materials: body.materials,
         allow: body.allow,
@@ -217,8 +236,15 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
     strictQuery(c, ["cursor", "limit"]);
     const projectId = resourceId(c.req.param("projectId"));
     const { query, cursor } = parsePageQuery(c);
+    const v2 = versioned(c);
     const page = await service.list(c.get("tenantContext"), projectId, query);
-    return okList(c, page.items.map(listedGrant), toPageMeta(page.nextCursor, query.limit, cursor));
+    return okList(
+      c,
+      page.items.map((g) =>
+        v2 ? CliBoundGrantSchema.parse({ ...listedGrant(g), binding: g.binding ?? null }) : listedGrant(g)
+      ),
+      toPageMeta(page.nextCursor, query.limit, cursor)
+    );
   });
   routes.post("/:projectId/cli-grants/:grantId/director/turns", (c) =>
     askDirector(c, service, {

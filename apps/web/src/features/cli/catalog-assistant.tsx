@@ -9,9 +9,8 @@
 import * as React from "react";
 import {
   CliCatalogRequestSchema,
-  CliPairCodeSchema,
   type CliCatalogRequest,
-  type CliCatalogGrant
+  type CliBoundCatalogGrant
 } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
@@ -19,6 +18,7 @@ import { catalogBooks, catalogPage, saveCatalog, type BookChoice } from "./catal
 import { CliLauncher, useGrantClocks } from "./launcher.tsx";
 import { announceGrantChange, cliMutation, type CliLifetime } from "./lifetime.ts";
 import type { CliMutation } from "./api.ts";
+import { usePairReview, pairName } from "./pair-preview.tsx";
 import styles from "./assistant.module.css";
 
 const states = { active: "允许查找", revoked: "已收回", expired: "已自动收回", session_ended: "登录已结束" };
@@ -26,31 +26,31 @@ const when = (at: string) =>
   new Date(at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "medium", hour12: false });
 type Change = CliCatalogRequest | string;
 function Picker({
+  owner,
   books,
   busy,
   save,
   cancel
 }: {
+  owner: CliLifetime;
   books: BookChoice[];
   busy: boolean;
   save: (input: Change) => void;
   cancel: () => void;
 }): React.ReactElement {
-  const [code, setCode] = React.useState("");
+  const pair = usePairReview<CliCatalogRequest>(owner);
+  const { code, preview } = pair;
   const [selected, setSelected] = React.useState<string[]>([]);
-  const [preview, setPreview] = React.useState<CliCatalogRequest | null>(null);
   const snapshot = CliCatalogRequestSchema.safeParse({ pair_code: code, project_ids: selected });
   const over = snapshot.success && new TextEncoder().encode(JSON.stringify(snapshot.data)).length > 32 * 1024;
-  const start = React.useRef<HTMLHeadingElement>(null);
-  React.useLayoutEffect(() => {
-    if (preview) start.current?.focus();
-  }, [preview]);
+  if (pair.waiting) return pair.waiting;
   if (preview)
     return (
       <div className={styles["stack"]}>
-        <h3 ref={start} tabIndex={-1}>
+        <h3 ref={pair.title} tabIndex={-1}>
           允许助手找到这 {preview.project_ids.length} 本书？
         </h3>
+        {pair.notice}
         <ul className={styles["choices"]}>
           {books
             .filter((book) => preview.project_ids.includes(book.id))
@@ -67,7 +67,7 @@ function Picker({
             type="button"
             disabled={busy}
             onClick={() => {
-              setPreview(null);
+              pair.reset();
             }}
           >
             返回修改
@@ -89,22 +89,7 @@ function Picker({
   return (
     <div className={styles["stack"]}>
       <p>仅分享选中作品的书名、编号和更新时间。原稿和对话仍然保密。</p>
-      <label>
-        配对码
-        <input
-          autoComplete="off"
-          autoCapitalize="off"
-          spellCheck={false}
-          placeholder="粘贴你刚启动的本机工具显示的码"
-          value={code}
-          onChange={(e) => {
-            setCode(e.target.value.trim());
-          }}
-        />
-      </label>
-      {code && !CliPairCodeSchema.safeParse(code).success ? (
-        <p role="alert">配对码不完整，请重新复制。</p>
-      ) : null}
+      {pair.field}
       <fieldset>
         <legend>允许查找哪些书</legend>
         <label>
@@ -144,7 +129,7 @@ function Picker({
           disabled={busy || !snapshot.success || over}
           className={styles["primary"]}
           onClick={() => {
-            if (snapshot.success) setPreview(snapshot.data);
+            if (snapshot.success) void pair.check(snapshot.data);
           }}
         >
           核对书目
@@ -158,7 +143,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [books, setBooks] = React.useState<BookChoice[] | null>(null);
   const [unavailable, setUnavailable] = React.useState(false);
-  const [grants, setGrants] = React.useState<CliCatalogGrant[]>([]);
+  const [grants, setGrants] = React.useState<CliBoundCatalogGrant[]>([]);
   const [next, setNext] = React.useState<string | null>(null);
   const [editing, setEditing] = React.useState(false);
   const [busy, setBusy] = React.useState(true);
@@ -225,7 +210,8 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
       const result = await saveCatalog(input, operation);
       owner.check();
       pending.current = null;
-      if (typeof input === "string") setGrants((old) => old.map((g) => (g.grant_id === input ? result : g)));
+      if (typeof input === "string")
+        setGrants((old) => old.map((g) => (g.grant_id === input ? { ...g, ...result } : g)));
       else {
         setEditing(false);
         await refresh(null, owner.signal);
@@ -270,6 +256,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
           {editing ? (
             books ? (
               <Picker
+                owner={owner}
                 books={books}
                 busy={busy}
                 save={(input) => {
@@ -310,6 +297,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
                   <h3>
                     {states[g.state]} · {when(g.created_at)}
                   </h3>
+                  <p>{pairName(g.binding)}</p>
                   <ul className={styles["choices"]}>
                     {g.project_ids.map((id) => (
                       <li key={id}>{titles.get(id) ?? (books ? "已不可见的作品" : "暂时无法显示书名")}</li>

@@ -12,6 +12,8 @@
  */
 export * from "./context.ts";
 export * from "./repositories/cli-repository.ts";
+export type { CliCredential, CliSessionProof, CliChannel } from "./repositories/cli-pair.ts";
+export { cliSessionProof } from "./services/cli-pair.ts";
 export * from "./services/cli-service.ts";
 export * from "./domain/records.ts";
 export * from "./domain/review-report.ts";

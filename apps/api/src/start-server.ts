@@ -39,6 +39,7 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
   const app = createApp({
     authService: container.authService,
     cliService: container.cliService,
+    valkeyClient: container.valkeyClient,
     projectService: container.projectService,
     chapterService: container.chapterService,
     materialService: container.materialService,

@@ -26,6 +26,7 @@ beforeAll(async () => {
   cli = await openCliFixture();
   f = await openAuthorFixture(undefined, undefined, () => ({
     config: loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" }),
+    valkeyClient: cli.valkeyClient,
     cliService: cli.cliService
   }));
 });

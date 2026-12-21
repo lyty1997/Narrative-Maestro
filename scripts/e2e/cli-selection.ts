@@ -44,6 +44,7 @@ export async function findSample(
           throw new Error("无法填写临时书目码");
         });
       await dialog.getByRole("checkbox", { name: title, exact: true }).check();
+      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对书目").click();
       await button(page, "确认允许查找").click();
       await button(page, "收回书目许可").waitFor();

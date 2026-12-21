@@ -9,7 +9,6 @@
 import * as React from "react";
 import {
   CliGrantRequestSchema,
-  CliPairCodeSchema,
   type CliGrantRequest,
   type CliKind,
   type CliMaterial
@@ -24,6 +23,7 @@ import {
 } from "./materials.ts";
 import { HistoryPicker, SharedHistory, type SharedPair } from "./history-picker.tsx";
 import type { CliLifetime } from "./lifetime.ts";
+import { usePairReview } from "./pair-preview.tsx";
 import styles from "./assistant.module.css";
 
 interface EditorProps {
@@ -46,14 +46,14 @@ export function GrantEditor({
   submit,
   cancel
 }: EditorProps): React.ReactElement {
-  const [code, setCode] = React.useState("");
+  const pair = usePairReview<CliGrantRequest>(owner);
+  const { code, preview } = pair;
   const [question, setQuestion] = React.useState("");
   const [history, setHistory] = React.useState<SharedPair[]>([]);
   const [chat, setChat] = React.useState(false);
   const [chapter, setChapter] = React.useState("");
   const [selected, setSelected] = React.useState<CliMaterial[]>([]);
   const [actions, setActions] = React.useState<CliKind[]>([]);
-  const [preview, setPreview] = React.useState<CliGrantRequest | null>(null);
   const reviewable = selected.some((m) => m.id === chapter && (m.kind === "draft" || m.kind === "chapter"));
   const permitted = (kind: CliKind): boolean =>
     kind === "discussion" || (kind === "draft" ? !!chapter : reviewable);
@@ -77,10 +77,14 @@ export function GrantEditor({
     setSelected(next);
     if (!checked && ref.id === chapter) setActions(allow.filter((k) => k !== "review_note"));
   };
+  if (pair.waiting) return pair.waiting;
   if (preview)
     return (
       <div className={styles["stack"]}>
-        <h3>请核对本次授权</h3>
+        <h3 ref={pair.title} tabIndex={-1}>
+          请核对本次授权
+        </h3>
+        {pair.notice}
         <p>
           配对码 {preview.pair_code.slice(0, 5)}…{preview.pair_code.slice(-5)} · {target}
         </p>
@@ -121,7 +125,7 @@ export function GrantEditor({
           <button
             type="button"
             onClick={() => {
-              setPreview(null);
+              pair.reset();
             }}
             disabled={busy}
           >
@@ -142,22 +146,7 @@ export function GrantEditor({
     );
   return (
     <div className={styles["stack"]}>
-      <label>
-        配对码
-        <input
-          autoComplete="off"
-          spellCheck={false}
-          autoCapitalize="off"
-          placeholder="仅粘贴你刚启动的本机工具显示的码"
-          value={code}
-          onChange={(e) => {
-            setCode(e.target.value.trim());
-          }}
-        />
-      </label>
-      {code && !CliPairCodeSchema.safeParse(code).success ? (
-        <p role="alert">配对码不完整，请重新复制。</p>
-      ) : null}
+      {pair.field}
       <label>
         想请助手做什么
         <textarea
@@ -260,7 +249,7 @@ export function GrantEditor({
           className={styles["primary"]}
           disabled={!parsed.success || busy}
           onClick={() => {
-            if (parsed.success) setPreview(parsed.data);
+            if (parsed.success) void pair.check(parsed.data);
           }}
         >
           核对授权

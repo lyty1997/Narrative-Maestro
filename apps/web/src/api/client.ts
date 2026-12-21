@@ -43,6 +43,7 @@ export interface EndpointPolicy {
   readonly csrf: CsrfPolicy;
   readonly idempotency: IdempotencyPolicy;
   readonly response: ResponseKind;
+  readonly cliReadVersion?: 2;
 }
 
 export interface JsonEndpointPolicy extends EndpointPolicy {
@@ -296,8 +297,10 @@ function assertEndpointDefinition(definition: RuntimeEndpointDefinition): void {
   }
   const rawCsrfPolicy: unknown = Reflect.get(definition.policy, "csrf");
   const rawIdempotencyPolicy: unknown = Reflect.get(definition.policy, "idempotency");
+  const version: unknown = Reflect.get(definition.policy, "cliReadVersion");
   const rawResponseKind: unknown = Reflect.get(definition.policy, "response");
   if (
+    (version !== undefined && version !== 2) ||
     (rawCsrfPolicy !== "required" && rawCsrfPolicy !== "none") ||
     (rawIdempotencyPolicy !== "required" && rawIdempotencyPolicy !== "forbidden") ||
     (rawResponseKind !== "json" && rawResponseKind !== "sse")
@@ -433,6 +436,16 @@ function canonicalApiPathname(path: string): string {
 }
 
 function assertPathPolicy(method: HttpMethod, path: string, policy: EndpointPolicy): void {
+  if (
+    policy.cliReadVersion !== undefined &&
+    (method !== "GET" ||
+      policy.response !== "json" ||
+      !(
+        path === "/api/v1/cli-catalog-grants" ||
+        /^\/api\/v1\/projects\/[^/]+\/cli-grants(?:\/[^/]+)?$/u.test(path)
+      ))
+  )
+    throw contractError("policy_conflict", "只有授权读取入口可以选择委托协议");
   const isWrite = !SAFE_METHODS.has(method);
   if (isWrite && path.startsWith("/api/v1/") && policy.csrf !== "required") {
     throw contractError("policy_conflict", "/api/v1/* 写请求必须显式要求 CSRF");
@@ -525,6 +538,7 @@ function buildHeaders(prepared: PreparedRequest, csrfToken: string | undefined):
   const headers = new Headers();
   headers.set("Accept", prepared.policy.response === "sse" ? "text/event-stream" : "application/json");
   headers.set("X-Trace-Id", prepared.context.traceId);
+  if (prepared.policy.cliReadVersion === 2) headers.set("X-Maestro-Version", "2");
   if (prepared.bodyText !== undefined) {
     headers.set("Content-Type", "application/json");
   }

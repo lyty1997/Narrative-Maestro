@@ -15,14 +15,13 @@ import {
   CliMaterialsSchema,
   UuidSchema
 } from "@narrative-maestro/shared";
-import type { Page, PageQuery, TenantContext } from "../../context.ts";
+import type { Page, PageQuery } from "../../context.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import { cliGrants as grants, cliContributions as contributions, projects } from "../../db/schema.ts";
 import { DomainError } from "../../errors.ts";
 import type {
   CliGrantInsert,
   CliGrantRecord,
-  CliIdentityReader,
   CliRepository,
   CliContributionInput,
   CliContributionQuery,
@@ -37,6 +36,8 @@ import { isInsufficientPrivilege, isUniqueViolation } from "./errors.ts";
 import {
   tenantId,
   userId,
+  preparePair,
+  grantBinding,
   sessionFields,
   pairConflict,
   grantState,
@@ -96,24 +97,20 @@ const HistoryCursor = CreatedCursor.extend({
   chapter: UuidSchema.optional(),
   operation: UuidSchema.optional()
 });
-export class PgCliIdentityReader implements CliIdentityReader {
-  constructor(private readonly tx: DbTransaction) {}
-  async resolve(pairCode: string): Promise<TenantContext | null> {
-    const rows = await this.tx.execute(sql`SELECT tenant_id, user_id FROM public.cli_principal(${pairCode})`);
-    const row = rows[0];
-    return row
-      ? { tenantId: UuidSchema.parse(row["tenant_id"]), userId: UuidSchema.parse(row["user_id"]) }
-      : null;
-  }
-}
-
-function mapGrant(row: { record: typeof grants.$inferSelect; title: string; state: string }): CliGrantRecord {
+function mapGrant(row: {
+  record: typeof grants.$inferSelect;
+  title: string;
+  state: string;
+  binding: CliGrantRecord["binding"];
+}): CliGrantRecord {
   const g = row.record;
   return {
     id: g.id,
     projectId: g.projectId,
     chapterId: g.chapterId,
     pairCode: g.pairCode,
+    ...(g.pairSessionId !== null && { pairSessionId: g.pairSessionId }),
+    binding: row.binding ?? null,
     sessionDigest: g.sessionDigest,
     basisId: g.basisId,
     title: row.title,
@@ -143,6 +140,7 @@ export class PgCliRepository implements CliRepository {
         record: grants,
         time: cursorTime(grants.createdAt),
         title: projects.title,
+        binding: grantBinding(grants),
         state: grantState(grants)
       })
       .from(grants)
@@ -155,6 +153,13 @@ export class PgCliRepository implements CliRepository {
         )
       );
   }
+  async lockSource(projectId: string | null, grantId: string): Promise<boolean> {
+    const kind = projectId === null ? "catalog" : "project";
+    const [row] = await this.tx.execute(
+      sql`SELECT public.cli_lock_source(${kind},${projectId}::uuid,${grantId}::uuid) AS active`
+    );
+    return z.boolean().parse(row?.["active"]);
+  }
   async recordActivity(sessionDigest: string, grantId: string, projectId: string | null): Promise<boolean> {
     const scope = projectId === null ? "catalog" : "project";
     const [row] = await this.tx.execute(sql`SELECT public.record_cli_author_activity(
@@ -163,6 +168,7 @@ export class PgCliRepository implements CliRepository {
     return z.boolean().parse(row?.["updated"]);
   }
   async insert(input: CliGrantInsert): Promise<void> {
+    await preparePair(this.tx, input);
     const fields = await sessionFields(this.tx, input.sessionDigest);
     const [created] = await this.tx
       .insert(grants)
@@ -172,6 +178,7 @@ export class PgCliRepository implements CliRepository {
         projectId: input.projectId,
         chapterId: input.chapterId,
         pairCode: input.pairCode,
+        pairSessionId: input.pairSessionId ?? null,
         basisId: input.basisId,
         question: input.question,
         directorChat: input.directorChat ?? false,

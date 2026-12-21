@@ -235,8 +235,35 @@ describe("requestJson", () => {
     expect(call.init).toMatchObject({ method: "GET", credentials: "include", signal: controller.signal });
     expect(headersOf(call).get("accept")).toBe("application/json");
     expect(headersOf(call).get("x-trace-id")).toBe(TRACE_ID);
+    expect(headersOf(call).has("x-maestro-version")).toBe(false);
     expect(headersOf(call).has("x-csrf-token")).toBe(false);
     expect(headersOf(call).has("idempotency-key")).toBe(false);
+  });
+
+  it("只有授权列表的新版读取携带协议头，预览、写入和通用查询禁止混用", async () => {
+    const { calls } = stubFetch(() => successEnvelope({ value: "ok" }));
+    const grants = "/api/v1/projects/" + PROJECT_ID + "/cli-grants";
+    const send = (path: string, method: "GET" | "POST" = "GET") =>
+      requestJson(
+        defineEndpoint({
+          method,
+          path: () => path,
+          requestSchema: EMPTY_REQUEST_SCHEMA,
+          responseSchema: VALUE_SCHEMA,
+          policy: {
+            csrf: method === "POST" ? "required" : "none",
+            idempotency: "forbidden",
+            response: "json",
+            cliReadVersion: 2
+          }
+        }),
+        { input: {}, context: { traceId: TRACE_ID } }
+      );
+    for (const path of [grants + "?limit=20", "/api/v1/cli-catalog-grants"]) await send(path);
+    for (const path of ["/api/v1/probe", "/api/v1/cli-pair-previews", grants + "/x/revoke"])
+      await expect(send(path)).rejects.toMatchObject({ reason: "policy_conflict" });
+    await expect(send(grants, "POST")).rejects.toMatchObject({ reason: "policy_conflict" });
+    expect(calls.map((call) => headersOf(call).get("x-maestro-version"))).toEqual(["2", "2"]);
   });
 
   it("required/forbidden 写请求按显式 policy 注入 CSRF/key，不从 method 猜幂等", async () => {

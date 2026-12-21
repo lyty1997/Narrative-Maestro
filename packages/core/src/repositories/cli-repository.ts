@@ -4,9 +4,11 @@
  * 文件摘要：分离无租户的配对身份核验与限定作者、作品的授权记录。
  */
 
-import type { CliExecutor, CliGrantState, CliKind, CliMaterial } from "@narrative-maestro/shared";
+import type { CliBinding, CliExecutor, CliGrantState, CliKind, CliMaterial } from "@narrative-maestro/shared";
 import type { ConversationMessageRecord } from "../domain/records.ts";
-import type { TenantContext, PageQuery, Page } from "../context.ts";
+import type { CliIdentityReader } from "./cli-pair.ts";
+export type { CliIdentityReader };
+import type { PageQuery, Page } from "../context.ts";
 
 export interface CliTarget {
   readonly revision: number;
@@ -20,6 +22,7 @@ export interface CliGrantInput {
   readonly directorChat?: true;
   readonly historyMessageIds?: readonly string[];
   readonly pairCode: string;
+  readonly pairSessionId?: string;
   readonly question: string;
   readonly materials: readonly CliMaterial[];
   readonly allow: readonly CliKind[];
@@ -33,6 +36,7 @@ export interface CliGrantInsert extends CliGrantInput {
 
 export interface CliGrantRecord extends CliGrantInsert {
   readonly state: CliGrantState;
+  readonly binding?: CliBinding | null;
   readonly createdAt: Date;
   readonly expiresAt: Date;
   readonly title: string;
@@ -68,11 +72,9 @@ export interface CliContributionDetailRecord extends CliReceiptRecord {
   readonly materials: readonly CliMaterial[];
   readonly stale: boolean;
 }
-export interface CliIdentityReader {
-  resolve(pairCode: string): Promise<TenantContext | null>;
-}
 export interface CliCatalogInput {
   readonly pairCode: string;
+  readonly pairSessionId?: string;
   readonly projectIds: readonly string[];
 }
 export interface CliCatalogInsert extends CliCatalogInput {
@@ -83,6 +85,7 @@ export interface CliCatalogRecord {
   readonly id: string;
   readonly projectIds: readonly string[];
   readonly state: CliGrantState;
+  readonly binding?: CliBinding | null;
   readonly createdAt: Date;
   readonly expiresAt: Date;
 }
@@ -179,6 +182,7 @@ export interface CliRepository {
   readonly history: CliHistoryRepository;
   findByCode(pairCode: string): Promise<Pick<CliGrantRecord, "id" | "projectId"> | null>;
   readonly catalog: CliCatalogRepository;
+  lockSource(projectId: string | null, grantId: string): Promise<boolean>;
   insert(grant: CliGrantInsert): Promise<void>;
   recordActivity(sessionDigest: string, grantId: string, projectId: string | null): Promise<boolean>;
   lockByCode(

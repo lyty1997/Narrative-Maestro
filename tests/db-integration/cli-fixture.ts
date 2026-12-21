@@ -61,12 +61,14 @@ export interface CliAuthor extends TenantContext {
   readonly grants: string;
 }
 interface ResponseData {
+  readonly headers?: Headers;
   readonly status: number;
   readonly body: unknown;
   readonly cache: string | null;
 }
 export interface CliFixture {
   readonly cliService: ReturnType<typeof createCliService>;
+  readonly valkeyClient: NonNullable<AppDeps["valkeyClient"]>;
   readonly admin: postgres.Sql;
   readonly leaseService: DirectorMainTurnLeaseService;
   readonly origin: string;
@@ -136,7 +138,8 @@ export async function openCliFixture(
       toGrantSnapshot: grantResource
     });
     const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });
-    const app = createApp({ config, authService, cliService } as AppDeps);
+    const deps = { config, authService, cliService } as AppDeps;
+    const app = createApp({ ...deps, valkeyClient: valkey });
     const server = adapter.createAdaptorServer({
       async fetch(req, env) {
         const response = await app.fetch(req, env);
@@ -168,6 +171,7 @@ export async function openCliFixture(
       admin,
       leaseService,
       cliService,
+      valkeyClient: valkey,
       origin,
       close,
       logout: (token) => authService.endSession(token),
@@ -211,6 +215,7 @@ export async function openCliFixture(
           ...(body === undefined ? {} : { body: JSON.stringify(body) })
         });
         return {
+          headers: response.headers,
           status: response.status,
           cache: response.headers.get("cache-control"),
           body: response.headers.get("content-type")?.startsWith("application/json")

@@ -678,4 +678,34 @@ expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_catalog_gr
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0041 保留已交回建议和采纳"
 psql_db "$TEST_DB" <<< "DELETE FROM nm_meta.schema_migrations WHERE version='0041_cli_author_activity'"
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
-echo "✓ 旧库升级、回退保护及 0020–0041 升级通过"
+echo "▶ #541 旧授权不补签，无新登记时可回退，已有记录禁止丢弃"
+prior_grants="$(psql_db "$TEST_DB" -tAX <<< "$old_grants")"
+link_migrations 42 42
+pair_down="$TEST_ROOT/packages/core/migrations/0042_cli_pair_sessions.down.sql"
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_grants WHERE pair_session_id IS NULL")" "1" "0042 旧单书不补绑定"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_catalog_grants WHERE pair_session_id IS NULL")" "1" "0042 旧书目不补绑定"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_codes WHERE session_id IS NULL AND consumed_at IS NOT NULL")" "2" "0042 旧码保持已消费"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0042 旧交回原件和采纳不变"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$pair_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0042_cli_pair_sessions';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$pair_down"
+    expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_grants")" "$prior_grants" "0042 回退保留旧身份、范围与时限"
+  fi
+done
+psql_db "$TEST_DB" <<'SQL'
+SELECT public.cli_begin_pair('00000000-0000-7000-8000-000000000001',NULL,gen_random_uuid(),
+  'codex','foreground',repeat('Q',42)||'A',repeat('Z',42)||'A');
+SQL
+if output="$(psql_db "$TEST_DB" < "$pair_down" 2>&1)"; then
+  echo "✗ 0042 丢弃了已有申请" >&2
+  exit 1
+fi
+grep -Fq 'cannot discard CLI devices or pair sessions' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessions")" "1" "0042 申请仍在"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_codes")" "3" "0042 保留两份旧码和一份新码"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_codes c JOIN cli_pair_sessions p ON (p.id,p.pair_code)=(c.session_id,c.pair_code) WHERE c.consumed_at IS NULL")" "1" "0042 新申请仅预留"
+echo "✓ 旧库升级、回退保护及 0020–0042 升级通过"

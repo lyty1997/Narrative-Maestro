@@ -4,6 +4,7 @@
  * 文件摘要：签发、查回并撤回作品检索权限，检索前后核对许可且不打开任何正文。
  */
 
+import type { CliCredential } from "../repositories/cli-pair.ts";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type { TenantContext, CommandContext, Page, PageQuery } from "../context.ts";
 import type { TenantDb, IdempotentOutcome } from "../db/transaction.ts";
@@ -27,8 +28,8 @@ export interface CliCatalogService {
   ): Promise<IdempotentOutcome<CliCatalogRecord>>;
   list(ctx: TenantContext, query: PageQuery): Promise<Page<CliCatalogRecord>>;
   revoke(ctx: TenantContext, id: string, opts: CommandContext): Promise<IdempotentOutcome<CliCatalogRecord>>;
-  search(pairCode: string, query: CliSearch): Promise<Page<CliBook>>;
-  show(pairCode: string, id: string): Promise<CliBook>;
+  search(pairCode: CliCredential, query: CliSearch): Promise<Page<CliBook>>;
+  show(pairCode: CliCredential, id: string): Promise<CliBook>;
 }
 async function read(tx: TenantDb, id: string): Promise<CliCatalogRecord> {
   const grant = await tx.cli.catalog.get(id);
@@ -42,7 +43,7 @@ export function createCatalogService(deps: CliServiceDeps): CliCatalogService {
     toSnapshot: deps.toCatalogSnapshot
   };
   async function lookup<T>(
-    code: string,
+    code: CliCredential,
     query: (tx: TenantDb, ids: readonly string[], id: string) => Promise<T>
   ): Promise<T> {
     const actor = await cliActor(deps, code);
@@ -56,7 +57,11 @@ export function createCatalogService(deps: CliServiceDeps): CliCatalogService {
   }
   return {
     authorize(ctx, sessionDigest, input, opts) {
-      const grant = { pairCode: input.pairCode, projectIds: [...new Set(input.projectIds)].sort() };
+      const grant = {
+        pairCode: input.pairCode,
+        ...(input.pairSessionId !== undefined && { pairSessionId: input.pairSessionId }),
+        projectIds: [...new Set(input.projectIds)].sort()
+      };
       return deps.withIdempotentUnitOfWork<CliCatalogRecord>(
         ctx,
         {

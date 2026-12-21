@@ -7,10 +7,10 @@
 import {
   CliGrantRequestSchema,
   CliGrantSchema,
-  CliListedGrantSchema,
+  CliBoundGrantSchema,
   CliDirectorChatSchema,
   CliChatReceiptSchema,
-  type CliListedGrant,
+  type CliBoundGrant,
   UuidSchema,
   type CliGrant,
   type CliGrantRequest
@@ -52,8 +52,8 @@ const list = defineEndpoint({
     if (cursor !== null) query.set("cursor", cursor);
     return grantPath(projectId) + "?" + query.toString();
   },
-  responseSchema: z.array(CliListedGrantSchema).max(limit),
-  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+  responseSchema: z.array(CliBoundGrantSchema).max(limit),
+  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 2 }
 });
 export interface CliMutation {
   readonly context: OperationIdentity;
@@ -88,7 +88,7 @@ export async function grantPage(
   projectId: string,
   cursor: string | null,
   context: RequestContext
-): Promise<{ items: CliListedGrant[]; next: string | null }> {
+): Promise<{ items: CliBoundGrant[]; next: string | null }> {
   const { data, page } = await requestJson(list, { input: { projectId, cursor }, context });
   const checked = validateCursorPageMeta(
     page,

@@ -11,7 +11,7 @@ import {
   CLI_GRANT_ACTIVITY_PATH,
   CliGrantActivitySchema,
   CliGrantSchema,
-  CliListedGrantSchema,
+  CliBoundGrantSchema,
   CliStatusSchema
 } from "@narrative-maestro/shared";
 import { button } from "./chapter-fixture.ts";
@@ -21,7 +21,7 @@ import { withTerminal } from "./cli-terminal.ts";
 
 const pathOf = (r: { url(): string }) => new URL(r.url()).pathname;
 const isActivity = (r: { url(): string }) => pathOf(r) === CLI_GRANT_ACTIVITY_PATH;
-const list = z.looseObject({ data: z.array(CliListedGrantSchema) });
+const list = z.looseObject({ data: z.array(CliBoundGrantSchema) });
 
 async function source(page: Page, id: string, chapter: string) {
   await page.goto("/projects/" + id + "/chapters/" + chapter);
@@ -61,10 +61,12 @@ export async function longWriting(context: BrowserContext, width: number): Promi
           (url) => url.pathname === path,
           async (route) => {
             assert.equal(route.request().method(), "GET");
+            assert.equal(route.request().headers()["x-maestro-version"], "2");
             const response = await route.fetch();
             const body = list.parse(await response.json());
             for (const row of body.data) {
               assert.equal(row.grant_id, current.grant_id);
+              assert.equal(row.binding, null);
               row.created_at = new Date(Date.parse(row.created_at) + offset).toISOString();
               row.expires_at = new Date(Date.parse(row.expires_at) + offset).toISOString();
             }

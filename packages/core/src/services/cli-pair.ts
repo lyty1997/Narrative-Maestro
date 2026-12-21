@@ -1,0 +1,55 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：从受信通道和客户端证明建立一次性申请，只允许作者预览未使用的公开信息。
+ */
+
+import { createHash } from "node:crypto";
+import type { CliBeginPayload, CliPreview } from "@narrative-maestro/shared";
+import type { WithSystemTransaction } from "../db/transaction.ts";
+import { DomainError } from "../errors.ts";
+import type { CliChannel, CliSessionProof } from "../repositories/cli-pair.ts";
+
+export function cliSessionProof(channel: CliChannel, sessionId: string, proof: string): CliSessionProof {
+  const raw = Buffer.from(proof, "base64url");
+  try {
+    if (raw.length !== 32 || raw.toString("base64url") !== proof) throw new DomainError("cli.grant_invalid");
+    const digest = (prefix: string) =>
+      createHash("sha256").update(prefix, "ascii").update(raw).digest("base64url");
+    return {
+      channel: structuredClone(channel),
+      sessionId,
+      pairCode: digest("nm-pair-v2"),
+      proofDigest: digest("nm-proof-v2")
+    };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export function createPairService(withSystemTransaction: WithSystemTransaction) {
+  return {
+    async begin(source: CliSessionProof, input: CliBeginPayload) {
+      const { channel } = source;
+      if (
+        input.pair_code !== source.pairCode ||
+        (channel !== null &&
+          !channel.entries.some((e) => e.entryId === input.entry_id && e.assistant === input.assistant))
+      )
+        throw new DomainError("cli.grant_invalid");
+      const until = await withSystemTransaction((tx) => tx.cliIdentity.begin(source, input));
+      if (!until) throw new DomainError("cli.grant_invalid");
+      return { session_id: source.sessionId, pair_code: source.pairCode, pending_until: until.toISOString() };
+    },
+    async preview(code: string): Promise<CliPreview> {
+      const pending = await withSystemTransaction((tx) => tx.cliIdentity.preview(code));
+      if (!pending) throw new DomainError("cli.grant_invalid");
+      return {
+        session_id: pending.sessionId,
+        assistant: pending.assistant,
+        device_name: pending.deviceName,
+        pending_until: pending.pendingUntil.toISOString()
+      };
+    }
+  };
+}

@@ -101,6 +101,7 @@ async function pair(page: Page, code: string, width: number, again = false) {
   if (!again) await choices.nth(2).check();
   assert.ok(!(await chat.isChecked()));
   await chat.check();
+  await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
   await button(page, "核对授权").click();
   await dialog.getByText(again ? "共享以下 1 组完整问答" : "共享以下 2 组完整问答").waitFor();
   noLeaks(await dialog.innerText());

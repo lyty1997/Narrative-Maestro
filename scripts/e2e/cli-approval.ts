@@ -73,6 +73,7 @@ export async function authorize(
       await row.getByRole("checkbox", { name: "共享这组问答" }).check();
     }
   }
+  await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
   await button(page, "核对授权").click();
   if (history.length) {
     await dialog

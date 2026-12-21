@@ -17,7 +17,8 @@ import type {
 } from "../repositories/cli-repository.ts";
 import { buildContentSafetyAudit } from "./chapter-version-write.ts";
 import { currentCliGrant, confirmCliWrite, requireCliBasis } from "./cli-basis.ts";
-import { cliActor, requireCliGrant } from "./cli-access.ts";
+import type { CliCredential } from "../repositories/cli-pair.ts";
+import { cliActor, requireCliGrant, checkCliExecutor } from "./cli-access.ts";
 import type { CliServiceDeps } from "./cli-service.ts";
 import { parseContentSafetyResult } from "./content-safety-service.ts";
 import { computeRequestHash } from "./request-hash.ts";
@@ -41,12 +42,12 @@ type TurnCommand = CliChatInput | CliReplyInput;
 type Outcome = Promise<IdempotentOutcome<CliTurnReceiptRecord>>;
 export interface CliDirectorService {
   chat(
-    origin: string | WebAuthor,
+    origin: CliCredential | WebAuthor,
     operationId: string,
     input: CliChatInput,
     request: RequestContext
   ): Outcome;
-  reply(code: string, operationId: string, input: CliReplyInput, request: RequestContext): Outcome;
+  reply(code: CliCredential, operationId: string, input: CliReplyInput, request: RequestContext): Outcome;
 }
 export async function cliMain(tx: TenantDb, grant: CliGrantRecord) {
   if (!grant.directorChat) throw new DomainError("cli.scope_denied");
@@ -54,8 +55,9 @@ export async function cliMain(tx: TenantDb, grant: CliGrantRecord) {
   if (main?.deletedAt !== null) throw new DomainError("cli.resource_not_found");
   return main;
 }
-async function active(tx: TenantDb, origin: string | WebAuthor) {
-  if (typeof origin === "string") return requireCliGrant(tx, origin);
+async function active(tx: TenantDb, origin: CliCredential | WebAuthor) {
+  if (typeof origin === "string" || !("actor" in origin)) return requireCliGrant(tx, origin);
+  await tx.cli.lockSource(origin.projectId, origin.grantId);
   const grant = await tx.cli.findById(origin.projectId, origin.grantId);
   if (!grant) throw new DomainError("cli.resource_not_found");
   return requireCliGrant(tx, grant.pairCode);
@@ -120,13 +122,14 @@ async function appendPair(
 
 export function createCliDirectorService(deps: CliServiceDeps): CliDirectorService {
   async function execute(
-    origin: string | WebAuthor,
+    origin: CliCredential | WebAuthor,
     operationId: string,
     command: TurnCommand,
     request: RequestContext
   ): Outcome {
     const input = { ...command };
-    const actor = typeof origin === "string" ? await cliActor(deps, origin) : origin.actor;
+    const actor =
+      typeof origin === "string" || !("actor" in origin) ? await cliActor(deps, origin) : origin.actor;
     const read = () =>
       deps.withTenantTransaction(actor, async (tx) => {
         const grant = await active(tx, origin);
@@ -158,6 +161,8 @@ export function createCliDirectorService(deps: CliServiceDeps): CliDirectorServi
           }),
           externalEffect: async () => {
             if (!answering) return null;
+            // 委托和入口签发后不可更改。原号改签先由幂等摘要拒绝，新的错误署名不能抢占主会话。
+            checkCliExecutor(grant, "director.reply", input.executor);
             try {
               return await coordinated(() => guard.acquire());
             } catch (error) {
@@ -175,7 +180,8 @@ export function createCliDirectorService(deps: CliServiceDeps): CliDirectorServi
           // 所有主会话写者先排他锁作品，授权和各份材料按同一顺序复核。旧版不能拼接到新消息。
           const project = await tx.projects.lockActiveProjectById(grant.projectId, "update");
           if (!project) throw new DomainError("cli.grant_invalid");
-          const current = await requireCliGrant(tx, grant.pairCode, "update");
+          const grantSource = typeof origin === "string" || !("actor" in origin) ? origin : grant.pairCode;
+          const current = await requireCliGrant(tx, grantSource, "update");
           if (current.id !== grant.id) throw new DomainError("cli.grant_invalid");
           const conversation = await cliMain(tx, current);
           if (

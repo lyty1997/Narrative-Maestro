@@ -40,7 +40,15 @@ import { readReceived, readGrant } from "./cli-contribution.ts";
 import { computeRequestHash } from "./request-hash.ts";
 import { cliGrantActivityCommand, type CliActivityTarget } from "./cli-grant-command.ts";
 
-import { requireCliAccess, requireCliGrant, cliActor, type CliAccessRecord } from "./cli-access.ts";
+import { createPairService } from "./cli-pair.ts";
+import type { CliSessionProof, CliCredential } from "../repositories/cli-pair.ts";
+import {
+  checkCliExecutor,
+  requireCliAccess,
+  requireCliGrant,
+  cliActor,
+  type CliAccessRecord
+} from "./cli-access.ts";
 import { createCatalogService, type CliCatalogService } from "./cli-catalog.ts";
 
 import { cliMain, createCliDirectorService, type CliDirectorService } from "./cli-director.ts";
@@ -52,6 +60,8 @@ export type CliStatusRecord = CliAccessRecord & {
 };
 export interface CliService {
   readonly director: CliDirectorService;
+  readonly pairing: ReturnType<typeof createPairService>;
+  sessionStatus(source: CliSessionProof): Promise<CliStatusRecord | { pendingUntil: Date }>;
   readonly history: CliHistoryService;
   readonly catalog: CliCatalogService;
   activity(
@@ -74,8 +84,8 @@ export interface CliService {
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
   status(pairCode: string): Promise<CliStatusRecord>;
-  context(pairCode: string): Promise<CliContext>;
-  receipt(pairCode: string, operationId: string): Promise<CliReceiptRecord | CliTurnReceiptRecord>;
+  context(pairCode: CliCredential): Promise<CliContext>;
+  receipt(pairCode: CliCredential, operationId: string): Promise<CliReceiptRecord | CliTurnReceiptRecord>;
   contributions(
     ctx: TenantContext,
     projectId: string,
@@ -83,7 +93,7 @@ export interface CliService {
   ): Promise<Page<CliReceiptRecord>>;
   contribution(ctx: TenantContext, projectId: string, id: string): Promise<CliContributionDetailRecord>;
   submit(
-    pairCode: string,
+    pairCode: CliCredential,
     operationId: string,
     input: CliContributionInput,
     request: RequestContext
@@ -109,7 +119,18 @@ async function checkProject(tx: TenantDb, projectId: string): Promise<void> {
 }
 
 export function createCliService(deps: CliServiceDeps): CliService {
+  async function status(actor: TenantContext, pairCode: CliCredential): Promise<CliStatusRecord> {
+    return deps.withTenantTransaction(actor, async (tx) => {
+      const grant = await requireCliAccess(tx, pairCode);
+      if (!("projectId" in grant) || !grant.directorChat) return grant;
+      const main = await cliMain(tx, grant);
+      const pending = await tx.cli.director.pending(grant, main.revision);
+      await currentCliGrant(tx, grant);
+      return { ...grant, conversationRevision: main.revision, pendingTurnId: pending?.id ?? null };
+    });
+  }
   return {
+    pairing: createPairService(deps.withSystemTransaction),
     catalog: createCatalogService(deps),
     director: createCliDirectorService(deps),
     history: createCliHistoryService(deps),
@@ -186,15 +207,13 @@ export function createCliService(deps: CliServiceDeps): CliService {
       );
     },
     async status(pairCode) {
-      const actor = await cliActor(deps, pairCode);
-      return deps.withTenantTransaction(actor, async (tx) => {
-        const grant = await requireCliAccess(tx, pairCode);
-        if (!("projectId" in grant) || !grant.directorChat) return grant;
-        const main = await cliMain(tx, grant);
-        const pending = await tx.cli.director.pending(grant, main.revision);
-        await currentCliGrant(tx, grant);
-        return { ...grant, conversationRevision: main.revision, pendingTurnId: pending?.id ?? null };
-      });
+      return status(await cliActor(deps, pairCode), pairCode);
+    },
+    async sessionStatus(source) {
+      const current = await deps.withSystemTransaction((tx) => tx.cliIdentity.inspect(source));
+      if (!current) throw new DomainError("cli.grant_invalid");
+      if ("pendingUntil" in current) return current;
+      return status(current.actor, source);
     },
     async context(pairCode) {
       const actor = await cliActor(deps, pairCode);
@@ -275,6 +294,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
           if (current.id !== grant.id) throw new DomainError("cli.grant_invalid");
           if (current.directorChat && (await tx.cli.director.receipt(current, operationId)))
             throw new DomainError("request.idempotency_conflict");
+          checkCliExecutor(current, "submit", input.executor);
           if (!current.allow.includes(input.kind)) throw new DomainError("cli.scope_denied");
           if (current.basisId !== input.basisId) throw new DomainError("cli.basis_changed");
           await requireCliBasis(tx, current);

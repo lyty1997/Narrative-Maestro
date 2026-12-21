@@ -6,6 +6,7 @@
 
 import { IncomingMessage } from "node:http";
 import { createHash } from "node:crypto";
+import { handleCliFrame } from "./cli-session.ts";
 import { Hono, type Context, type Next } from "hono";
 import type { CliService } from "@narrative-maestro/core";
 import {
@@ -46,6 +47,7 @@ const CLI_HEADERS = new Set([
   "content-length",
   "content-type",
   "x-trace-id",
+  "x-maestro-version",
   "idempotency-key"
 ]);
 
@@ -86,9 +88,22 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
   });
   routes.use("*", async (c, next) => {
     if (!isDirectCliRequest(c.env)) return c.notFound();
+    const version = c.req.header("X-Maestro-Version");
+    if (c.req.path === "/api/cli/v1/session") {
+      if (
+        version !== "2" ||
+        c.req.method !== "POST" ||
+        c.req.header("Authorization") !== undefined ||
+        c.req.header("Idempotency-Key") !== undefined ||
+        new URL(c.req.url).search ||
+        c.req.header("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json"
+      )
+        throw new AppError("request.validation_failed");
+    } else if (version !== undefined) throw new AppError("request.validation_failed");
     await next();
   });
   routes.use("*", guardCliGrantKeys);
+  routes.post("/session", dynamicJsonBodyLimit, (c) => handleCliFrame(c, service, null));
   routes.get("/status", async (c) => {
     const pairCode = digest(c.req.header("Authorization"));
     if (new URL(c.req.url).search) throw new AppError("request.validation_failed");

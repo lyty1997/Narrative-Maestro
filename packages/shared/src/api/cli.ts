@@ -27,6 +27,7 @@ const HistoryIds = z
 export const CliGrantRequestSchema = z
   .strictObject({
     pair_code: CliPairCodeSchema,
+    session_id: z.uuidv7().toLowerCase().optional(),
     director_chat: z.boolean().optional(),
     history_message_ids: HistoryIds.optional(),
     question: Question,
@@ -71,6 +72,7 @@ export const CliStatusSchema = CliGrantSchema.extend({
 export type CliStatus = z.infer<typeof CliStatusSchema>;
 export const CliCatalogRequestSchema = z.strictObject({
   pair_code: CliPairCodeSchema,
+  session_id: z.uuidv7().toLowerCase().optional(),
   project_ids: z
     .array(UuidSchema.toLowerCase())
     .nonempty()

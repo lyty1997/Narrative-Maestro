@@ -12,6 +12,7 @@ export const ERROR_MESSAGES = {
   "request.accept_header_required": "当前请求未声明所需的流式响应格式。",
   "request.invalid_cursor": "列表状态已失效，请刷新后重试。",
   "request.idempotency_required": "无法确认本次操作身份，请重新发起。",
+  "request.rate_limit_exceeded": "请求过于频繁，请稍后再试。",
   "request.invalid_idempotency_key": "本次操作身份无效，请重新发起。",
   "request.idempotency_in_progress": "相同操作仍在处理中，请先等待结果。",
   "request.idempotency_conflict": "本次操作身份已被用于不同内容，请重新发起。",

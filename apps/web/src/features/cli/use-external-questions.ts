@@ -5,7 +5,7 @@
  */
 
 import * as React from "react";
-import { createUuidV7, type CliListedGrant } from "@narrative-maestro/shared";
+import { createUuidV7, type CliBoundGrant } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { grantPage, askExternalDirector, type CliMutation } from "./api.ts";
@@ -19,7 +19,7 @@ interface Attempt {
 export const changed = "对话已有更新，请先看看新消息。";
 
 export function useExternalQuestions(projectId: string) {
-  const [grants, setGrants] = React.useState<CliListedGrant[]>([]);
+  const [grants, setGrants] = React.useState<CliBoundGrant[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [readError, setReadError] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -42,7 +42,7 @@ export function useExternalQuestions(projectId: string) {
       const signal = AbortSignal.any([current.signal, owner.signal]);
       setBusy(true);
       try {
-        const visible: CliListedGrant[] = [];
+        const visible: CliBoundGrant[] = [];
         let cursor: string | null = null;
         const seen = new Set<string>();
         const pages = depth.current + (more ? 1 : 0);
@@ -92,7 +92,7 @@ export function useExternalQuestions(projectId: string) {
     };
   }, [projectId, reload]);
 
-  async function send(grant: CliListedGrant, revision: number, content: string): Promise<boolean> {
+  async function send(grant: CliBoundGrant, revision: number, content: string): Promise<boolean> {
     const owner = ref.current;
     if (!owner || sending.current || busy || readError) return false;
     const active = () => !owner.signal.aborted;

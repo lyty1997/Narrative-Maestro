@@ -7,7 +7,7 @@
  */
 
 import * as React from "react";
-import type { CliGrant, CliGrantRequest, ProjectResource } from "@narrative-maestro/shared";
+import type { CliBoundGrant, CliGrantRequest, ProjectResource } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { CliLauncher, useGrantClocks } from "./launcher.tsx";
@@ -16,6 +16,7 @@ import { GrantEditor } from "./grant-editor.tsx";
 import { Suggestions } from "./suggestions.tsx";
 import { announceGrantChange, cliMutation, type CliLifetime } from "./lifetime.ts";
 import { loadMenu, materialKey, materialLabel, scopeText, type SelectionMenu } from "./materials.ts";
+import { pairName } from "./pair-preview.tsx";
 import styles from "./assistant.module.css";
 
 function when(value: string): string {
@@ -46,7 +47,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [menu, setMenu] = React.useState<SelectionMenu | null>(null);
   const [menuFailed, setMenuFailed] = React.useState(false);
-  const [items, setItems] = React.useState<CliGrant[]>([]);
+  const [items, setItems] = React.useState<CliBoundGrant[]>([]);
   const [next, setNext] = React.useState<string | null>(null);
   const [editing, setEditing] = React.useState(false);
   const [reading, setReading] = React.useState(false);
@@ -117,7 +118,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
       if (typeof input === "string") {
         const revoked = await revokeGrant(id, input, operation);
         owner.check();
-        setItems((prev) => prev.map((g) => (g.grant_id === input ? revoked : g)));
+        setItems((prev) => prev.map((g) => (g.grant_id === input ? { ...g, ...revoked } : g)));
       } else {
         await createGrant(id, input, operation);
         owner.check();
@@ -249,6 +250,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                       ? " · " + grant.grant_id.slice(-6)
                       : ""}
                   </h3>
+                  <p>{pairName(grant.binding)}</p>
                   <p>
                     {target?.label ?? (grant.chapter_id ? "已指定原章" : "不指定章节")} ·{" "}
                     {grant.director_chat

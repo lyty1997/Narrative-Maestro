@@ -7,14 +7,15 @@
  */
 
 import * as React from "react";
-import { DirectorMessageCreateRequestSchema, type CliListedGrant } from "@narrative-maestro/shared";
+import { DirectorMessageCreateRequestSchema, type CliBoundGrant } from "@narrative-maestro/shared";
 import type { DirectorHistoryQuery } from "../director/use-director-history.ts";
 import { changed, useExternalQuestions } from "./use-external-questions.ts";
 import styles from "../director/director-chat.module.css";
 
-function grantName(grant: CliListedGrant): string {
+import { pairName } from "./pair-preview.tsx";
+function grantName(grant: CliBoundGrant): string {
   const time = new Date(grant.created_at).toLocaleTimeString("zh-CN", { hour12: false });
-  return "外部助手 · " + time + " 授权" + (grant.pending_turn ? " · 有提问" : "");
+  return pairName(grant.binding) + " · " + time + " 授权" + (grant.pending_turn ? " · 有提问" : "");
 }
 
 interface Props {

@@ -7,7 +7,8 @@
 import { z } from "zod";
 import { CliExecutorSchema, CliPairCodeSchema } from "../cli.ts";
 import { IsoDateSchema, UuidSchema } from "./common.ts";
-import { CliAccessSchema } from "./cli.ts";
+import { CliListedGrantSchema } from "./cli-history.ts";
+import { CliCatalogGrantSchema, CliAccessSchema } from "./cli.ts";
 
 export const CliAssistantSchema = CliExecutorSchema.exclude(["codex_subagent"]);
 export const CliModeSchema = z.enum(["foreground", "independent"]);
@@ -28,6 +29,18 @@ export const CliBindingSchema = z.strictObject({
   assistant: CliAssistantSchema,
   mode: CliModeSchema
 });
+export type CliBinding = z.infer<typeof CliBindingSchema>;
+export type CliBeginPayload = z.infer<typeof CliBeginPayloadSchema>;
+export const CliPreviewRequestSchema = z.strictObject({ pair_code: CliPairCodeSchema });
+export const CliPreviewSchema = CliBindingSchema.omit({ mode: true }).extend({
+  pending_until: IsoDateSchema
+});
+export type CliPreview = z.infer<typeof CliPreviewSchema>;
+const optionalBinding = { binding: CliBindingSchema.nullable() };
+export const CliBoundGrantSchema = CliListedGrantSchema.safeExtend(optionalBinding);
+export const CliBoundCatalogGrantSchema = CliCatalogGrantSchema.extend(optionalBinding);
+export type CliBoundGrant = z.infer<typeof CliBoundGrantSchema>;
+export type CliBoundCatalogGrant = z.infer<typeof CliBoundCatalogGrantSchema>;
 const bound = { binding: CliBindingSchema };
 export const CliSessionStatusSchema = z.union([
   z.strictObject({ state: z.literal("pending"), pending_until: IsoDateSchema }),

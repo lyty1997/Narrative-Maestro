@@ -134,6 +134,7 @@ async function submitTwin(page: Page, operation_id: string) {
     await dialog.getByLabel("配对码").fill(code);
     await dialog.getByLabel("想请助手做什么").fill("这本同名书的开场要怎么写？");
     await dialog.getByRole("checkbox", { name: "讨论建议" }).check();
+    await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
     await button(page, "核对授权").click();
     await button(page, "确认授权").click();
     await button(page, "收回授权").waitFor();
@@ -188,6 +189,7 @@ await checkBrowsers(async (context, peer, width) => {
     await dialog.getByRole("checkbox", { name: /秋雨入城 · 工作稿/u }).check();
     for (const name of ["整章候选稿", "讨论建议", "审阅意见"])
       await dialog.getByRole("checkbox", { name, exact: true }).check();
+    await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
     await button(page, "核对授权").click();
     await button(page, "确认授权").click();
     await button(page, "收回授权").waitFor();

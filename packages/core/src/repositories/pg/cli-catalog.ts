@@ -22,6 +22,8 @@ import type {
 import {
   tenantId,
   userId,
+  preparePair,
+  grantBinding,
   sessionFields,
   pairConflict,
   grantState,
@@ -60,20 +62,34 @@ export class PgCliCatalogRepository implements CliCatalogRepository {
       .orderBy(projects.id)
       .for("share");
     if (visible.length !== input.projectIds.length) throw new DomainError("cli.resource_not_found");
+    await preparePair(this.tx, input);
     const session = await sessionFields(this.tx, input.sessionDigest);
     const [created] = await this.tx
       .insert(grants)
-      .values({ ...session, id: input.id, pairCode: input.pairCode, projectIds: [...input.projectIds] })
+      .values({
+        ...session,
+        id: input.id,
+        pairCode: input.pairCode,
+        pairSessionId: input.pairSessionId ?? null,
+        projectIds: [...input.projectIds]
+      })
       .onConflictDoNothing({ target: grants.pairCode })
       .returning({ id: grants.id })
       .catch(pairConflict);
     if (!created) throw new DomainError("cli.pair_used");
   }
   async lockByCode(code: string): Promise<string | null> {
+    const where = and(owner, eq(grants.pairCode, code), isNull(grants.revokedAt));
+    const [ref] = await this.tx.select({ id: grants.id }).from(grants).where(where);
+    if (!ref) return null;
+    const [source] = await this.tx.execute(
+      sql`SELECT public.cli_lock_source('catalog',NULL,${ref.id}::uuid) AS active`
+    );
+    if (source?.["active"] !== true) return null;
     const [row] = await this.tx
       .select({ id: grants.id })
       .from(grants)
-      .where(and(owner, eq(grants.pairCode, code), isNull(grants.revokedAt)))
+      .where(and(where, eq(grants.id, ref.id)))
       .for("share");
     return row?.id ?? null;
   }
@@ -84,6 +100,7 @@ export class PgCliCatalogRepository implements CliCatalogRepository {
         projectIds: grants.projectIds,
         createdAt: grants.createdAt,
         expiresAt: grants.expiresAt,
+        binding: grantBinding(grants),
         state: grantState(grants).mapWith((v) => CliGrantStateSchema.parse(v)),
         time: cursorTime(grants.createdAt)
       })

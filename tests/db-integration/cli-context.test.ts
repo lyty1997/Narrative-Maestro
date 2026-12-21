@@ -8,6 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { z } from "zod";
 import type { GitContentStore } from "@narrative-maestro/core";
 import { CliGrantSchema, createUuidV7, type CliMaterial } from "@narrative-maestro/shared";
+import { device, entry, grantKey, trusted } from "./cli-session-fixture.ts";
 import { openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
 
 let f: CliFixture;
@@ -181,6 +182,28 @@ describe("#405 授权材料交付", () => {
       body: { error_code: "cli.grant_invalid" }
     });
     expect(getFile).toHaveBeenCalledTimes(3);
+  });
+  it("已取到原稿时设备刚被禁用，不持锁等待文件，也不把首份内容送回原设备", async () => {
+    const a = await f.author(),
+      p = entry();
+    const d = await device(f, "临时写作机", p);
+    const send = trusted(f, d);
+    expect((await send(p.begin)).status).toBe(201);
+    await f.admin`UPDATE chapters SET git_ref=${sha} WHERE id=${a.chapter}`;
+    const body = { ...p.grant, materials: [original(a)] };
+    expect((await f.web(a, a.grants, body, grantKey())).status).toBe(201);
+    getFile.mockImplementationOnce(async () => {
+      await f.admin.begin(async (tx) => {
+        await tx`SET LOCAL lock_timeout='1s'`;
+        await tx`UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=${d.deviceId}`;
+      });
+      return stored;
+    });
+    const result = await send(p.frame("context"));
+    expect(result).toMatchObject({ status: 401, body: { error_code: "cli.grant_invalid" } });
+    expect(JSON.stringify(result.body)).not.toContain("旧版结尾");
+    expect((await send(p.frame("context"))).status).toBe(401);
+    expect(getFile).toHaveBeenCalledTimes(1);
   });
   it("第一份文件返回时已被撤权，不继续取第二份", async () => {
     const a = await f.author(),
