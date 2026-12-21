@@ -6,8 +6,8 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { request, type Server } from "node:http";
-import { createRequire } from "node:module";
+import { request, Server } from "node:http";
+import { createAdaptorServer } from "../../apps/api/test/loopback.ts";
 import postgres from "postgres";
 import { z } from "zod";
 import {
@@ -36,15 +36,6 @@ import {
   catalogResource,
   contributionReceipt
 } from "../../apps/api/src/lib/wire/cli-mapper.ts";
-
-const adapter = createRequire(new URL("../../apps/api/package.json", import.meta.url))(
-  "@hono/node-server"
-) as {
-  createAdaptorServer(options: {
-    fetch: ReturnType<typeof createApp>["fetch"];
-    overrideGlobalObjects: false;
-  }): Server;
-};
 
 export function pairing(): { secret: string; code: string } {
   const bytes = randomBytes(32);
@@ -146,20 +137,17 @@ export async function openCliFixture(
     const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });
     const deps = { config, authService, cliService } as AppDeps;
     const app = createApp({ ...deps, valkeyClient: valkey });
-    const server = adapter.createAdaptorServer({
+    const server = createAdaptorServer({
       async fetch(req, env) {
         const response = await app.fetch(req, env);
         // 真实 API 已经结束事务，在 HTTP 适配器写出前断开。观察者不接触请求头与正文。
-        if (
-          dropResponse?.(req.method, new URL(req.url).pathname, response.status) &&
-          env &&
-          "incoming" in env
-        )
+        if (dropResponse?.(req.method, new URL(req.url).pathname, response.status) && "incoming" in env)
           env.incoming.socket.destroy();
         return response;
       },
       overrideGlobalObjects: false
     });
+    if (!(server instanceof Server)) throw new Error("需要 HTTP 回环服务");
     disposers.push(async () => {
       if (server.listening) {
         const closed = once(server, "close");

@@ -116,7 +116,7 @@ async function fixture(assistant: CliAssistant = "codex") {
   writeFileSync(join(root, receipt), encode(registration));
   const pending_until = new Date(Date.now() + 580000).toISOString();
   const send = actions(
-    { secret, session_id, port, registration, signal: new AbortController().signal },
+    { secret, session_id, registration, signal: new AbortController().signal },
     pending_until
   );
   return { send, binding, pending_until, responses, sent };

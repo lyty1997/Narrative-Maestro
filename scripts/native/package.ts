@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { CliAssistantSchema } from "@narrative-maestro/shared";
+import { CliAssistantSchema, SshTargetSchema } from "@narrative-maestro/shared";
 
 export const client = process.platform === "win32" ? "narrative-maestro.exe" : "narrative-maestro";
 export const setup = process.platform === "win32" ? "maestro-setup.exe" : "maestro-setup";
@@ -28,7 +28,10 @@ export const manifest = z
   .refine((row) => row.platform === process.platform && row.arch === process.arch);
 export type Manifest = z.infer<typeof manifest>;
 export const assistant = CliAssistantSchema;
-export const target = z.strictObject({ kind: z.literal("local"), port: z.int().min(1).max(65535) });
+export const target = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("local"), port: z.int().min(1).max(65535) }),
+  SshTargetSchema
+]);
 const entry = z.strictObject({
   entry_id: z.uuidv7(),
   assistant,

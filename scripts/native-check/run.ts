@@ -211,7 +211,11 @@ async function check(): Promise<void> {
 }
 
 try {
-  await check();
+  if (process.argv[2] === "--remote") {
+    console.log("专用连接验收", version(), release(), machine(), process.platform, process.arch);
+    const { windowsCheck } = await import("../remote-check/windows.ts");
+    await windowsCheck(join(temp, "lab"), build(second));
+  } else await check();
 } finally {
   rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
   assert.ok(!existsSync(temp));

@@ -1,0 +1,57 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：核对 SSH 连接与委托的生命周期，原帧原字节交给本机同一组业务校验。
+ */
+
+import { Hono } from "hono";
+import type { CliService } from "@narrative-maestro/core";
+import { CliBeginPayloadSchema, type SshDevice } from "@narrative-maestro/shared";
+import { AppError } from "../lib/app-error.ts";
+import { onError } from "../middleware/error-handler.ts";
+import { dynamicJsonBodyLimit } from "../middleware/json-body-limit.ts";
+import { requestContext } from "../middleware/request-context.ts";
+import { handleCliFrame, type CliChannelResolver } from "../routes/cli-session.ts";
+import type { AppEnv } from "../types.ts";
+
+const path = "/api/cli/v1/session";
+
+export function writingConnection(
+  service: CliService,
+  lookup: () => SshDevice | undefined
+): (input: Buffer) => Promise<{ body: Buffer; finish: boolean }> {
+  const app = new Hono<AppEnv>();
+  app.use("*", requestContext);
+  app.onError(onError);
+  let foreground: string | undefined;
+  let finished = false;
+  const resolve: CliChannelResolver = async ({ op, session_id, payload }) => {
+    const current = lookup();
+    if (!current || (foreground !== undefined && foreground !== session_id))
+      throw new AppError("cli.grant_invalid");
+    // 新通道上的首个业务请求只允许独立委托。前台必须在同一条连接上先登记再使用。
+    const recovering = foreground === undefined && op !== "pair.begin";
+    const id = await service.pairing.connectedDevice(current.fingerprint, recovering ? session_id : null);
+    if (id !== current.deviceId) throw new AppError("cli.grant_invalid");
+    const original = foreground;
+    if (op === "pair.begin") {
+      const begin = CliBeginPayloadSchema.safeParse(payload);
+      if (begin.success && begin.data.mode === "foreground") foreground = session_id;
+      else if (original) throw new AppError("cli.grant_invalid");
+    }
+    return { deviceId: id, entries: current.entries, ...(original && { foregroundSession: original }) };
+  };
+  // 仅在内存中匹配这一路由。远端没有 HTTP 连接，不能指定路径、请求头或入口身份。
+  app.post(path, dynamicJsonBodyLimit, (c) => handleCliFrame(c, service, resolve));
+  return async (input) => {
+    if (finished) throw new Error("连接已经结束");
+    const first = foreground === undefined;
+    const response = await app.request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": String(input.byteLength) },
+      body: new Uint8Array(input)
+    });
+    finished = foreground === undefined || (first && response.status !== 201) || response.status === 401;
+    return { body: Buffer.from(await response.arrayBuffer()), finish: finished };
+  };
+}

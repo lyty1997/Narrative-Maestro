@@ -162,8 +162,14 @@ async function dispatch(c: Context<AppEnv>, service: CliService, source: CliSess
   }
 }
 
+export type CliChannelResolver = (frame: z.infer<typeof frameSchema>) => Promise<NonNullable<CliChannel>>;
+
 // 回环入口永远传 null。受信转接层单独提供已核对的设备，不能从 URL、请求头或帧推断。
-export async function handleCliFrame(c: Context<AppEnv>, service: CliService, channel: CliChannel) {
+export async function handleCliFrame(
+  c: Context<AppEnv>,
+  service: CliService,
+  channel: CliChannel | CliChannelResolver
+) {
   const frame = await parseJsonBody(c, frameSchema, { strictUtf8: true });
   const { op, payload } = frame;
   if (!payload || typeof payload !== "object" || Array.isArray(payload) || "op" in payload) invalid();
@@ -173,7 +179,8 @@ export async function handleCliFrame(c: Context<AppEnv>, service: CliService, ch
   );
   if (op !== "submit" && size > JSON_BODY_LIMIT_BYTES.compact)
     throw new AppError("request.body_too_large", { params: { max_bytes: JSON_BODY_LIMIT_BYTES.compact } });
-  const source = cliSessionProof(channel, frame.session_id, frame.proof);
+  const identity = typeof channel === "function" ? await channel(frame) : channel;
+  const source = cliSessionProof(identity, frame.session_id, frame.proof);
   if (op === "pair.begin") {
     const begin = CliBeginPayloadSchema.safeParse(payload);
     if (!begin.success) invalid();

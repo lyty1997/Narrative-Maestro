@@ -6,22 +6,28 @@
 
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { cliExecutorMatches, CliBeginPayloadSchema, CliPairPendingSchema } from "@narrative-maestro/shared";
+import {
+  CLI_FRAME_BYTES,
+  cliExecutorMatches,
+  CliBeginPayloadSchema,
+  CliPairPendingSchema
+} from "@narrative-maestro/shared";
 import { checkReceipt, expectedReceipt, type ExpectedReceipt } from "../maestro/receipts.ts";
 import { checkScope, type Approved } from "./scope.ts";
 import { meta, readResult, type Action, type Result } from "../maestro/results.ts";
-import { sendFrame, type FailureResult } from "../maestro/transport.ts";
+import { sendFrame, readResponse, type FailureResult } from "../maestro/transport.ts";
+import type { SshConnection } from "./ssh.ts";
 import { requireCurrent } from "./files.ts";
 import { digest, type Registration } from "./package.ts";
 
 export interface Session {
   readonly registration: Registration;
-  readonly port: number;
+  readonly ssh?: SshConnection;
   readonly signal: AbortSignal;
   readonly session_id: string;
   readonly secret: Buffer;
 }
-const limit = 4 * 1024 * 1024;
+const limit = CLI_FRAME_BYTES;
 
 async function request<T>(
   session: Session,
@@ -30,7 +36,7 @@ async function request<T>(
   success: 200 | 201,
   schema: z.ZodType<T>
 ): Promise<T | FailureResult> {
-  const { registration, session_id, port, signal, secret } = session;
+  const { registration, session_id, signal, secret, ssh } = session;
   requireCurrent(registration);
   const body = JSON.stringify({ v: 2, op, session_id, proof: secret.toString("base64url"), payload });
   if (
@@ -38,10 +44,12 @@ async function request<T>(
     (op !== "submit" && Buffer.byteLength(JSON.stringify(payload)) > 32768)
   )
     return { error_code: "request.body_too_large" };
-  const result = await sendFrame(
-    { body, port, signal, success, limit: op === "status" || op === "pair.begin" ? 65536 : limit },
-    schema
-  );
+  const target = registration.entry.target;
+  if (!target || (target.kind === "ssh") !== !!ssh) throw new Error("已登记的传输不可用");
+  const max = op === "status" || op === "pair.begin" ? 65536 : limit;
+  const result = ssh
+    ? readResponse(await ssh.exchange(body), schema, { limit: max })
+    : await sendFrame({ body, port: target.port, signal, success, limit: max }, schema);
   requireCurrent(registration);
   return result;
 }

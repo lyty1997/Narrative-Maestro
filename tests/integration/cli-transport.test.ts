@@ -51,6 +51,7 @@ afterEach(async () => {
 });
 const cliService: NonNullable<AppDeps["cliService"]> = {
   pairing: {
+    connectedDevice: () => Promise.reject(new Error("旧 CLI 不应核对设备")),
     begin: () => Promise.reject(new Error("旧 CLI 不应登记新申请")),
     preview: () => Promise.reject(new Error("旧 CLI 不应预览新申请"))
   },

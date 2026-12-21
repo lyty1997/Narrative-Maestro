@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0044_cli_transport.down.sql \
   packages/core/migrations/0043_cli_single_grant.down.sql \
   packages/core/migrations/0042_cli_pair_sessions.down.sql \
   packages/core/migrations/0041_cli_author_activity.down.sql \

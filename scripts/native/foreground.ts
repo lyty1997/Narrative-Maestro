@@ -5,36 +5,44 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { cliExecutorLabel, createUuidV7 } from "@narrative-maestro/shared";
+import { cliExecutorLabel, createUuidV7, CLI_IDLE_MS, CLI_LIFETIME_MS } from "@narrative-maestro/shared";
 import { print } from "../maestro/display.ts";
 import { terminal } from "../maestro/terminal.ts";
 import { EntryChanged } from "./files.ts";
+import { connectSsh, type SshConnection } from "./ssh.ts";
 import { begin, actions, CommandDeclined } from "./session.ts";
 import type { Registration } from "./package.ts";
 
 export async function foreground(registration: Registration, jsonl: boolean): Promise<number> {
   const { entry } = registration;
-  if (!entry.target) throw new Error("未选择本机写作机");
+  if (!entry.target) throw new Error("未选择写作机");
   const controller = new AbortController();
-  const session = {
+  const credentials = {
     registration,
-    port: entry.target.port,
     session_id: createUuidV7(),
     secret: randomBytes(32),
     signal: controller.signal
   };
+  let ssh: SshConnection | undefined;
+  const state = { disconnected: false, writing: false };
   const stop = (): void => {
     controller.abort();
     process.stdin.destroy();
   };
-  const idle = setTimeout(stop, 15 * 60000);
-  const end = setTimeout(stop, 8 * 3600000);
+  const idle = setTimeout(stop, CLI_IDLE_MS);
+  const end = setTimeout(stop, CLI_LIFETIME_MS);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   process.stdout.once("error", stop);
   const write = async (value: unknown, label: string): Promise<void> =>
     print(jsonl ? JSON.stringify(value) : label);
   try {
+    if (entry.target.kind === "ssh")
+      ssh = connectSsh(registration, controller.signal, () => {
+        state.disconnected = true;
+        process.stdin.destroy();
+      });
+    const session = { ...credentials, ...(ssh && { ssh }) };
     const pair = await begin(session);
     if ("error_code" in pair) {
       await write(pair, "写作机未接受配对，请检查版本和入口。");
@@ -50,17 +58,26 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
         "用 status 核对范围，project list 查书，context 读稿，director history 查看问答。\n" +
         "用 director chat 提问，director reply 回答，submit 交稿，receipt 加操作号核对，exit 退出。"
     );
-    return await terminal({
+    const run = actions(session, pair.pending_until);
+    const result = await terminal({
       jsonl,
       assistant: entry.assistant,
       signal: controller.signal,
-      execute: actions(session, pair.pending_until),
+      execute: async (command) => {
+        state.writing =
+          command.op === "submit" || command.op === "director.chat" || command.op === "director.reply";
+        const reply = await run(command);
+        state.writing = false;
+        return reply;
+      },
       onInput: () => {
         idle.refresh();
       }
     });
+    if (state.disconnected && !result) throw new Error("连接已经断开");
+    return result;
   } catch (cause) {
-    if (controller.signal.aborted) return 0;
+    if (controller.signal.aborted && !state.writing) return 0;
     if (cause instanceof CommandDeclined) {
       await write(
         { error_code: "request.validation_failed" },
@@ -75,6 +92,13 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
       );
       return 1;
     }
+    if (entry.target.kind === "ssh") {
+      console.error(
+        state.writing
+          ? "写入结果未知，请在原网页按操作号核对，勿重复提交。"
+          : "连接中断。请核对系统 OpenSSH、设备登记和写作机指纹，再重新配对。"
+      );
+    }
     await write(
       { error_code: "system.dependency_unavailable" },
       "前台连接或回执无法核实。请检查或升级写作机，按原操作号在网页核对，勿重复交回。"
@@ -83,8 +107,9 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
   } finally {
     clearTimeout(idle);
     clearTimeout(end);
+    credentials.secret.fill(0);
+    await ssh?.close();
     stop();
-    session.secret.fill(0);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     process.stdout.off("error", stop);

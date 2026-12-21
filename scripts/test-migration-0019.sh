@@ -760,4 +760,19 @@ if output="$(psql_db "$TEST_DB" < "$handoff_down" 2>&1)"; then
 fi
 grep -Fq 'cannot restore retired CLI grants' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_grants WHERE retired_at IS NOT NULL")" "3" "0043 回退失败保留归档"
-echo "✓ 旧库升级、回退保护及 0020–0043 升级通过"
+echo "▶ #521 旧设备启用状态和公钥核对权限"
+link_migrations 44 44
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_connected_device('migration-test',NULL) IS NULL")" "t" "0044 禁用设备不恢复"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessions")" "2" "0044 保留新旧委托"
+privileges="$(psql_db "$TEST_DB" -tAX -v app="$TEST_APP_ROLE" -v sys="$TEST_SYSTEM_ROLE" <<'SQL'
+SELECT has_function_privilege(:'app','cli_connected_device(text,uuid)','EXECUTE'),
+       has_function_privilege(:'sys','cli_connected_device(text,uuid)','EXECUTE'),
+       has_table_privilege(:'sys','cli_devices','SELECT');
+SQL
+)"
+expect_equal "$privileges" "f|t|f" "0044 仅授予系统角色受限核对"
+psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0044_cli_transport.down.sql"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_connected_device(text,uuid)') IS NULL")" "t" "0044 回退关闭核对"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE disabled_at IS NOT NULL")" "1" "0044 回退不重启设备"
+echo "✓ 旧库升级、回退保护及 0020–0044 升级通过"

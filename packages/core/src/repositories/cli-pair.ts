@@ -10,6 +10,8 @@ import type { TenantContext } from "../context.ts";
 // 只有写作机从连接身份填入设备和获准入口。本机直连固定为 null。
 export type CliChannel = null | {
   readonly deviceId: string;
+  // 只由受信通道在原连接完成前台登记后提供，允许原申请重试。
+  readonly foregroundSession?: string;
   readonly entries: readonly { readonly entryId: string; readonly assistant: CliAssistant }[];
 };
 export interface CliSessionProof {
@@ -28,6 +30,7 @@ export interface CliPreviewRecord {
 }
 
 export interface CliIdentityReader {
+  connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null>;
   resolve(pairCode: string): Promise<TenantContext | null>;
   begin(source: CliSessionProof, input: CliBeginPayload): Promise<Date | null>;
   inspect(source: CliSessionProof): Promise<CliPrincipal | null>;

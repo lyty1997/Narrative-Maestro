@@ -6,9 +6,37 @@
 
 import { request } from "node:http";
 import { z } from "zod";
-import { ERROR_HTTP_STATUS, ErrorCodeSchema, UuidSchema, type ErrorCode } from "@narrative-maestro/shared";
+import {
+  CLI_FRAME_BYTES,
+  CLI_REQUEST_MS,
+  ERROR_HTTP_STATUS,
+  ErrorCodeSchema,
+  UuidSchema,
+  type ErrorCode
+} from "@narrative-maestro/shared";
 import { readResult, type Action, type Result } from "./results.ts";
 const Failure = z.object({ error_code: ErrorCodeSchema, request_id: UuidSchema, trace_id: UuidSchema });
+export function readResponse<T>(
+  bytes: Buffer,
+  schema: z.ZodType<T>,
+  expected: { success: number; status: number } | { limit: number }
+): T | FailureResult {
+  if ("limit" in expected && bytes.length > expected.limit) throw new Error("响应过大");
+  const body: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  // SSH 沿用同一封套，不新增 HTTP 状态字段。错误只向助手返回错误码。
+  if (
+    "status" in expected
+      ? expected.status === expected.success
+      : !(typeof body === "object" && body !== null && "error_code" in body)
+  ) {
+    return schema.parse(body);
+  }
+  const { error_code } = Failure.parse(body);
+  if ("status" in expected && ERROR_HTTP_STATUS[error_code] !== expected.status)
+    throw new Error("响应状态不匹配");
+  return { error_code };
+}
+
 export interface CliConnection {
   readonly port: number;
   readonly secret: Buffer;
@@ -44,7 +72,7 @@ interface Frame {
 }
 
 export function sendFrame<T>(frame: Frame, schema: z.ZodType<T>): Promise<T | FailureResult> {
-  if (Buffer.byteLength(frame.body) > 4 * 1024 * 1024) throw new Error("单帧超过上限");
+  if (Buffer.byteLength(frame.body) > CLI_FRAME_BYTES) throw new Error("单帧超过上限");
   return requestBody(frame, "session", schema);
 }
 // 只有原仓库命令可以选择旧路径。原生客户端只提交完整的 v2 帧。
@@ -110,7 +138,7 @@ async function requestBody<T>(
   if (!!frame !== (path === "session")) throw new Error("客户端协议不匹配");
   const body = frame?.body ?? write?.body;
   const success = frame?.success ?? write?.success ?? 200;
-  const timeout = AbortSignal.timeout(frame ? 60000 : 15000);
+  const timeout = AbortSignal.timeout(frame ? CLI_REQUEST_MS : 15000);
   // 每条命令只打开一次指定的 IPv4 直连。禁用全局代理连接池，不跟随 Location。
   const result = await new Promise<T | FailureResult>((resolve, reject) => {
     const req = request(
@@ -167,16 +195,8 @@ async function requestBody<T>(
         });
         res.on("end", () => {
           try {
-            const body: unknown = JSON.parse(
-              new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))
-            );
-            if (res.statusCode === success) {
-              resolve(schema.parse(body));
-              return;
-            }
-            const { error_code } = Failure.parse(body);
-            if (ERROR_HTTP_STATUS[error_code] !== res.statusCode) throw new Error("响应状态不匹配");
-            resolve({ error_code });
+            if (!res.statusCode) throw new Error("未收到状态码");
+            resolve(readResponse(Buffer.concat(chunks), schema, { status: res.statusCode, success }));
           } catch {
             reject(new Error("本机接口响应格式错误"));
           }

@@ -5,55 +5,20 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { matchWriter } from "../remote/restrictions.ts";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { sea, runtime } from "./sea.ts";
 import { client, digest, files, manifest, notice, setup, versionNumber } from "./package.ts";
 import { fileHash, localPath } from "./files.ts";
 
 const win = process.platform === "win32";
-const runtime = "26.15.1";
-const root = resolve(import.meta.dirname, "../..");
 if (process.versions.node !== runtime || process.arch !== "x64" || (!win && process.platform !== "linux"))
   throw new Error("请使用 Windows 或 Linux x64 的官方 Node.js " + runtime + " 发行包");
 if (process.argv.length !== 4) throw new Error("用法 node scripts/native/build.ts <全新绝对目录> <版本>");
 const output = localPath(process.argv[2] ?? "");
 const version = versionNumber.parse(process.argv[3]);
-
-async function sea(dir: string, entry: string, name: string, define: Record<string, string>): Promise<void> {
-  const main = join(dir, entry + ".mjs");
-  const binary = join(dir, name);
-  const bundle = await build({
-    absWorkingDir: root,
-    entryPoints: ["scripts/native/" + entry + ".ts"],
-    bundle: true,
-    platform: "node",
-    target: "node26",
-    format: "esm",
-    outfile: main,
-    define,
-    metafile: true
-  });
-  for (const result of Object.values(bundle.metafile.outputs)) {
-    if (result.imports.some((dep) => !dep.path.startsWith("node:"))) throw new Error("包中存在外部运行依赖");
-  }
-  const config = join(dir, entry + "-sea.json");
-  writeFileSync(
-    config,
-    JSON.stringify({
-      main,
-      mainFormat: "module",
-      output: binary,
-      execArgvExtension: "none",
-      disableExperimentalSEAWarning: true,
-      useSnapshot: false,
-      useCodeCache: false
-    })
-  );
-  execFileSync(process.execPath, ["--build-sea", config], { stdio: "inherit" });
-  if (!win) chmodSync(binary, 0o755);
-}
 
 async function pack(dir: string): Promise<void> {
   await sea(dir, "client", client, { __MAESTRO_VERSION__: JSON.stringify(version) });
@@ -86,6 +51,19 @@ async function pack(dir: string): Promise<void> {
   const sha = fileHash(join(output, archive));
   writeFileSync(join(output, "SHA256SUMS"), sha + "  " + archive + "\n", { flag: "wx" });
   console.log("原生包", archive, "SHA-256", sha);
+  // 管理员组件单独交付，绝不随用户安装包写入或启用。
+  if (!win) {
+    const gate = "maestro-gate";
+    await sea(dir, "gate", gate, {});
+    const writer = join(output, "writer");
+    mkdirSync(writer, { mode: 0o700 });
+    for (const file of [gate, notice]) copyFileSync(join(dir, file), join(writer, file));
+    writeFileSync(join(writer, "writer.conf"), matchWriter, { flag: "wx" });
+    const sums = [gate, notice, "writer.conf"]
+      .map((name) => fileHash(join(writer, name)) + "  " + name + "\n")
+      .join("");
+    writeFileSync(join(writer, "SHA256SUMS"), sums, { flag: "wx" });
+  }
 }
 
 mkdirSync(output, { mode: 0o700 });

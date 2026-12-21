@@ -5,7 +5,9 @@
  */
 
 import { cliExecutorLabel } from "@narrative-maestro/shared";
-import { installed } from "./files.ts";
+import { dirname } from "node:path";
+import { connectionFiles, sshProgram } from "./ssh.ts";
+import { installed, inspect } from "./files.ts";
 import { foreground } from "./foreground.ts";
 import { versionNumber, type Registration } from "./package.ts";
 
@@ -43,7 +45,15 @@ async function main(args: string[]): Promise<number> {
   const { entry } = current;
   if (diagnose) {
     console.log("已登记入口", cliExecutorLabel(entry.assistant));
-    console.log(entry.target ? "目标为本机写作机。" : "尚未指定写作机。");
+    if (entry.target?.kind === "ssh") {
+      console.log("已指定写作机", entry.target.name);
+      try {
+        if (!inspect(sshProgram())?.isFile()) throw new Error();
+        connectionFiles(dirname(dirname(current.path)), entry.target);
+      } catch {
+        console.error("未找到受信的系统 OpenSSH 或无法核对已登记的主机及专用凭据。请检查连接设置。");
+      }
+    } else console.log(entry.target ? "目标为本机写作机。" : "尚未指定写作机。");
     console.log("离线检查没有建立连接，作品授权未核实。");
   }
   if (!entry.target || diagnose) {

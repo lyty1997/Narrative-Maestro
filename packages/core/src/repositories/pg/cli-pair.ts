@@ -16,6 +16,13 @@ const instant = z.union([z.date(), z.string()]).pipe(z.coerce.date());
 
 export class PgCliIdentityReader implements CliIdentityReader {
   constructor(private readonly tx: DbTransaction) {}
+  async connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null> {
+    const [row] = await this.tx.execute(
+      sql`SELECT public.cli_connected_device(${fingerprint},${independentSession}::uuid) AS device`
+    );
+    return UuidSchema.nullable().parse(row?.["device"]);
+  }
+
   async resolve(pairCode: string): Promise<TenantContext | null> {
     const rows = await this.tx.execute(sql`SELECT tenant_id, user_id FROM public.cli_principal(${pairCode})`);
     const row = rows[0];
@@ -25,6 +32,19 @@ export class PgCliIdentityReader implements CliIdentityReader {
   }
 
   async begin(source: CliSessionProof, input: CliBeginPayload) {
+    if (
+      source.channel &&
+      input.mode === "foreground" &&
+      source.channel.foregroundSession !== source.sessionId
+    ) {
+      // 不同 SSH 连接可能同时收到同一待确认申请。事务锁使第二条连接看见首次登记，
+      // 即使首次登记的进程已退出，也不能把它当作原连接的重试。锁键不含任何凭据。
+      await this.tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('cli.foreground'),hashtext(${source.sessionId}))`
+      );
+      const prior = await this.inspect(source);
+      if (prior && "pendingUntil" in prior) return null;
+    }
     const [row] = await this.tx
       .execute(
         sql`SELECT public.cli_begin_pair(

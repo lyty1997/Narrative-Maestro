@@ -84,9 +84,11 @@ async function run(): Promise<void> {
   if (job.next) {
     console.log("将登记", job.next.path, cliExecutorLabel(job.next.entry.assistant));
     console.log(
-      job.next.entry.target
-        ? "本机写作机，端口 " + String(job.next.entry.target.port)
-        : "未指定写作机，保持离线。"
+      job.next.entry.target?.kind === "ssh"
+        ? "已指定写作机 " + job.next.entry.target.name
+        : job.next.entry.target
+          ? "本机写作机，端口 " + String(job.next.entry.target.port)
+          : "未指定写作机，保持离线。"
     );
   }
   if (prior && prior.path !== job.next?.path) console.log("将移除旧登记及清单中未改动的程序和许可证。");

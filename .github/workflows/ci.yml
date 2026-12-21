@@ -22,7 +22,7 @@ jobs:
   native-cli:
     name: Native CLI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +50,10 @@ jobs:
 
       - name: Build and verify native clients outside the checkout
         run: node --experimental-strip-types scripts/native-check/toolchain.ts
+
+      - name: Verify Windows OpenSSH with an isolated Linux writing machine
+        if: runner.os == 'Windows'
+        run: node --experimental-strip-types scripts/native-check/toolchain.ts --remote
 
   quality:
     name: Typecheck, lint, and tests
