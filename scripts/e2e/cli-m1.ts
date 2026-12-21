@@ -160,7 +160,7 @@ await checkBrowsers(async (context, peer, width) => {
     await book.save(todo);
     const passive = await book.audit();
     assert.equal(passive.results.length + passive.messages + passive.pending, 0);
-    await verifyRegistration(page, book.id, title);
+    await verifyRegistration(page, book.id, title, shots);
     await page.goto(shelf);
     await button(page, "外部助手").waitFor();
     assert.ok((await book.draft()).draft_content_temp === todo);

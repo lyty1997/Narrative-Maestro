@@ -11,6 +11,8 @@ import { dirname } from "node:path";
 import type { CliService } from "@narrative-maestro/core";
 import {
   CLI_CONFIG,
+  CLI_WRITER_STATUS,
+  WriterStatusSchema,
   CLI_FRAME_BYTES,
   CLI_SOCKET,
   CLI_REQUEST_MS,
@@ -21,7 +23,7 @@ import {
   type SshRegistry
 } from "@narrative-maestro/shared";
 import { rootLogger } from "../lib/logger.ts";
-import { matchesPeer } from "./peer.ts";
+import { peerUid } from "./peer.ts";
 import { writingConnection } from "./connection.ts";
 
 interface Source {
@@ -77,6 +79,17 @@ function reply(socket: Socket, bytes: Buffer): Promise<void> {
   });
 }
 
+// 身份检查已在入口完成。这里仅在内核确认本机管理员后生成响应。
+export async function writerStatus(service: CliService, registry: SshRegistry): Promise<Buffer | undefined> {
+  if (!(await service.pairing.devicesReady(registry.devices))) return;
+  const result = WriterStatusSchema.parse({
+    v: 2,
+    uid: process.getuid?.(),
+    transportUid: registry.transportUid
+  });
+  return Buffer.from(JSON.stringify(result));
+}
+
 async function accept(socket: Socket, service: CliService, source: Source): Promise<void> {
   const gone = (): boolean => socket.destroyed;
   const drop = (): void => {
@@ -92,7 +105,9 @@ async function accept(socket: Socket, service: CliService, source: Source): Prom
   };
   try {
     const uid = source.registry().transportUid;
-    if (!(await matchesPeer(socket, uid))) return;
+    const peer = await peerUid(socket);
+    const management = peer === 0 && uid !== 0;
+    if (!management && peer !== uid) return;
     // 只有固定入口才能先写这一行。之后所有字节均视为不受信的 v2 请求。
     let send: ReturnType<typeof writingConnection> | undefined;
     let used = 0;
@@ -115,6 +130,14 @@ async function accept(socket: Socket, service: CliService, source: Source): Prom
         used += size;
         if (lf === -1) break;
         const frame = buffer.subarray(0, used);
+        if (management) {
+          if (lf !== incoming.length - 1 || !frame.equals(Buffer.from(CLI_WRITER_STATUS))) return;
+          const registry = source.registry();
+          if (registry.transportUid !== uid) return;
+          const result = await writerStatus(service, registry);
+          if (result) await reply(socket, result);
+          return;
+        }
         if (!send) {
           const fingerprint = SshFingerprintSchema.parse(frame.toString("utf8"));
           buffer = Buffer.alloc(CLI_FRAME_BYTES + 1);

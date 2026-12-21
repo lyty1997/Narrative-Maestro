@@ -4,7 +4,7 @@
  * 文件摘要：限定本机和受信通道可用的登记身份与外部授权解析结果。
  */
 
-import type { CliAssistant, CliBeginPayload } from "@narrative-maestro/shared";
+import type { CliAssistant, CliBeginPayload, SshDevice } from "@narrative-maestro/shared";
 import type { TenantContext } from "../context.ts";
 
 // 只有写作机从连接身份填入设备和获准入口。本机直连固定为 null。
@@ -30,6 +30,7 @@ export interface CliPreviewRecord {
 }
 
 export interface CliIdentityReader {
+  devicesReady(devices: readonly SshDevice[]): Promise<boolean>;
   connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null>;
   resolve(pairCode: string): Promise<TenantContext | null>;
   begin(source: CliSessionProof, input: CliBeginPayload): Promise<Date | null>;

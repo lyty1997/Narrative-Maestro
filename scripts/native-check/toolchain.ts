@@ -12,14 +12,19 @@ import { win } from "./process.ts";
 import { runtimeFor } from "./downloads.ts";
 
 const remote = process.argv[2] === "--remote";
-if (process.argv.length !== (remote ? 3 : 2) || (remote && !win))
-  throw new Error("跨机原生验收仅在隔离 Windows 环境运行");
+const writer = process.argv[2] === "--writer";
+if (
+  process.argv.length !== (remote || writer ? 3 : 2) ||
+  (remote && !win) ||
+  (writer && process.platform !== "linux")
+)
+  throw new Error("请在 Windows 运行 --remote，或在 Linux 运行 --writer");
 const temp = mkdtempSync(join(tmpdir(), "nm-builder-"));
 try {
   const exe = await runtimeFor(temp, win);
   execFileSync(exe, [join(import.meta.dirname, "run.ts"), ...process.argv.slice(2)], {
     stdio: "inherit",
-    timeout: remote ? 2700000 : 720000
+    timeout: remote || writer ? 2700000 : 720000
   });
 } finally {
   rmSync(temp, { force: true, recursive: true, maxRetries: 3 });

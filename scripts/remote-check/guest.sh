@@ -23,10 +23,17 @@ dpkg-deb -x /mnt/atomic.deb /opt/atomic
 install -m 644 atomic/usr/lib/x86_64-linux-gnu/libatomic.so.1 /usr/lib/x86_64-linux-gnu/libatomic.so.1
 install -m 755 /mnt/node node
 ./node --version
-./node --build-sea /mnt/gate.json
+if [[ ! -f /mnt/prepare.sh ]]; then ./node --build-sea /mnt/gate.json; fi
 echo NM-RUNTIME >&3
 
 phase=sshd
+if [[ -f /mnt/prepare.sh ]]; then
+  # 仅来自独立的准备向导演练。保留管理员预设路径作为 #521 的对照。
+  source /mnt/prepare.sh
+  phase=fixture
+  install -o root -g nm-writer -m 640 /mnt/keys /etc/narrative-maestro/authorized_keys
+  echo "NM-HOST $(cut -d' ' -f1-2 /etc/ssh/ssh_host_ed25519_key.pub)" >&3
+else
 mkdir -p -m 755 /run/sshd
 install -d -m 755 /etc/narrative-maestro /usr/local/lib/narrative-maestro /var/empty
 install -o root -g root -m 755 /opt/maestro-gate /usr/local/lib/narrative-maestro/maestro-gate
@@ -57,6 +64,7 @@ for setting in "disableforwarding yes" "exposeauthinfo yes" "permittty no" "forc
 done
 /usr/sbin/sshd -e -f /opt/sshd.conf
 echo "NM-HOST $(cut -d' ' -f1-2 /etc/narrative-maestro/key.pub)" >&3
+fi
 sed "s/TRANSPORT_UID/$(id -u nm-writer)/" /mnt/registry.json > /opt/registry
 install -m 640 -o root -g nogroup /opt/registry /etc/narrative-maestro/transport.json
 echo NM-GATE >&3
@@ -130,7 +138,13 @@ done
 if pgrep -u nm-writer; then exit 1; else test "$?" = 1; fi
 echo NM-ISOLATED >&3
 phase=author
-guest 2>&1 | tee /opt/api.log | grep --line-buffered -xE 'NM-(READY|REVOKED|COMMITTED|LINK-DOWN|REAPED [0-9]+|RECEIVED-ONCE|ACCOUNT|FAILED (process|disconnect|carrier))' >&3
+guest 2>&1 | tee /opt/api.log | grep --line-buffered -xE 'NM-(READY|REVOKED|COMMITTED|LINK-DOWN|REAPED [0-9]+|RECEIVED-ONCE|ACCOUNT|FAILED (process|disconnect|carrier))' |
+  while IFS= read -r marker; do
+    if [[ "$marker" == NM-READY && -f /mnt/prepare.sh ]]; then
+      verify_prepared_service
+    fi
+    echo "$marker" >&3
+  done
 phase=logs
 grep -Fq '"event":"api.request_completed"' /opt/api.log
 grep -Fq '"error_code":"cli.grant_invalid"' /opt/api.log
@@ -147,5 +161,10 @@ done
 if pgrep -u nm-writer; then exit 1; else test "$?" = 1; fi
 pg pg_ctl -D /data stop
 valkey_cli shutdown nosave
-kill -TERM "$(cat /opt/sshd.pid)"
+if [[ -f /mnt/prepare.sh ]]; then
+  tty_check stopped 1 "尚未连上写作服务" "$setup status"
+  systemctl stop ssh.socket ssh.service
+else
+  kill -TERM "$(cat /opt/sshd.pid)"
+fi
 echo NM-FINISHED >&3

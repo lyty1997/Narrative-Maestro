@@ -211,10 +211,11 @@ async function check(): Promise<void> {
 }
 
 try {
-  if (process.argv[2] === "--remote") {
+  if (process.argv[2] === "--remote" || process.argv[2] === "--writer") {
+    assert.equal(process.argv[2], win ? "--remote" : "--writer");
     console.log("专用连接验收", version(), release(), machine(), process.platform, process.arch);
-    const { windowsCheck } = await import("../remote-check/windows.ts");
-    await windowsCheck(join(temp, "lab"), build(second));
+    const { platformCheck } = await import("../remote-check/platform.ts");
+    await platformCheck(join(temp, "lab"), build(second));
   } else await check();
 } finally {
   rmSync(temp, { recursive: true, force: true, maxRetries: 3 });

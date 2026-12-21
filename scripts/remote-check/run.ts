@@ -4,15 +4,25 @@
  * 文件摘要：同一套真实进程、虚构样书和隔离 Linux 写作机检查供原生验收使用。
  */
 
+import { copyFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { prepareSeat, verifyHost, refusedChannels, session } from "./client.ts";
+import { check } from "./scenario.ts";
 import { withGuest, type Lab } from "./machine.ts";
 import { seed } from "./seed.ts";
 
-export async function remote(lab: Lab, distribution: string): Promise<void> {
+export async function remote(lab: Lab, distribution: string, writer?: string): Promise<void> {
   const seat = await prepareSeat(lab.cwd, distribution);
   await seed(join(lab.cwd, "seed"), seat.deviceId, seat.row.entry.entry_id, seat.key);
-  await withGuest(lab, async (port, key) => {
+  if (writer) {
+    check(process.platform === "linux", "只在受控 Linux 试验机验证准备程序");
+    const directory = join(lab.cwd, "seed", "admin");
+    mkdirSync(directory);
+    for (const file of ["maestro-gate", "maestro-writer", "writer.conf", "NOTICE.txt", "SHA256SUMS"])
+      copyFileSync(join(writer, file), join(directory, file));
+    copyFileSync(join(import.meta.dirname, "prepare.sh"), join(lab.cwd, "seed", "prepare.sh"));
+  }
+  await withGuest({ ...lab, prepared: !!writer }, async (port, key) => {
     const target = await verifyHost(seat, key, port);
     console.log("错指纹拒绝与离线诊断通过");
     refusedChannels(seat, target);

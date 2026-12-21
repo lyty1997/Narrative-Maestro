@@ -4,6 +4,7 @@
  * 文件摘要：用真实回环帧与隔离浏览器核对两份独立申请、返回修改和原登录撤回。
  */
 
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -53,7 +54,7 @@ export async function pending(assistant: CliAssistant) {
   };
 }
 
-export async function verifyRegistration(page: Page, projectId: string, title: string) {
+export async function verifyRegistration(page: Page, projectId: string, title: string, shots: string) {
   const catalog = await pending("antigravity");
   const project = await pending("codex");
   const path = "/api/v1/cli-pair-previews";
@@ -70,6 +71,27 @@ export async function verifyRegistration(page: Page, projectId: string, title: s
     assert.deepEqual(Object.keys(z.record(z.string(), z.unknown()).parse(req.postDataJSON())), ["pair_code"]);
   };
   await page.goto("/projects");
+  const settings = button(page, "设置");
+  await settings.click();
+  const guide = page.getByRole("dialog", { name: "外部助手", exact: true });
+  const width = String(page.viewportSize()?.width);
+  const capture = async (label: string) => {
+    assert.ok(await guide.evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+    assert.equal(await guide.locator("input,textarea,form,a").count(), 0);
+    await guide.screenshot({ path: join(shots, width + "-" + label + ".png"), animations: "disabled" });
+  };
+  await guide.getByText("已连接的电脑", { exact: true }).waitFor();
+  await guide.getByText("正在分享的作品", { exact: true }).waitFor();
+  await capture("settings");
+  await button(page, "添加电脑").click();
+  await guide.getByText("sudo ./maestro-writer prepare", { exact: true }).waitFor();
+  await capture("computer");
+  await button(page, "返回设置").click();
+  await button(page, "添加电脑").waitFor();
+  await page.keyboard.press("Escape");
+  await guide.waitFor({ state: "hidden" });
+  assert.ok(await settings.evaluate((element) => element === document.activeElement));
+  console.log("写作机设置引导和作品分享已区分，网页不接收设备配置。", width);
   await button(page, "允许查找书名").click();
   const shelf = page.getByRole("dialog", { name: "允许查找书名" });
   const add = button(page, "新增书目许可");

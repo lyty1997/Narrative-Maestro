@@ -36,6 +36,13 @@ export const SshTargetSchema = z.strictObject({
 export type SshTarget = z.infer<typeof SshTargetSchema>;
 export const CLI_SOCKET = "/run/narrative-maestro/cli.sock";
 export const CLI_GATE = "/usr/local/lib/narrative-maestro/maestro-gate";
+// 本机管理员在同一 Unix 通道上检查写作服务。来源由系统辨识，传输账号无权发送。
+export const CLI_WRITER_STATUS = JSON.stringify({ v: 2, op: "status" });
+export const WriterStatusSchema = z.strictObject({
+  v: z.literal(2),
+  uid: z.int().positive(),
+  transportUid: z.int().positive()
+});
 export const CLI_CONFIG = "/etc/narrative-maestro/transport.json";
 export const CLI_FRAME_BYTES = DRAFT_REQUEST_BYTES;
 export const CLI_REQUEST_MS = 60_000;

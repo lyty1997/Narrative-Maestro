@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：在已接受的 Linux 套接字上读取内核凭据，保留全部请求字节给协议解析。
+ * 文件摘要：在已连接的 Linux 套接字上读取内核凭据，保留全部请求字节给协议解析。
  */
 
 import { spawn } from "node:child_process";
@@ -16,7 +16,7 @@ const readPeer = [
   "    print(struct.unpack('iII',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1])"
 ].join("\n");
 
-export function matchesPeer(socket: Socket, uid: number): Promise<boolean> {
+export function peerUid(socket: Socket): Promise<number | undefined> {
   return new Promise((resolve) => {
     const child = spawn("/usr/bin/python3", ["-I", "-S", "-c", readPeer], {
       env: { NODE_ENV: "production" },
@@ -42,7 +42,8 @@ export function matchesPeer(socket: Socket, uid: number): Promise<boolean> {
     });
     child.once("close", (code) => {
       socket.off("close", stop);
-      resolve(!failed && !socket.destroyed && code === 0 && result === String(uid) + "\n");
+      const valid = !failed && !socket.destroyed && code === 0 && /^(?:0|[1-9]\d{0,9})\n$/u.test(result);
+      resolve(valid ? Number(result) : undefined);
     });
   });
 }

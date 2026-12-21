@@ -55,11 +55,13 @@ async function pack(dir: string): Promise<void> {
   if (!win) {
     const gate = "maestro-gate";
     await sea(dir, "gate", gate, {});
+    const manager = "maestro-writer";
+    await sea(dir, "writer", manager, { __MAESTRO_GATE__: JSON.stringify(fileHash(join(dir, gate))) });
     const writer = join(output, "writer");
     mkdirSync(writer, { mode: 0o700 });
-    for (const file of [gate, notice]) copyFileSync(join(dir, file), join(writer, file));
+    for (const file of [gate, manager, notice]) copyFileSync(join(dir, file), join(writer, file));
     writeFileSync(join(writer, "writer.conf"), matchWriter, { flag: "wx" });
-    const sums = [gate, notice, "writer.conf"]
+    const sums = [gate, manager, notice, "writer.conf"]
       .map((name) => fileHash(join(writer, name)) + "  " + name + "\n")
       .join("");
     writeFileSync(join(writer, "SHA256SUMS"), sums, { flag: "wx" });

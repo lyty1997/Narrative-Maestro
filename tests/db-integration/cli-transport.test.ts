@@ -14,7 +14,7 @@ import { createInterface } from "node:readline";
 import { afterAll, beforeAll, it, expect } from "vitest";
 import { createUuidV7, CliGrantSchema, CLI_FRAME_BYTES, type SshRegistry } from "@narrative-maestro/shared";
 import { z } from "zod";
-import { listenCliTransport } from "../../apps/api/src/cli/transport.ts";
+import { listenCliTransport, writerStatus } from "../../apps/api/src/cli/transport.ts";
 import { openCliFixture, revokeSingle, type CliFixture } from "./cli-fixture.ts";
 import { device, entry, local, grantKey } from "./cli-session-fixture.ts";
 
@@ -38,6 +38,10 @@ function link(path: string, key: string, allowReset: boolean) {
       resolve();
     })
   );
+  let bytes = 0;
+  socket.on("data", (chunk: Buffer) => {
+    bytes += chunk.length;
+  });
   const lines = createInterface({ input: socket });
   const reader = lines[Symbol.asyncIterator]();
   socket.write(key + "\n");
@@ -47,7 +51,7 @@ function link(path: string, key: string, allowReset: boolean) {
     if (line.done) return;
     return JSON.parse(z.string().parse(line.value)) as unknown;
   };
-  return { socket, send, closed, errors, allowReset };
+  return { socket, send, closed, errors, allowReset, receivedBytes: () => bytes };
 }
 async function testSite() {
   const p = entry("antigravity"),
@@ -78,6 +82,37 @@ async function testSite() {
   return { open, close, key, p, q, registered, state, server, record };
 }
 const linux = it.runIf(process.platform === "linux");
+linux("空登记可检查，磁盘和写作服务中的设备编号或禁用状态不一致时不给就绪回执", async () => {
+  const { close, state, registered } = await testSite();
+  try {
+    const registry = { ...state, transportUid: 750 };
+    const ready = () => writerStatus(f.cliService, registry);
+    expect(await writerStatus(f.cliService, { ...registry, devices: [] })).toBeDefined();
+    expect(await ready()).toBeDefined();
+    const first = registry.devices.at(0);
+    if (!first) throw new Error("缺少测试登记");
+    registry.devices = [{ ...first, deviceId: createUuidV7() }];
+    expect.soft(await ready()).toBeUndefined();
+    registry.devices = [first];
+    await f.admin`UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=${registered.deviceId}`;
+    expect.soft(await ready()).toBeUndefined();
+  } finally {
+    await close();
+  }
+});
+linux("专用传输账号不能直接发送管理员状态请求，也不能借已登记的公钥请求管理", async () => {
+  const { open, close } = await testSite();
+  try {
+    const transport = open(undefined, true);
+    const response = await transport.send({ v: 2, op: "status" });
+    expect(response).not.toHaveProperty("transportUid");
+    const fake = open(JSON.stringify({ v: 2, op: "status" }), true);
+    await fake.closed;
+    expect(fake.receivedBytes()).toBe(0);
+  } finally {
+    await close();
+  }
+});
 linux("前台绑定本连接，原登录授权后才能读取，另开连接、旧入口和撤权后均拒绝", async () => {
   const { open, close, p } = await testSite();
   try {

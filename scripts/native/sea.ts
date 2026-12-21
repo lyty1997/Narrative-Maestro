@@ -21,13 +21,15 @@ export const seaConfig = (main: string, output: string): string =>
     useSnapshot: false,
     useCodeCache: false
   });
-type Entry = "client" | "setup" | "gate";
+type Entry = "client" | "setup" | "gate" | "writer";
 export async function bundleSea(dir: string, entry: Entry, define: Record<string, string>): Promise<string> {
   if (process.versions.node !== runtime || process.arch !== "x64") throw new Error("构建运行时不匹配");
   const main = join(dir, entry + ".mjs");
   const bundle = await build({
     absWorkingDir: root,
-    entryPoints: [entry === "gate" ? "scripts/remote/gate.ts" : "scripts/native/" + entry + ".ts"],
+    entryPoints: [
+      (entry === "gate" || entry === "writer" ? "scripts/remote/" : "scripts/native/") + entry + ".ts"
+    ],
     bundle: true,
     platform: "node",
     target: "node26",

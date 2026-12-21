@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：核对 Windows 原生模拟器和按摘要锁定的只读磁盘，运行隔离 Linux 写作机。
+ * 文件摘要：核对本机模拟器和按摘要锁定的只读磁盘，运行隔离 Linux 写作机。
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -42,29 +42,30 @@ async function dependencies(cwd: string, env: NodeJS.ProcessEnv): Promise<void> 
     "https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-14/libatomic1_14-20240412-0ubuntu1_amd64.deb",
     "f496d80626e1512456273965d44f47b281edf53fa26d0d8bd0defc5be7e4601c"
   );
-  copyFileSync(await runtimeFor(cwd, false), join(seed, "node"));
+  copyFileSync(win ? await runtimeFor(cwd, false) : process.execPath, join(seed, "node"));
+  const crane = win ? "crane.exe" : "crane";
   await download(
     cwd,
     "crane.tar.gz",
-    "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Windows_x86_64.tar.gz",
-    "0e073ea8192c3b8442ec8aaf44d53c1050a09084669fae3a6ceb0f2026cf8b21"
+    "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_" +
+      (win ? "Windows" : "Linux") +
+      "_x86_64.tar.gz",
+    win
+      ? "0e073ea8192c3b8442ec8aaf44d53c1050a09084669fae3a6ceb0f2026cf8b21"
+      : "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
   );
-  unpack(cwd, "crane.tar.gz", "crane.exe");
+  unpack(cwd, "crane.tar.gz", crane);
   const empty = join(cwd, "oci");
   mkdirSync(empty);
   for (const [name, reference] of images) {
     console.log("导出固定的只读服务盘", name);
-    const result = spawnSync(
-      join(cwd, "crane.exe"),
-      ["export", "--platform", "linux/amd64", reference, name],
-      {
-        cwd,
-        env: { ...env, DOCKER_CONFIG: empty },
-        windowsHide: true,
-        encoding: "utf8",
-        timeout: 300000
-      }
-    );
+    const result = spawnSync(join(cwd, crane), ["export", "--platform", "linux/amd64", reference, name], {
+      cwd,
+      env: { ...env, DOCKER_CONFIG: empty },
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 300000
+    });
     if (result.status !== 0) {
       const reason =
         /TOOMANYREQUESTS|MANIFEST_UNKNOWN|UNAUTHORIZED|timeout|unexpected EOF|TLS handshake|no such host/iu.exec(
@@ -76,8 +77,22 @@ async function dependencies(cwd: string, env: NodeJS.ProcessEnv): Promise<void> 
   }
 }
 
-export async function windowsCheck(cwd: string, distribution: string): Promise<void> {
-  check(win && process.arch === "x64" && statSync(sshProgram()).isFile(), "需要原生 Windows x64 OpenSSH");
+export async function platformCheck(cwd: string, distribution: string): Promise<void> {
+  if (!win) {
+    check(
+      process.platform === "linux" && process.arch === "x64" && statSync(sshProgram()).isFile(),
+      "需要原生 Linux x64 OpenSSH"
+    );
+    const exe = "/usr/bin/qemu-system-x86_64";
+    const env = { ...clean(cwd), PATH: "/usr/bin:/bin" };
+    mkdirSync(cwd);
+    const version = execFileSync(exe, ["--version"], { cwd, env, encoding: "utf8", timeout: 30000 });
+    check(version.startsWith("QEMU emulator version "), "需要系统版 QEMU");
+    await dependencies(cwd, env);
+    await remote({ cwd, env, exe, firmware: [] }, distribution, join(distribution, "..", "writer"));
+    return;
+  }
+  check(process.arch === "x64" && statSync(sshProgram()).isFile(), "需要原生 Windows x64 OpenSSH");
   mkdirSync(cwd);
   const env = { ...clean(cwd), PATH: system };
   // https://www.qemu.org/download/#windows 的 UCRT64 发行包。此路径只在 CI 验收进程使用。

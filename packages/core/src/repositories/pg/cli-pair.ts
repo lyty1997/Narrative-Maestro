@@ -6,7 +6,12 @@
 
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { CliAssistantSchema, UuidSchema, type CliBeginPayload } from "@narrative-maestro/shared";
+import {
+  CliAssistantSchema,
+  UuidSchema,
+  type CliBeginPayload,
+  type SshDevice
+} from "@narrative-maestro/shared";
 import type { TenantContext } from "../../context.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { CliIdentityReader, CliSessionProof, CliPrincipal, CliPreviewRecord } from "../cli-pair.ts";
@@ -16,6 +21,15 @@ const instant = z.union([z.date(), z.string()]).pipe(z.coerce.date());
 
 export class PgCliIdentityReader implements CliIdentityReader {
   constructor(private readonly tx: DbTransaction) {}
+  async devicesReady(devices: readonly SshDevice[]): Promise<boolean> {
+    // 只查当前受管文件中的公开身份。单条语句使用同一数据库快照，空登记也核实环境可用。
+    const ids = devices.map(({ deviceId, fingerprint }) => ({ id: deviceId, fingerprint }));
+    const [row] = await this.tx.execute(sql`SELECT NOT EXISTS (
+      SELECT FROM jsonb_to_recordset(${JSON.stringify(ids)}::jsonb) AS d(id uuid,fingerprint text)
+      WHERE public.cli_connected_device(d.fingerprint,NULL) IS DISTINCT FROM d.id
+    ) AS ready`);
+    return row?.["ready"] === true;
+  }
   async connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null> {
     const [row] = await this.tx.execute(
       sql`SELECT public.cli_connected_device(${fingerprint},${independentSession}::uuid) AS device`
