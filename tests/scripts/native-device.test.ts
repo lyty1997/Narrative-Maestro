@@ -17,6 +17,9 @@ import {
   sshFingerprint,
   transfer
 } from "../../packages/core/src/services/cli-device.ts";
+import { removalPlan } from "../../scripts/remote/remove.ts";
+import { authorizedKey } from "../../scripts/remote/restrictions.ts";
+import { keysMatch } from "../../scripts/remote/installation.ts";
 import { priorAnswer } from "../../scripts/remote/approve.ts";
 import { exportPublic, publicInput } from "../../scripts/native/public-files.ts";
 import { handshake } from "../../scripts/native/wizard.ts";
@@ -201,5 +204,74 @@ it("申请电脑名和写作机名都只能显示一行", () => {
   for (const name of ["书\u2028房", "书\u2029房"]) {
     expect(() => deviceRequest(JSON.stringify({ ...request.data, device_name: name }))).toThrow();
     expect(() => deviceAnswer(JSON.stringify({ ...answer.data, writer_name: name }), request)).toThrow();
+  }
+});
+
+it("移除仅影响选定设备，先删过它的公钥也可收尾，原登记只留防重编号和摘要", () => {
+  const first = sampleDevice(),
+    second = sampleDevice();
+  const registry = { transportUid: 12345, devices: [first.device, second.device] };
+  const key = authorizedKey(first.request.data.ssh_public_key);
+  const other = authorizedKey(second.request.data.ssh_public_key);
+  const plan = removalPlan(registry, first.device.deviceId, key + other);
+  expect(plan.remaining).toBe(other);
+  expect(keysMatch(plan.after, other)).toBe(true);
+  expect(plan.after.removed).toEqual([
+    {
+      deviceId: first.device.deviceId,
+      fingerprint: first.device.fingerprint,
+      request: { id: first.request.data.request_id, sha256: first.request.sha256 }
+    }
+  ]);
+  expect(plan.after.devices).toEqual([second.device]);
+  expect(plan.data.includes(first.request.data.ssh_public_key)).toBe(false);
+  expect(plan.data.includes(first.device.entries[0]?.entryId ?? "")).toBe(false);
+  expect(removalPlan(registry, first.device.deviceId, other)).toEqual(plan);
+  expect(removalPlan(registry, first.device.deviceId, other + key)).toEqual(plan);
+  expect(() => priorAnswer(plan.after, first.request)).toThrow("已移除");
+  const newKey = deviceRequest(JSON.stringify({ ...first.request.data, ssh_public_key: ephemeral() }));
+  expect(() => priorAnswer(plan.after, newKey)).toThrow("已移除");
+  const oldKey = deviceRequest(JSON.stringify({ ...first.request.data, request_id: createUuidV7() }));
+  expect(() => priorAnswer(plan.after, oldKey)).toThrow("已移除");
+  expect(priorAnswer(plan.after, second.request)).toEqual(second.answer);
+  expect(priorAnswer(plan.after, sampleDevice().request)).toBeUndefined();
+  expect(() => deviceRegistry(JSON.stringify({ ...plan.after, devices: registry.devices }))).toThrow();
+  expect(() =>
+    deviceRegistry(JSON.stringify({ ...plan.after, removed: [...plan.after.removed, ...plan.after.removed] }))
+  ).toThrow();
+  const empty = removalPlan(plan.after, second.device.deviceId, other);
+  expect(empty.remaining).toBe("");
+  expect(keysMatch(empty.after, "")).toBe(true);
+});
+it("移除遇到公钥冲突、重复行或尾行不完整，一概不重写清单", () => {
+  const first = sampleDevice(),
+    second = sampleDevice();
+  const registry = { transportUid: 12345, devices: [first.device, second.device] };
+  const key = authorizedKey(first.request.data.ssh_public_key);
+  const other = authorizedKey(second.request.data.ssh_public_key);
+  for (const keys of [
+    other + key + key,
+    other + authorizedKey(ephemeral()),
+    key + other.trim(),
+    key + other + "\n",
+    other + " " + key
+  ])
+    expect(() => removalPlan(registry, first.device.deviceId, keys)).toThrow();
+  expect(() => removalPlan(registry, createUuidV7(), key + other)).toThrow();
+});
+
+it("两台电脑的公钥都已缺失时仍可逐台禁用，保留未选中的登记且不补回丢失的公钥", () => {
+  const first = sampleDevice(),
+    second = sampleDevice();
+  const registry = { transportUid: 12345, devices: [first.device, second.device] };
+  const key = authorizedKey(first.request.data.ssh_public_key);
+  for (const keys of ["", key]) {
+    const plan = removalPlan(registry, first.device.deviceId, keys);
+    expect(plan.remaining).toBe("");
+    expect(plan.after.devices).toEqual([second.device]);
+    expect(keysMatch(plan.after, plan.remaining)).toBe(false);
+    const empty = removalPlan(plan.after, second.device.deviceId, plan.remaining);
+    expect(empty.after.devices).toHaveLength(0);
+    expect(keysMatch(empty.after, "")).toBe(true);
   }
 });

@@ -184,3 +184,51 @@ verify_prepared_service() {
   stty -F /dev/ttyS1 raw 115200
   cat /opt/maestro-answer-*.json >/dev/ttyS1
 }
+
+# 仅在隔离来宾中对照错误的“只删公钥”。原前台仍在线，状态不得报告就绪。
+remove_key_only(){
+  cmp /mnt/keys <(head -n1 "$authorized")
+  test "$(wc -l < "$authorized")" = 2
+  cp "$authorized" /opt/keys-before-control
+  cat /mnt/keys > "$authorized"
+  tty_check keyonly 1 "公钥缺失" "$setup status"
+  echo NM-KEYGONE >&3
+}
+
+remove_enrolled_device(){
+  local id answer snapshot
+  answer="$(find /opt -maxdepth 1 -name 'maestro-answer-*.json' -print -quit)"
+  id="$(/opt/node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).device_id)' "$answer")"
+  test "${#id}" = 36
+  snapshot="$(managed)"
+  tty_check cancelremove 0 "未移除" "$setup remove" "$id"$'\nNO\n'
+  test "$(managed)" = "$snapshot"
+  # 对照到此结束，设备尚未禁用。恢复本来宾的两条受管登记，再演练完整清理与故障。
+  cat /opt/keys-before-control > "$authorized"
+  tty_check beforeremove 0 "写作机已就绪" "$setup status"
+  psql_db <<'SQL'
+CREATE FUNCTION public.nm_test_clear_pause() RETURNS trigger LANGUAGE plpgsql
+SET search_path=pg_catalog,pg_temp AS $body$
+BEGIN
+  IF OLD.disabled_at IS NOT NULL AND NEW.display_name='已移除' THEN RETURN NULL; END IF;
+  RETURN NEW;
+END
+$body$;
+CREATE TRIGGER nm_test_clear_pause BEFORE UPDATE ON public.cli_devices
+  FOR EACH ROW EXECUTE FUNCTION public.nm_test_clear_pause();
+SQL
+  tty_check failremove 1 "已禁用待清理" "$setup remove" "$id"$'\nREMOVE\n'
+  tty_check disabled 1 "已禁用待清理" "$setup status"
+  cmp /opt/keys-before-control "$authorized"
+  psql_db -c 'DROP TRIGGER nm_test_clear_pause ON public.cli_devices; DROP FUNCTION public.nm_test_clear_pause();'
+  echo NM-DISABLED >&3
+  tty_check remove 0 "旧连接已停止" "$setup remove" "$id"$'\nREMOVE\n'
+  cmp /mnt/keys "$authorized"
+  tty_check removed 0 "已移除" "$setup status"
+  ! grep -Fq '待清理' /opt/tty-removed.log || return 1
+  snapshot="$(managed)"
+  tty_check repeatremove 0 "该设备已移除" "$setup remove" "$id"$'\n'
+  tty_check rejectold 1 "原设备已移除" "$setup approve" $'/opt/request.json\n'
+  test "$(managed)" = "$snapshot" && test "$(original)" = "$before"
+  echo NM-REMOVED >&3
+}

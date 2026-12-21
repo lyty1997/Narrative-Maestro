@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import type { CliBeginPayload, CliPreview, SshDevice } from "@narrative-maestro/shared";
+import type { CliBeginPayload, CliPreview, SshDevice, SshRegistry } from "@narrative-maestro/shared";
 import type { WithSystemTransaction } from "../db/transaction.ts";
 import { DomainError } from "../errors.ts";
 import type { CliChannel, CliSessionProof } from "../repositories/cli-pair.ts";
@@ -31,7 +31,20 @@ export function createPairService(withSystemTransaction: WithSystemTransaction) 
   return {
     // 只能由写作机受信通道传入，网页和回环接口都不提供按公钥查询设备的操作。
     async pendingDevices(devices: readonly SshDevice[]): Promise<string[] | null> {
-      return withSystemTransaction((tx) => tx.cliIdentity.pendingDevices(devices));
+      const states = await withSystemTransaction((tx) => tx.cliIdentity.deviceStates(devices, []));
+      return states && !states.disabled.length ? states.pending : null;
+    },
+    async deviceStates(registry: SshRegistry) {
+      return withSystemTransaction((tx) =>
+        tx.cliIdentity.deviceStates(registry.devices, registry.removed ?? [])
+      );
+    },
+    // 禁用先独立提交。后续断开、清理或应答失败都不得恢复该设备。
+    async disableDevice(device: SshDevice): Promise<boolean> {
+      return withSystemTransaction((tx) => tx.cliIdentity.disableDevice(device));
+    },
+    async clearDevice(device: SshDevice): Promise<boolean> {
+      return withSystemTransaction((tx) => tx.cliIdentity.clearDevice(device));
     },
     async activateDevice(device: SshDevice): Promise<boolean> {
       return withSystemTransaction((tx) => tx.cliIdentity.activateDevice(device));

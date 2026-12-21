@@ -10,6 +10,7 @@ import {
   CliAssistantSchema,
   UuidSchema,
   type CliBeginPayload,
+  type RemovedDevice,
   type SshDevice
 } from "@narrative-maestro/shared";
 import type { TenantContext } from "../../context.ts";
@@ -17,6 +18,7 @@ import type { DbTransaction } from "../../db/transaction.ts";
 import type {
   CliEndPrincipal,
   CliIdentityReader,
+  DeviceStates,
   CliSessionProof,
   CliPrincipal,
   CliPreviewRecord
@@ -45,9 +47,12 @@ export class PgCliIdentityReader implements CliIdentityReader {
       projectId: UuidSchema.nullable().parse(row["project_id"])
     };
   }
-  async pendingDevices(devices: readonly SshDevice[]): Promise<string[] | null> {
-    // 在同一快照区分已连接、可首次核对、配置与设备冲突。旧预设不得自动登记。
-    const ids = devices.map((device) => {
+  async deviceStates(
+    devices: readonly SshDevice[],
+    removed: readonly RemovedDevice[]
+  ): Promise<DeviceStates | null> {
+    // 对照同一快照。已移除的记录仍要验证禁用，不能把未知身份误报为已移除。
+    const active = devices.map((device) => {
       const data = enrollment(device)?.request.data;
       return {
         id: device.deviceId,
@@ -56,15 +61,34 @@ export class PgCliIdentityReader implements CliIdentityReader {
         hello: data?.hello_public_key
       };
     });
-    const rows = await this.tx
-      .execute(sql`SELECT d.id,public.cli_device_state(d.id,d.fingerprint,d.label,d.hello) AS state
- FROM jsonb_to_recordset(${JSON.stringify(ids)}::jsonb) AS d(id uuid,fingerprint text,label text,hello text)`);
-    const pending: string[] = [];
+    const ids = [
+      ...active,
+      ...removed.map(({ deviceId, fingerprint }) => ({ id: deviceId, fingerprint, removed: true }))
+    ];
+    const rows = await this.tx.execute(sql`SELECT d.id, d.removed,
+ CASE WHEN public.cli_disabled_device(d.id,d.fingerprint,coalesce(d.removed,false)) THEN 'disabled'
+      ELSE public.cli_device_state(d.id,d.fingerprint,d.label,d.hello) END AS state
+ FROM jsonb_to_recordset(${JSON.stringify(ids)}::jsonb) AS d(id uuid,fingerprint text,label text,hello text,removed boolean)`);
+    const pending: string[] = [],
+      disabled: string[] = [];
     for (const row of rows) {
-      if (row["state"] === "pending") pending.push(UuidSchema.parse(row["id"]));
+      if (row["removed"] === true) {
+        if (row["state"] !== "disabled") return null;
+      } else if (row["state"] === "pending") pending.push(UuidSchema.parse(row["id"]));
+      else if (row["state"] === "disabled") disabled.push(UuidSchema.parse(row["id"]));
       else if (row["state"] !== "connected") return null;
     }
-    return pending;
+    return { pending, disabled };
+  }
+  async disableDevice(device: SshDevice): Promise<boolean> {
+    const [row] = await this.tx.execute(sql`SELECT public.cli_disable_device(
+    ${device.deviceId}::uuid,${device.fingerprint},${!!enrollment(device)}) AS disabled`);
+    return row?.["disabled"] === true;
+  }
+  async clearDevice(device: SshDevice): Promise<boolean> {
+    const [row] = await this.tx.execute(sql`SELECT public.cli_clear_device(
+    ${device.deviceId}::uuid,${device.fingerprint}) AS cleared`);
+    return row?.["cleared"] === true;
   }
   async activateDevice(device: SshDevice): Promise<boolean> {
     const linked = enrollment(device);

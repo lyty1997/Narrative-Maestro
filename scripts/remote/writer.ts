@@ -7,8 +7,9 @@
 import { CLI_CONFIG, CLI_GATE, DEVICE_BYTES } from "@narrative-maestro/shared";
 import { lines } from "../maestro/input.ts";
 import { inspect } from "../native/files.ts";
-import { emptySite, installation, pendingDevices, writerPending } from "./installation.ts";
+import { emptySite, installation, deviceStatus, writerPending } from "./installation.ts";
 import { enrollment } from "../../packages/core/src/services/cli-device.ts";
+import { removeDevice } from "./remove.ts";
 import { approve } from "./approve.ts";
 import { inspectSsh } from "./openssh.ts";
 import { prepare, preview } from "./prepare.ts";
@@ -54,14 +55,16 @@ async function run(args: string[]): Promise<number> {
   terminal();
   const action = args.length
     ? args[0]
-    : await ask("外部助手 · 添加电脑\n1 检查连接    2 准备连接    3 连接状态    4 允许连接");
+    : await ask("外部助手 · 添加电脑\n1 检查连接    2 准备连接    3 连接状态    4 允许连接    5 移除电脑");
   insist(
     args.length <= 1 &&
       action &&
-      ["1", "2", "3", "4", "inspect", "prepare", "status", "approve"].includes(action),
-    "请选择 inspect、prepare、status 或 approve。"
+      ["1", "2", "3", "4", "5", "inspect", "prepare", "status", "approve", "remove"].includes(action),
+    "请选择 inspect、prepare、status、approve 或 remove。"
   );
   const creating = action === "prepare" || action === "2";
+  const removing = action === "remove" || action === "5";
+  const reporting = action === "status" || action === "3";
   serviceRunning();
   if (process.getuid?.() !== 0 || process.geteuid?.() !== 0) {
     if (!inspect(CLI_CONFIG)) describe();
@@ -98,21 +101,36 @@ async function run(args: string[]): Promise<number> {
     site = await prepare(plan, interrupted.signal);
   } else {
     try {
-      site = installation(__MAESTRO_GATE__);
+      site = installation(__MAESTRO_GATE__, removing || reporting);
     } catch (cause) {
       throw cause instanceof SetupStop ? cause : new SetupStop(manual);
     }
     if (creating) console.log("已有专用入口，未改动现有配置。");
   }
-  const waiting = await pendingDevices(site);
-  if (!waiting) throw new SetupStop(writerPending);
+  const status = await deviceStatus(site);
+  if (!status) throw new SetupStop(writerPending);
+  for (const device of site.registry.devices) {
+    const label = enrollment(device)?.request.data.device_name ?? "管理员预设";
+    const id = device.deviceId.toLowerCase();
+    const state = status.disabled.includes(id)
+      ? "已禁用待清理"
+      : site.missing?.includes(id)
+        ? "公钥缺失，旧连接可能仍可用"
+        : status.pending.includes(id)
+          ? "待核对"
+          : "已连接";
+    console.log(label, id, state);
+  }
+  for (const old of site.registry.removed ?? []) console.log(old.deviceId, "已移除");
+  if (removing) {
+    await removeDevice(site, __MAESTRO_GATE__, ask, interrupted.signal);
+    return 0;
+  }
+  if (status.disabled.length || site.missing?.length)
+    throw new SetupStop("请使用 remove 和对应设备编号完成清理。");
   if (action === "approve" || action === "4") {
     await approve(site, __MAESTRO_GATE__, ask, interrupted.signal);
     return 0;
-  }
-  for (const device of site.registry.devices) {
-    const label = enrollment(device)?.request.data.device_name ?? "管理员预设";
-    console.log(label, waiting.includes(device.deviceId) ? "待核对" : "已连接");
   }
   console.log("写作机已就绪。请在另一台电脑选择“连接另一台电脑”。添加电脑不会分享作品。");
   return 0;

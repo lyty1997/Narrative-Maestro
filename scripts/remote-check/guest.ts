@@ -24,7 +24,17 @@ import {
   type CliFixture
 } from "../../tests/db-integration/cli-fixture.ts";
 import { grantKey, originHeaders, previewPath } from "../../tests/db-integration/cli-session-fixture.ts";
-import { check, lostOperation, deviceName, original, question, suggestion, unknown } from "./scenario.ts";
+import {
+  check,
+  lostOperation,
+  retainedOperation,
+  secondQuestion,
+  deviceName,
+  original,
+  question,
+  suggestion,
+  unknown
+} from "./scenario.ts";
 import { initialize } from "./database.ts";
 
 // 实际断开来宾网卡，确认 sshd 自己回收了仍在等答复的登录进程，再关闭套接字服务。
@@ -76,7 +86,7 @@ async function loseNetwork(): Promise<void> {
   console.log("NM-REAPED", Date.now() - start);
 }
 
-async function confirm(f: CliFixture, a: CliAuthor, pair_code: string, session: string) {
+async function confirm(f: CliFixture, a: CliAuthor, pair_code: string, session: string, prompt = question) {
   const preview = await f.web(a, previewPath, { pair_code }, undefined, originHeaders);
   const p = z.object({ data: CliPreviewSchema }).parse(preview.body).data;
   check(p.session_id === session && p.assistant === "antigravity" && p.device_name === deviceName, "预览");
@@ -87,7 +97,7 @@ async function confirm(f: CliFixture, a: CliAuthor, pair_code: string, session: 
       session_id: session,
       pair_code,
       expected_grant_id: null,
-      question,
+      question: prompt,
       allow: ["discussion"],
       materials: [{ kind: "draft", id: a.chapter, revision: 2 }]
     },
@@ -97,7 +107,13 @@ async function confirm(f: CliFixture, a: CliAuthor, pair_code: string, session: 
   return z.object({ data: CliGrantSchema }).parse(issued.body).data;
 }
 
-async function readBack(f: CliFixture, a: CliAuthor, id: string, expected: string): Promise<void> {
+async function readBack(
+  f: CliFixture,
+  a: CliAuthor,
+  id: string,
+  expected: string,
+  prompt = question
+): Promise<void> {
   const path = "/api/v1/projects/" + a.project + "/cli-contributions";
   const page = await f.web(a, path + "?operation_id=" + id);
   const [record] = z.object({ data: z.array(CliContributionReceiptSchema).length(1) }).parse(page.body).data;
@@ -106,7 +122,7 @@ async function readBack(f: CliFixture, a: CliAuthor, id: string, expected: strin
   const detail = z
     .object({ data: z.object({ text: z.string(), question: z.string() }) })
     .parse(response.body).data;
-  check(detail.text === expected && detail.question === question && response.cache === "no-store", "原件");
+  check(detail.text === expected && detail.question === prompt && response.cache === "no-store", "原件");
 }
 
 async function exercise(): Promise<void> {
@@ -117,6 +133,10 @@ async function exercise(): Promise<void> {
   let disconnect: Promise<boolean> | undefined;
   try {
     const a = await f.author();
+    const b = await f.author();
+    check(a.project !== b.project, "两台电脑独立样书");
+    let retained: Awaited<ReturnType<typeof confirm>> | undefined;
+    let removedId: string | undefined;
     await f.admin`INSERT INTO cli_devices(id,display_name,ssh_key_fingerprint) VALUES(${d.deviceId},${deviceName},${d.fingerprint})`;
     const operations: string[] = [];
     let grant: Awaited<ReturnType<typeof confirm>> | undefined;
@@ -151,8 +171,18 @@ async function exercise(): Promise<void> {
       async sessionStatus(source) {
         const value = await service.sessionStatus(source);
         if ("pendingUntil" in value) {
-          check(!grant, "已经授权");
-          grant = await confirm(f, a, source.pairCode, source.sessionId);
+          if (grant) {
+            check(
+              source.channel &&
+                source.channel.deviceId !== d.deviceId &&
+                !retained &&
+                operations.length === 1,
+              "同时连接第二本书"
+            );
+            retained = await confirm(f, b, source.pairCode, source.sessionId, secondQuestion);
+            removedId = source.channel.deviceId;
+            console.log("NM-REMOVEKEY");
+          } else grant = await confirm(f, a, source.pairCode, source.sessionId);
         }
         return value;
       },
@@ -185,6 +215,15 @@ async function exercise(): Promise<void> {
       },
       async submit(...args) {
         const result = await service.submit(...args);
+        if (args[1] === retainedOperation) {
+          check(
+            retained && grant && typeof args[0] !== "string" && args[0].channel?.deviceId === removedId,
+            "仅删公钥的旧连接"
+          );
+          await readBack(f, b, retainedOperation, suggestion, secondQuestion);
+          console.log("NM-STILLIVE");
+          return result;
+        }
         operations.push(args[1]);
         if (operations.length === 2) {
           check(bridge, "受限连接");
@@ -202,7 +241,9 @@ async function exercise(): Promise<void> {
     });
     check(bridge, "未开启受限连接");
     console.log("NM-READY");
-    const end = Date.now() + 540000;
+    // 从服务启动开始还要执行写作机核对、登记和双设备清理。在纯软件模拟中这些步骤可能超过八分钟。
+    // 留足来宾内的准备时间。正式客户端的空闲时限、断网退出以及进程回收仍有各自的断言。
+    const end = Date.now() + 900000;
     while (!disconnect && Date.now() < end) await delay(200);
     check(disconnect, "未收到待断线交稿");
     check(await disconnect, "未能核验断网回收");
@@ -212,6 +253,18 @@ async function exercise(): Promise<void> {
       "重复或换号交稿"
     );
     await readBack(f, a, lostOperation, unknown);
+    check(retained && removedId && grant, "双机分别授权");
+    await readBack(f, b, retainedOperation, suggestion, secondQuestion);
+    const [removed] =
+      await f.admin`SELECT d.disabled_at IS NOT NULL AS disabled, d.hello_public_key IS NULL AS cleared,
+      p.ended_at IS NOT NULL AS ended,g.revoked_at IS NOT NULL AS revoked
+      FROM cli_devices d JOIN cli_pair_sessions p ON d.id=p.device_id JOIN cli_grants g ON g.pair_session_id=p.id
+      WHERE d.id=${removedId} AND g.id=${retained.grant_id}`;
+    check(
+      removed?.["disabled"] && removed["cleared"] && removed["ended"] && removed["revoked"],
+      "禁用、结束与保留交稿"
+    );
+    console.log("NM-PRESERVED");
     const [row] = await f.admin`SELECT draft_content_temp AS text,
       (SELECT count(*)::int FROM cli_contributions) AS count,
       (SELECT count(*)::int FROM llm_usage_events) AS usage,
@@ -219,8 +272,8 @@ async function exercise(): Promise<void> {
       (SELECT count(*)::int FROM cli_pair_sessions) AS sessions
       FROM chapters WHERE id=${a.chapter}`;
     check(
-      row?.["count"] === 2 &&
-        row["sessions"] === 2 + ended &&
+      row?.["count"] === 3 &&
+        row["sessions"] === 3 + ended &&
         row["text"] === original &&
         row["usage"] === 0 &&
         row["buckets"] === 0,

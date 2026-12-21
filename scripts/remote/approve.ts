@@ -30,6 +30,11 @@ import { register } from "./registry.ts";
 
 export function priorAnswer(registry: SshRegistry, request: Transfer<DeviceRequest>) {
   const key = sshFingerprint(request.data.ssh_public_key);
+  for (const old of registry.removed ?? [])
+    insist(
+      old.fingerprint !== key && old.request?.id !== request.data.request_id,
+      "原设备已移除。请生成新的设备申请和专用公钥。"
+    );
   for (const device of registry.devices) {
     const link = enrollment(device);
     if (link?.request.data.request_id === request.data.request_id) {

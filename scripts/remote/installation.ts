@@ -15,6 +15,7 @@ import {
   CLI_WRITER_STATUS,
   CLI_SHUTDOWN_MS,
   WriterStatusSchema,
+  WriterRemoveSchema,
   type SshRegistry
 } from "@narrative-maestro/shared";
 import { deviceRegistry } from "../../packages/core/src/services/cli-device.ts";
@@ -47,6 +48,7 @@ export interface Installation {
   login: User;
   registry: SshRegistry;
   listener: Listener;
+  missing?: string[];
 }
 
 // 任何预存的半套安装或同名系统对象都要交给管理员核对。准备向导不接管已有账号。
@@ -60,22 +62,27 @@ export function emptySite(): boolean {
   return false;
 }
 
-export function keysMatch(registry: SshRegistry, data: string): boolean {
-  const keys = data.split("\n");
-  if (keys.pop() !== "" || keys.length !== registry.devices.length) return false;
-  const expected = new Set(registry.devices.map((device) => device.fingerprint));
+// 仅允许核对缺失的受管公钥。额外、重复或格式变化的行一概视为冲突，不改写。
+export function missingKeys(registry: SshRegistry, data: string): string[] | undefined {
+  const lines = data.split("\n");
+  if (lines.pop() !== "") return;
+  const expected = new Map(
+    registry.devices.map((device) => [device.fingerprint, device.deviceId.toLowerCase()])
+  );
   try {
-    return (
-      keys.every((line) => {
-        const key = line.split(" ").slice(-2).join(" ");
-        return line + "\n" === authorizedKey(key) && expected.delete(sshFingerprint(key));
-      }) && !expected.size
-    );
+    for (const line of lines) {
+      const key = line.split(" ").slice(-2).join(" ");
+      if (line + "\n" !== authorizedKey(key) || !expected.delete(sshFingerprint(key))) return;
+    }
+    return [...expected.values()];
   } catch {
-    return false;
+    return;
   }
 }
-export function installation(hash: string): Installation {
+export function keysMatch(registry: SshRegistry, data: string): boolean {
+  return missingKeys(registry, data)?.length === 0;
+}
+export function installation(hash: string, allowMissing = false): Installation {
   parents();
   const service = currentService();
   const login = loginUser(CLI_GATE);
@@ -86,16 +93,20 @@ export function installation(hash: string): Installation {
   owner(fragment, false, 0, 0, 0o644);
   insist(readdirSync(home).length === 0 && fileHash(CLI_GATE) === hash, manual);
   const registry = deviceRegistry(rootText(CLI_CONFIG, service.gid, 0o640));
-  insist(
-    login.uid === registry.transportUid && keysMatch(registry, rootText(keysFile, login.gid, 0o640)),
-    manual
-  );
-  return { service, login, registry, listener: inspectSsh(service.name, true) };
+  const missing = missingKeys(registry, rootText(keysFile, login.gid, 0o640));
+  insist(login.uid === registry.transportUid && missing && (allowMissing || !missing.length), manual);
+  return {
+    service,
+    login,
+    registry,
+    listener: inspectSsh(service.name, true),
+    ...(missing.length && { missing })
+  };
 }
 
 export const writerPending =
   "专用入口已核实，尚未连上写作服务或登记不一致。请用选定的普通账号启用本机协作并重启写作服务。若已启动，请管理员核对设备登记，再运行 status。";
-export async function pendingDevices(site: Installation): Promise<string[] | undefined> {
+export async function deviceStatus(site: Installation, remove?: string) {
   if (!inspect(CLI_SOCKET)) return;
   const item = lstatSync(CLI_SOCKET);
   insist(
@@ -113,9 +124,13 @@ export async function pendingDevices(site: Installation): Promise<string[] | und
   const timeout = setTimeout(() => socket.destroy(), CLI_SHUTDOWN_MS);
   try {
     await once(socket, "connect");
-    // 只向本人选定的写作服务发送固定状态请求。内核核对在双方分别进行。
+    // 管理请求只发给选定的写作服务。内核核对在双方分别进行。
     if ((await peerUid(socket)) !== site.service.uid || socket.destroyed) return;
-    socket.write(CLI_WRITER_STATUS + "\n");
+    const op =
+      remove === undefined
+        ? CLI_WRITER_STATUS
+        : JSON.stringify(WriterRemoveSchema.parse({ v: 2, op: "remove", device_id: remove }));
+    socket.write(op + "\n");
     let received = "";
     for await (const chunk of socket) {
       if (!Buffer.isBuffer(chunk) || chunk.length + received.length > 1024 * 1024) return;
@@ -123,10 +138,17 @@ export async function pendingDevices(site: Installation): Promise<string[] | und
     }
     if (!/^[^\r\n]+\n$/u.test(received)) return;
     const status = WriterStatusSchema.parse(JSON.parse(received));
+    if (received !== JSON.stringify(status) + "\n") return;
     if (status.uid !== site.service.uid || status.transportUid !== site.login.uid) return;
-    const waiting = status.pending ?? [];
-    if (!waiting.every((id) => site.registry.devices.some((d) => d.deviceId === id && d.enrollment))) return;
-    return waiting;
+    const pending = status.pending ?? [],
+      disabled = status.disabled ?? [];
+    const all = [...pending, ...disabled];
+    if (new Set(all).size !== all.length) return;
+    const devices = new Map(site.registry.devices.map((d) => [d.deviceId.toLowerCase(), d]));
+    if (!pending.every((id) => devices.get(id)?.enrollment) || !disabled.every((id) => devices.has(id)))
+      return;
+    if (remove !== undefined && !disabled.includes(remove)) return;
+    return { pending, disabled };
   } catch {
     return;
   } finally {
@@ -134,4 +156,9 @@ export async function pendingDevices(site: Installation): Promise<string[] | und
     socket.destroy();
     await closed;
   }
+}
+
+export async function pendingDevices(site: Installation): Promise<string[] | undefined> {
+  const status = await deviceStatus(site);
+  return status && !status.disabled.length ? status.pending : undefined;
 }

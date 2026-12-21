@@ -42,7 +42,14 @@ export const WriterStatusSchema = z.strictObject({
   v: z.literal(2),
   uid: z.int().positive(),
   transportUid: z.int().positive(),
-  pending: z.array(z.uuid()).optional()
+  pending: z.array(z.uuid()).optional(),
+  disabled: z.array(z.uuid()).optional()
+});
+// 内核确认管理端身份后才可解析。只传选择的设备号，身份取自服务的受管清单。
+export const WriterRemoveSchema = z.strictObject({
+  v: z.literal(2),
+  op: z.literal("remove"),
+  device_id: z.uuid().toLowerCase()
 });
 export const CLI_CONFIG = "/etc/narrative-maestro/transport.json";
 export const CLI_FRAME_BYTES = DRAFT_REQUEST_BYTES;
@@ -105,14 +112,23 @@ export const SshDeviceSchema = z
   })
   .refine(({ entries }) => new Set(entries.map((e) => e.entryId.toLowerCase())).size === entries.length);
 export type SshDevice = z.infer<typeof SshDeviceSchema>;
+export const RemovedDeviceSchema = z.strictObject({
+  deviceId: z.uuid(),
+  fingerprint: SshFingerprintSchema,
+  request: z.strictObject({ id: requestId, sha256: hash }).optional()
+});
+export type RemovedDevice = z.infer<typeof RemovedDeviceSchema>;
 export const SshRegistrySchema = z
   .strictObject({
     transportUid: z.int().positive(),
-    devices: z.array(SshDeviceSchema)
+    devices: z.array(SshDeviceSchema),
+    removed: z.array(RemovedDeviceSchema).optional()
   })
-  .refine(
-    ({ devices }) =>
-      new Set(devices.map((d) => d.fingerprint)).size === devices.length &&
-      new Set(devices.map((d) => d.deviceId.toLowerCase())).size === devices.length
-  );
+  .refine(({ devices, removed = [] }) => {
+    const all = [...devices, ...removed];
+    return (
+      new Set(all.map((d) => d.fingerprint)).size === all.length &&
+      new Set(all.map((d) => d.deviceId.toLowerCase())).size === all.length
+    );
+  });
 export type SshRegistry = z.infer<typeof SshRegistrySchema>;

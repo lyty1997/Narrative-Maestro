@@ -82,6 +82,7 @@ export async function verifyRegistration(page: Page, projectId: string, title: s
   };
   await guide.getByText("已连接的电脑", { exact: true }).waitFor();
   await guide.getByText("正在分享的作品", { exact: true }).waitFor();
+  await guide.getByText(/选 5「移除电脑」/u).waitFor();
   await capture("settings");
   await button(page, "添加电脑").click();
   await guide.getByText("sudo ./maestro-writer prepare", { exact: true }).waitFor();

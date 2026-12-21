@@ -52,6 +52,9 @@ afterEach(async () => {
 const cliService: NonNullable<AppDeps["cliService"]> = {
   pairing: {
     activateDevice: () => Promise.reject(new Error("旧 CLI 不应激活设备")),
+    deviceStates: () => Promise.reject(new Error("旧 CLI 不应列出设备")),
+    disableDevice: () => Promise.reject(new Error("旧 CLI 不应禁用设备")),
+    clearDevice: () => Promise.reject(new Error("旧 CLI 不应清理设备")),
     pendingDevices: () => Promise.reject(new Error("旧 CLI 不应检查写作机")),
     connectedDevice: () => Promise.reject(new Error("旧 CLI 不应核对设备")),
     begin: () => Promise.reject(new Error("旧 CLI 不应登记新申请")),

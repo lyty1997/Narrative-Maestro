@@ -801,6 +801,27 @@ SELECT has_function_privilege(:'app','cli_end_principal(uuid,uuid,text,text,uuid
 SQL
 )"
 expect_equal "$privileges" "f|t|t|f|f" "0046 身份和结束操作权限"
+echo "▶ #532 设备移除由写作机独立执行，回退不能重新启用"
+link_migrations 47 47
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+privileges="$(psql_db "$TEST_DB" -tAX -v app="$TEST_APP_ROLE" -v sys="$TEST_SYSTEM_ROLE" <<'SQL'
+SELECT has_function_privilege(:'app','cli_disable_device(uuid,text,boolean)','EXECUTE'),
+       has_function_privilege(:'sys','cli_disable_device(uuid,text,boolean)','EXECUTE'),
+       has_function_privilege(:'app','cli_clear_device(uuid,text)','EXECUTE'),
+       has_function_privilege(:'sys','cli_clear_device(uuid,text)','EXECUTE'),
+       has_function_privilege(:'app','cli_disabled_device(uuid,text,boolean)','EXECUTE'),
+       has_table_privilege(:'sys','cli_devices','UPDATE');
+SQL
+)"
+expect_equal "$privileges" "f|t|f|t|f|f" "0047 设备移除的读写权限"
+disabled_args="'00000000-0000-7000-8000-000000000532','SHA256:'||repeat('B',42)||'A'"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_disable_device($disabled_args,false)")" "f" "0047 不补造未知旧预设"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_disable_device($disabled_args,true)")" "t" "0047 允许移除预登记"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_clear_device($disabled_args)")" "t" "0047 清理"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_disabled_device($disabled_args,true)")" "t" "0047 核对禁用"
+psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0047_cli_remove_device.down.sql"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_disable_device(uuid,text,boolean)') IS NULL AND to_regprocedure('cli_disabled_device(uuid,text,boolean)') IS NULL AND to_regprocedure('cli_clear_device(uuid,text)') IS NULL")" "t" "0047 回退关闭管理函数"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_activate_device($disabled_args,'新名称',NULL)")" "f" "0047 回退不恢复原设备"
 psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0046_cli_logout.down.sql"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_end_principal(uuid,uuid,text,text,uuid)') IS NULL AND to_regprocedure('cli_end_pair(uuid,uuid,text,text,uuid,uuid)') IS NULL")" "t" "0046 关闭两个退出入口"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessions WHERE ended_at IS NOT NULL")" "1" "0046 回退不恢复委托"
@@ -811,5 +832,5 @@ expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WH
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessions")" "2" "0045 不增加委托"
 psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0044_cli_transport.down.sql"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_connected_device(text,uuid)') IS NULL")" "t" "0044 回退关闭核对"
-expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE disabled_at IS NOT NULL")" "1" "0044 回退不重启设备"
-echo "✓ 旧库升级、回退保护及 0020–0046 升级通过"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE disabled_at IS NOT NULL")" "2" "0044 回退不重启两台已禁用设备"
+echo "✓ 旧库升级、回退保护及 0020–0047 升级通过"

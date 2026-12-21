@@ -11,8 +11,6 @@ import { dirname } from "node:path";
 import { deviceRegistry, type CliService } from "@narrative-maestro/core";
 import {
   CLI_CONFIG,
-  CLI_WRITER_STATUS,
-  WriterStatusSchema,
   CLI_FRAME_BYTES,
   CLI_SOCKET,
   CLI_REQUEST_MS,
@@ -23,6 +21,7 @@ import {
 } from "@narrative-maestro/shared";
 import { rootLogger } from "../lib/logger.ts";
 import { peerUid } from "./peer.ts";
+import { DeviceConnections } from "./management.ts";
 import { writingConnection } from "./connection.ts";
 
 interface Source {
@@ -80,20 +79,12 @@ function reply(socket: Socket, bytes: Buffer): Promise<void> {
   });
 }
 
-// 身份检查已在入口完成。这里仅在内核确认本机管理员后生成响应。
-export async function writerStatus(service: CliService, registry: SshRegistry): Promise<Buffer | undefined> {
-  const pending = await service.pairing.pendingDevices(registry.devices);
-  if (!pending) return;
-  const result = WriterStatusSchema.parse({
-    v: 2,
-    uid: process.getuid?.(),
-    transportUid: registry.transportUid,
-    ...(pending.length && { pending })
-  });
-  return Buffer.from(JSON.stringify(result));
-}
-
-async function accept(socket: Socket, service: CliService, source: Source): Promise<void> {
+async function accept(
+  socket: Socket,
+  service: CliService,
+  source: Source,
+  devices: DeviceConnections
+): Promise<void> {
   const gone = (): boolean => socket.destroyed;
   const drop = (): void => {
     socket.destroy();
@@ -110,7 +101,8 @@ async function accept(socket: Socket, service: CliService, source: Source): Prom
     const uid = source.registry().transportUid;
     const peer = await peerUid(socket);
     const management = peer === 0 && uid !== 0;
-    if (!management && peer !== uid) return;
+    if (!management && (peer !== uid || !devices.accept(socket))) return;
+    if (management) buffer = Buffer.alloc(128);
     // 只有固定入口才能先写这一行。之后所有字节均视为不受信的 v2 请求。
     let send: ReturnType<typeof writingConnection> | undefined;
     let used = 0;
@@ -134,15 +126,16 @@ async function accept(socket: Socket, service: CliService, source: Source): Prom
         if (lf === -1) break;
         const frame = buffer.subarray(0, used);
         if (management) {
-          if (lf !== incoming.length - 1 || !frame.equals(Buffer.from(CLI_WRITER_STATUS))) return;
+          if (lf !== incoming.length - 1) return;
           const registry = source.registry();
           if (registry.transportUid !== uid) return;
-          const result = await writerStatus(service, registry);
-          if (result) await reply(socket, result);
+          const result = await devices.manage(frame, service, registry);
+          if (result && !gone()) await reply(socket, result);
           return;
         }
         if (!send) {
           const fingerprint = SshFingerprintSchema.parse(frame.toString("utf8"));
+          if (!devices.identify(socket, fingerprint, source.registry())) return;
           buffer = Buffer.alloc(CLI_FRAME_BYTES + 1);
           send = writingConnection(service, () => {
             const registry = source.registry();
@@ -173,6 +166,7 @@ async function accept(socket: Socket, service: CliService, source: Source): Prom
 
 // 生产路径只由 openCliTransport 决定。测试用隔离目录和真实 uid，仍走内核身份验证。
 export async function listenCliTransport(service: CliService, source: Source): Promise<CliTransport> {
+  const devices = new DeviceConnections();
   const tasks = new Map<Socket, Promise<void>>();
   let stopping: Promise<void> | undefined;
   const server = createServer({ pauseOnConnect: true }, (socket) => {
@@ -182,7 +176,7 @@ export async function listenCliTransport(service: CliService, source: Source): P
     }
     tasks.set(
       socket,
-      accept(socket, service, source)
+      accept(socket, service, source, devices)
         .catch(() => {
           rootLogger.warn({ event: "cli.transport_closed" }, "专用连接未正常结束");
         })
@@ -191,7 +185,8 @@ export async function listenCliTransport(service: CliService, source: Source): P
         })
     );
   });
-  server.maxConnections = 32;
+  // 保留管理连接与内核身份检查余量。已核实的专用入口仍最多 32 条。
+  server.maxConnections = 34;
   const close = (): Promise<void> =>
     (stopping ??= (async () => {
       const closed = once(server, "close");

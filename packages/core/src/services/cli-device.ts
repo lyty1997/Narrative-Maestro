@@ -111,6 +111,11 @@ export function enrollment(row: SshDevice) {
 export function deviceRegistry(raw: string): SshRegistry {
   const registry = uniqueObject(raw, SshRegistrySchema);
   const seen = new Set<string>();
+  for (const { request } of registry.removed ?? []) {
+    if (!request) continue;
+    if (seen.has(request.id)) throw new Error("登记含重复申请");
+    seen.add(request.id);
+  }
   for (const device of registry.devices) {
     const linked = enrollment(device);
     if (!linked) continue;

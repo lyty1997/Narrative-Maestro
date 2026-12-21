@@ -22,7 +22,17 @@ import { readRegistration } from "../native/files.ts";
 import { assistant, encode, receipt, setup, type Registration } from "../native/package.ts";
 import { knownHost, sshProgram, sshArgs, sshEnvironment } from "../native/ssh.ts";
 import { clean, runChild, win } from "../native-check/process.ts";
-import { check, lostOperation, original, question, suggestion, unknown, writerName } from "./scenario.ts";
+import {
+  check,
+  lostOperation,
+  retainedOperation,
+  secondQuestion,
+  original,
+  question,
+  suggestion,
+  unknown,
+  writerName
+} from "./scenario.ts";
 
 export interface Seat {
   cwd: string;
@@ -153,7 +163,15 @@ export function refusedChannels(seat: Seat, target: SshTarget): void {
     );
   }
 }
-export async function session(seat: Seat, disconnect: boolean): Promise<void> {
+// 外层也要保留内层失败的固定步骤，不将协议、样书或进程的原始异常传出。
+class SessionCheckFailed extends Error {}
+type Trial =
+  | { mode: "revoke" }
+  | { mode: "disconnect"; during: () => Promise<void> }
+  | { mode: "remove"; wait: (event: "KEYGONE" | "REMOVED") => Promise<void> };
+export async function session(seat: Seat, trial: Trial): Promise<void> {
+  const disconnect = trial.mode === "disconnect",
+    removing = trial.mode === "remove";
   const {
     cwd,
     row: { path }
@@ -164,7 +182,7 @@ export async function session(seat: Seat, disconnect: boolean): Promise<void> {
     windowsHide: true,
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
-    timeout: 160000,
+    timeout: trial.mode === "revoke" ? 160000 : 420000,
     killSignal: "SIGKILL"
   });
   const exit = new Promise<number | null>((resolve) => {
@@ -205,15 +223,29 @@ export async function session(seat: Seat, disconnect: boolean): Promise<void> {
       })
       .parse(await read({ op: "status" }));
     step = "取材";
+    if (trial.mode === "remove") await trial.wait("KEYGONE");
     const context = CliContextSchema.parse(await read({ op: "context" }));
     check(
       context.basis_id === active.basis_id &&
         context.materials[0]?.text === original &&
-        context.question === question,
+        context.question === (removing ? secondQuestion : question),
       step
     );
+    if (trial.mode === "disconnect") {
+      step = "移除另一台";
+      await trial.during();
+      step = "另一设备仍能读它原来的书";
+      const after = CliContextSchema.parse(await read({ op: "context" }));
+      check(
+        after.basis_id === context.basis_id &&
+          after.question === question &&
+          after.materials[0]?.text === original,
+        step
+      );
+      console.log("另一设备的原连接、原书和原授权继续有效");
+    }
     step = "交稿";
-    const operation_id = disconnect ? lostOperation : createUuidV7();
+    const operation_id = disconnect ? lostOperation : removing ? retainedOperation : createUuidV7();
     const start = Date.now();
     const response = await read({
       op: "submit",
@@ -222,7 +254,16 @@ export async function session(seat: Seat, disconnect: boolean): Promise<void> {
       kind: "discussion",
       text: disconnect ? unknown : suggestion
     });
-    if (disconnect) {
+    if (trial.mode === "remove") {
+      step = "仅删公钥仍可写入";
+      check(CliContributionReceiptSchema.parse(response).operation_id === retainedOperation, step);
+      await trial.wait("REMOVED");
+      step = "设备移除后空闲连接仍未断开";
+      check(failure.parse(await read()).error_code === "system.dependency_unavailable", step);
+      step = "已移除设备重连";
+      const retry = await runChild({ cwd, exe: path, args: ["connect", "--jsonl"], status: 1 });
+      check(failure.parse(JSON.parse(retry)).error_code === "system.dependency_unavailable", step);
+    } else if (disconnect) {
       step = "写入失联";
       const failureCode = failure.safeParse(response);
       if (failureCode.success && failureCode.data.error_code === "system.unknown") step = "断链条件未满足";
@@ -248,6 +289,7 @@ export async function session(seat: Seat, disconnect: boolean): Promise<void> {
         pair.pair_code,
         original,
         question,
+        secondQuestion,
         suggestion,
         unknown,
         seat.credentials,
@@ -259,8 +301,9 @@ export async function session(seat: Seat, disconnect: boolean): Promise<void> {
       check(diagnostics.includes("写入结果未知") && Date.now() - start < 65000, "未知结果和回收时间");
       console.log("已发写入未收到回执，进程退出，总耗时毫秒", Date.now() - start);
     }
-  } catch {
-    throw new Error("原生连接验收中断，步骤为" + step);
+  } catch (error) {
+    if (error instanceof SessionCheckFailed) throw error;
+    throw new SessionCheckFailed("原生连接验收中断，步骤为" + step);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exit;

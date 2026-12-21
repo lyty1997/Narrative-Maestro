@@ -36,7 +36,7 @@ export async function reservePort(): Promise<number> {
 }
 export async function withGuest(
   lab: Lab,
-  run: (port: number, hostKey: string) => Promise<void>
+  run: (port: number, hostKey: string, wait: (event: "KEYGONE" | "REMOVED") => Promise<void>) => Promise<void>
 ): Promise<void> {
   const port = lab.port ?? (await reservePort());
   const serial = join(lab.cwd, "console.log");
@@ -128,7 +128,7 @@ export async function withGuest(
     const stage =
       output
         .match(
-          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|ENROLLED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|ENDED|REVOKED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
+          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|ENROLLED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|ENDED|REVOKED|REMOVEKEY|KEYGONE|STILLIVE|DISABLED|REMOVED|PRESERVED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
         )
         ?.at(-1) ?? "启动";
     if (last !== stage) {
@@ -146,7 +146,13 @@ export async function withGuest(
       await delay(500);
     }
     const hostKey = SshPublicKeySchema.parse(/NM-HOST (ssh-ed25519 [A-Za-z0-9+/]{68})/u.exec(read())?.[1]);
-    const client = run(port, hostKey);
+    const client = run(port, hostKey, async (event) => {
+      const end = Date.now() + 240000;
+      while (!marked(progress(), event)) {
+        check(!state.closed && Date.now() < end, "未等到移除阶段 " + event);
+        await delay(200);
+      }
+    });
     const finish = { done: false };
     const outcome = client.then(
       () => {
@@ -179,7 +185,19 @@ export async function withGuest(
     }
     const output = progress();
     const required = [
-      ...(lab.prepared ? ["PREPARED", "VERIFIED", "ENROLLED", "CHECK stopped"] : []),
+      ...(lab.prepared
+        ? [
+            "PREPARED",
+            "VERIFIED",
+            "ENROLLED",
+            "KEYGONE",
+            "STILLIVE",
+            "DISABLED",
+            "REMOVED",
+            "PRESERVED",
+            "CHECK stopped"
+          ]
+        : []),
       ...(lab.prepared && testVaultAvailable() ? ["ENDED"] : []),
       "RUNTIME",
       "GATE",

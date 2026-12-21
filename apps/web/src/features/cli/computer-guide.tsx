@@ -113,7 +113,11 @@ export function ComputerGuide(): React.ReactElement {
             <div className={styles["stack"]}>
               <section className={styles["stack"]}>
                 <h3>已连接的电脑</h3>
-                <p>在写作机的本机设置程序中查看和管理设备。连接后，助手仍需你单独授权。</p>
+                <p>连接后，助手仍需你单独授权。</p>
+                <p>
+                  要移除电脑，请管理员在 Linux 写作机上打开写作机设置程序，选
+                  5「移除电脑」，核对完整设备编号后再确认。此操作会停止这台电脑的所有协作。
+                </p>
                 <div className={styles["buttons"]}>
                   <button
                     ref={add}

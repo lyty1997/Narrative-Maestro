@@ -13,7 +13,7 @@ import { authorizedKey, matchWriter } from "../remote/restrictions.ts";
 import { system, win } from "../native-check/process.ts";
 import { bundleSea, seaConfig } from "../native/sea.ts";
 import { sshFingerprint } from "../remote/authenticated-key.ts";
-import { original, question, suggestion, unknown } from "./scenario.ts";
+import { original, question, secondQuestion, suggestion, unknown } from "./scenario.ts";
 
 const root = resolve(import.meta.dirname, "../..");
 const cloudInit = `#cloud-config
@@ -48,7 +48,10 @@ export async function seed(dir: string, deviceId: string, entryId: string, key: 
     put(file, readFileSync(join(import.meta.dirname, file), "utf8"));
   put("keys", authorizedKey(key));
   put("writer", matchWriter);
-  put("fixtures", [original, question, unknown.trim(), ...suggestion.trim().split(/\s+/u)].join("\n") + "\n");
+  put(
+    "fixtures",
+    [original, question, secondQuestion, unknown.trim(), ...suggestion.trim().split(/\s+/u)].join("\n") + "\n"
+  );
   const record: SshDevice = {
     deviceId,
     fingerprint: sshFingerprint(key),

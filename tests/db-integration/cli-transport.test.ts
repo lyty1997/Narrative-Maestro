@@ -4,6 +4,8 @@
  * 文件摘要：通过真实 Unix 套接字逐帧核实系统对端、公钥、委托模式、网页授权和断开后的最终状态。
  */
 
+import { observe } from "./cli-lock-wait.ts";
+import * as peer from "../../apps/api/src/cli/peer.ts";
 import { sampleDevice } from "../scripts/device-sample.ts";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -12,12 +14,20 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { afterAll, beforeAll, it, expect } from "vitest";
-import { createUuidV7, CliGrantSchema, CLI_FRAME_BYTES, type SshRegistry } from "@narrative-maestro/shared";
+import { afterAll, beforeAll, it, expect, vi } from "vitest";
+import {
+  createUuidV7,
+  CliGrantSchema,
+  CLI_WRITER_STATUS,
+  WriterStatusSchema,
+  CLI_FRAME_BYTES,
+  type SshRegistry
+} from "@narrative-maestro/shared";
 import { z } from "zod";
-import { listenCliTransport, writerStatus } from "../../apps/api/src/cli/transport.ts";
+import { writerStatus } from "../../apps/api/src/cli/management.ts";
+import { listenCliTransport } from "../../apps/api/src/cli/transport.ts";
 import { openCliFixture, revokeSingle, type CliFixture } from "./cli-fixture.ts";
-import { device, entry, local, grantKey } from "./cli-session-fixture.ts";
+import { device, entry, local, grantKey, catalogKey, trusted } from "./cli-session-fixture.ts";
 
 let f: CliFixture;
 beforeAll(async () => {
@@ -80,10 +90,10 @@ async function testSite() {
     for (const c of clients)
       expect(c.errors.filter((code) => !c.allowReset || code !== "ECONNRESET")).toEqual([]);
   };
-  return { open, close, key, p, q, registered, state, server, record };
+  return { open, close, path, key, p, q, registered, state, server, record };
 }
 const linux = it.runIf(process.platform === "linux");
-linux("空登记可检查，磁盘和写作服务中的设备编号或禁用状态不一致时不给就绪回执", async () => {
+linux("空登记可检查，编号冲突拒绝，禁用只返回待清理，移除记录必须可核实", async () => {
   const { close, state, registered } = await testSite();
   try {
     const registry = { ...state, transportUid: 750 };
@@ -96,7 +106,21 @@ linux("空登记可检查，磁盘和写作服务中的设备编号或禁用状�
     expect.soft(await ready()).toBeUndefined();
     registry.devices = [first];
     await f.admin`UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=${registered.deviceId}`;
-    expect.soft(await ready()).toBeUndefined();
+    const disabled = await ready();
+    expect(disabled && JSON.parse(disabled.toString())).toHaveProperty("disabled", [registered.deviceId]);
+    const removed = { deviceId: registered.deviceId, fingerprint: first.fingerprint };
+    expect(
+      await writerStatus(f.cliService, { ...registry, devices: [], removed: [removed] })
+    ).toBeUndefined();
+    expect(await f.cliService.pairing.clearDevice(first)).toBe(true);
+    expect(await writerStatus(f.cliService, { ...registry, devices: [], removed: [removed] })).toBeDefined();
+    expect(
+      await writerStatus(f.cliService, {
+        ...registry,
+        devices: [],
+        removed: [{ ...removed, fingerprint: fingerprint() }]
+      })
+    ).toBeUndefined();
   } finally {
     await close();
   }
@@ -198,8 +222,8 @@ linux("独立结束只允许原设备和原入口回查同一回执，停用设�
     await close();
   }
 });
-linux("专用传输账号不能直接发送管理员状态请求，也不能借已登记的公钥请求管理", async () => {
-  const { open, close } = await testSite();
+linux("专用传输账号不能直接发送管理员状态或移除请求，也不能借已登记的公钥请求管理", async () => {
+  const { open, close, record, p } = await testSite();
   try {
     const transport = open(undefined, true);
     const response = await transport.send({ v: 2, op: "status" });
@@ -207,6 +231,13 @@ linux("专用传输账号不能直接发送管理员状态请求，也不能借�
     const fake = open(JSON.stringify({ v: 2, op: "status" }), true);
     await fake.closed;
     expect(fake.receivedBytes()).toBe(0);
+    const raw = removeFrame(record.deviceId);
+    const denied = open(raw, true);
+    await denied.closed;
+    expect(denied.receivedBytes()).toBe(0);
+    expect(await open().send(raw)).toHaveProperty("error_code", "request.validation_failed");
+    expect((await local(f, raw)).status).toBe(400);
+    expect(await open().send(p.begin)).toHaveProperty("data");
   } finally {
     await close();
   }
@@ -340,6 +371,321 @@ linux("中断、帧的精确大小和多次停服均不留下套接字", async (
     left.socket.write("{");
     await Promise.all([server.close(), server.close()]);
     await left.closed;
+  } finally {
+    await close();
+  }
+});
+
+// 仅在本组普通用户测试中模拟这一次管理连接的 uid。业务连接仍读内核，
+// 发布前另由隔离系统在真实的 root、服务和专用账号间运行完整移除。
+async function manage(path: string, frame: string) {
+  const identity = vi.spyOn(peer, "peerUid").mockResolvedValueOnce(0);
+  const socket = connect(path);
+  socket.setTimeout(4500, () => socket.destroy());
+  try {
+    await once(socket, "connect");
+    socket.write(frame + "\n");
+    let raw = "";
+    for await (const part of socket) if (Buffer.isBuffer(part)) raw += part.toString();
+    expect(identity).toHaveBeenCalledOnce();
+    return raw ? WriterStatusSchema.parse(JSON.parse(raw)) : undefined;
+  } finally {
+    socket.destroy();
+    identity.mockRestore();
+  }
+}
+const removeFrame = (device_id: string) => JSON.stringify({ v: 2, op: "remove", device_id });
+
+linux("移除只断原机的空闲前台及独立授权，另一台的另一本书不受影响，保留已交回记录", async () => {
+  const { path, open, close, p, q, state, registered } = await testSite();
+  try {
+    const one = await f.author(),
+      two = await f.author();
+    const other = entry("codex");
+    const second = await device(f, "另一设备", other);
+    const key = fingerprint();
+    await f.admin`UPDATE cli_devices SET ssh_key_fingerprint=${key} WHERE id=${second.deviceId}`;
+    state.devices.push({ ...second, fingerprint: key });
+    const a = open(),
+      b = open(key);
+    expect(await a.send(p.begin)).toHaveProperty("data");
+    expect(await b.send(other.begin)).toHaveProperty("data");
+    expect(await open().send(q.begin)).toHaveProperty("data");
+    const approval = await f.web(one, one.grants, p.grant, grantKey());
+    const grant = z.object({ data: CliGrantSchema }).parse(approval.body).data;
+    expect((await f.web(two, two.grants, { ...other.grant, question: "第二本" }, grantKey())).status).toBe(
+      201
+    );
+    expect(
+      (
+        await f.web(
+          one,
+          "/api/v1/cli-catalog-grants",
+          { pair_code: q.code, session_id: q.identity.session_id, project_ids: [one.project] },
+          catalogKey()
+        )
+      ).status
+    ).toBe(201);
+    const readOther = async () => {
+      expect(await b.send(other.frame("context"))).toMatchObject({ data: { question: "第二本" } });
+    };
+    expect(await a.send(p.frame("context"))).toHaveProperty("data");
+    await readOther();
+    expect(await open().send(q.frame("project.list"))).toHaveProperty("data");
+    const operation_id = createUuidV7();
+    expect(
+      await a.send(
+        p.frame("submit", {
+          operation_id,
+          basis_id: grant.basis_id,
+          kind: "discussion",
+          executor: "antigravity",
+          text: "保留一份"
+        })
+      )
+    ).toHaveProperty("data");
+    const id = registered.deviceId;
+    const request = removeFrame(id);
+    for (const wrong of [
+      removeFrame(createUuidV7()),
+      request.replace('{"v":', '{"v":2,"v":'),
+      request + "\n" + request
+    ]) {
+      expect(await manage(path, wrong)).toBeUndefined();
+    }
+    expect(await a.send(p.frame("context"))).toHaveProperty("data");
+    const result = await manage(path, request);
+    expect(result?.disabled).toEqual([id]);
+    await a.closed;
+    const again = open(undefined, true);
+    await again.closed;
+    expect(again.receivedBytes()).toBe(0);
+    await readOther();
+    expect(await manage(path, request)).toEqual(result);
+    const [row] = await f.admin`SELECT
+       (SELECT count(*)::int FROM cli_pair_sessions WHERE device_id=${id} AND ended_at IS NOT NULL) AS ended,
+       (SELECT count(*)::int FROM cli_grants WHERE id=${grant.grant_id} AND revoked_at IS NOT NULL) AS revoked,
+       (SELECT count(*)::int FROM cli_catalog_grants WHERE pair_session_id=${q.identity.session_id} AND revoked_at IS NOT NULL) AS catalog,
+       (SELECT count(*)::int FROM cli_contributions WHERE grant_id=${grant.grant_id} AND operation_id=${operation_id}) AS received`;
+    expect(row).toEqual({ ended: 2, revoked: 1, catalog: 1, received: 1 });
+    await readOther();
+  } finally {
+    await close();
+  }
+});
+
+linux("移除待核对设备与设备激活互斥，原申请以后也不能启用", async () => {
+  const { path, state, open, close } = await testSite();
+  const { device: pending, test } = sampleDevice();
+  state.devices.push(pending);
+  try {
+    const live = open(pending.fingerprint);
+    expect(await live.send(test)).toHaveProperty("data");
+    expect((await manage(path, removeFrame(pending.deviceId)))?.disabled).toEqual([pending.deviceId]);
+    await live.closed;
+    expect(await f.cliService.pairing.activateDevice(pending)).toBe(false);
+    expect(await f.cliService.pairing.pendingDevices([pending])).toBeNull();
+    await expect(
+      f.cliService.pairing.disableDevice({ ...pending, fingerprint: fingerprint() })
+    ).rejects.toThrow("受管登记不一致");
+    await expect(
+      f.cliService.pairing.disableDevice({ ...pending, deviceId: createUuidV7() })
+    ).rejects.toThrow("受管登记不一致");
+  } finally {
+    await close();
+  }
+});
+
+linux("已禁用后清理失败仍停止旧连接，保留拒绝状态，重试才标记清完", async () => {
+  const { path, open, close, p, registered, record, state } = await testSite();
+  const id = registered.deviceId;
+  const claimed = { ...state, devices: [], removed: [{ deviceId: id, fingerprint: record.fingerprint }] };
+  try {
+    const live = open();
+    expect(await live.send(p.begin)).toHaveProperty("data");
+    const fail = vi
+      .spyOn(f.cliService.pairing, "clearDevice")
+      .mockRejectedValueOnce(new Error("模拟清理失败"));
+    try {
+      expect(await manage(path, removeFrame(id))).toBeUndefined();
+    } finally {
+      fail.mockRestore();
+    }
+    await live.closed;
+    expect((await manage(path, CLI_WRITER_STATUS))?.disabled).toEqual([id]);
+    const snapshot = async () =>
+      (
+        await f.admin`SELECT disabled_at IS NOT NULL AS disabled,ended_at IS NOT NULL AS ended
+ FROM cli_pair_sessions s JOIN cli_devices d ON d.id=s.device_id WHERE s.id=${p.identity.session_id}`
+      )[0];
+    expect(await snapshot()).toEqual({ disabled: true, ended: false });
+    // 文件先恢复到了“已移除”，数据库仍保留未清理的委托，不能报告已完成。
+    expect.soft(await writerStatus(f.cliService, claimed)).toBeUndefined();
+    const a = await f.author();
+    expect((await f.web(a, a.grants, p.grant, grantKey())).status).not.toBe(201);
+    expect((await manage(path, removeFrame(id)))?.disabled).toEqual([id]);
+    expect(await snapshot()).toEqual({ disabled: true, ended: true });
+    expect(await writerStatus(f.cliService, claimed)).toBeDefined();
+  } finally {
+    await close();
+  }
+});
+
+for (const locked of [false, true]) {
+  linux(
+    locked
+      ? "已锁原设备的在途交稿先提交，随后移除仍只保留一份"
+      : "在途交稿尚在等作品锁，先禁用设备后写入失败",
+    async () => {
+      const { close, q, record } = await testSite();
+      try {
+        const a = await f.author();
+        const send = trusted(f, record);
+        expect((await send(q.begin)).status).toBe(201);
+        const web = await f.web(a, a.grants, q.grant, grantKey());
+        const grant = z.object({ data: CliGrantSchema }).parse(web.body).data;
+        const operation_id = createUuidV7();
+        const frame = q.frame("submit", {
+          operation_id,
+          basis_id: grant.basis_id,
+          executor: "antigravity",
+          kind: "discussion",
+          text: "锁等待中的一份"
+        });
+        let request: ReturnType<typeof send> | undefined, disable: Promise<boolean> | undefined;
+        await f.admin.begin(async (tx) => {
+          if (locked) await tx`LOCK TABLE cli_contributions IN ACCESS EXCLUSIVE MODE`;
+          else await tx`SELECT 1 FROM projects WHERE id=${a.project} FOR UPDATE`;
+          request = send(frame);
+          await observe(tx);
+          disable = f.cliService.pairing.disableDevice(record);
+          if (locked) await observe(tx, 2);
+          else expect(await disable).toBe(true);
+        });
+        expect(await disable).toBe(true);
+        expect((await request)?.status).toBe(locked ? 201 : 401);
+        expect(await f.cliService.pairing.clearDevice(record)).toBe(true);
+        expect((await send(frame)).status).toBe(401);
+        const [state] =
+          await f.admin`SELECT count(*)::int AS n FROM cli_contributions WHERE operation_id=${operation_id} AND grant_id=${grant.grant_id}`;
+        expect(state?.["n"]).toBe(locked ? 1 : 0);
+      } finally {
+        await close();
+      }
+    }
+  );
+}
+linux("离线移除后新登记取得不同编号，原委托不得转移，单书到期保留设备和入口", async () => {
+  const { open, close, path, q, record, state } = await testSite();
+  try {
+    const a = await f.author();
+    const grant = async (input: typeof q) => {
+      expect(await open().send(input.begin)).toHaveProperty("data");
+      const web = await f.web(a, a.grants, input.grant, grantKey());
+      return z.object({ data: CliGrantSchema }).parse(web.body).data;
+    };
+    const first = await grant(q);
+    await f.admin`UPDATE cli_grants SET expires_at=clock_timestamp() WHERE id=${first.grant_id}`;
+    expect(await open().send(q.frame("context"))).toHaveProperty("error_code", "cli.grant_invalid");
+    expect(await f.cliService.pairing.deviceStates(state)).toEqual({ pending: [], disabled: [] });
+    const fresh = entry("antigravity", "independent", q.registration.entry_id);
+    expect(await open().send(fresh.begin)).toHaveProperty("data");
+    const b = await f.author();
+    expect((await f.web(b, b.grants, fresh.grant, grantKey())).status).toBe(201);
+    const last = open();
+    expect(await last.send(fresh.frame("context"))).toHaveProperty("data");
+    await last.closed;
+    expect((await manage(path, removeFrame(record.deviceId)))?.disabled).toEqual([record.deviceId]);
+    const retry = open(undefined, true);
+    await retry.closed;
+    expect(retry.receivedBytes()).toBe(0);
+    const replacement = { ...record, deviceId: createUuidV7(), fingerprint: fingerprint() };
+    await f.admin`INSERT INTO cli_devices(id,ssh_key_fingerprint,display_name) VALUES(${replacement.deviceId},${replacement.fingerprint},'受限入口')`;
+    state.devices = [replacement];
+    state.removed = [{ deviceId: record.deviceId, fingerprint: record.fingerprint }];
+    expect(await f.cliService.pairing.deviceStates(state)).toEqual({ pending: [], disabled: [] });
+    expect(await open(replacement.fingerprint).send(fresh.frame("context"))).toHaveProperty(
+      "error_code",
+      "cli.grant_invalid"
+    );
+    expect(
+      await open(replacement.fingerprint).send(
+        entry("antigravity", "independent", q.registration.entry_id).begin
+      )
+    ).toHaveProperty("data");
+  } finally {
+    await close();
+  }
+});
+
+linux("关闭连接后才完成的在途读取不交付正文", async () => {
+  const { open, close, path, p, record } = await testSite();
+  const original = f.cliService.context.bind(f.cliService);
+  const gate = () => {
+    let resolve: () => void = () => {
+      throw new Error("尚未挂起");
+    };
+    const promise = new Promise<void>((done) => {
+      resolve = () => {
+        done();
+      };
+    });
+    return { promise, resolve };
+  };
+  const arrived = gate(),
+    release = gate(),
+    done = gate();
+  const hold = vi.spyOn(f.cliService, "context").mockImplementationOnce(async (source) => {
+    const result = await original(source);
+    arrived.resolve();
+    await release.promise;
+    done.resolve();
+    return result;
+  });
+  try {
+    const a = await f.author(),
+      conn = open();
+    expect(await conn.send(p.begin)).toHaveProperty("data");
+    expect((await f.web(a, a.grants, p.grant, grantKey())).status).toBe(201);
+    const before = conn.receivedBytes();
+    const read = conn.send(p.frame("context"));
+    await arrived.promise;
+    expect((await manage(path, removeFrame(record.deviceId)))?.disabled).toEqual([record.deviceId]);
+    await conn.closed;
+    release.resolve();
+    await done.promise;
+    expect(await read).toBeUndefined();
+    expect(conn.receivedBytes()).toBe(before);
+  } finally {
+    release.resolve();
+    hold.mockRestore();
+    await close();
+  }
+});
+linux("移除时数据库未实际清掉本人确认信息不能宣称成功", async () => {
+  const { path, close, record } = await testSite();
+  const id = record.deviceId;
+  try {
+    await f.admin`UPDATE cli_devices SET hello_public_key='fixture' WHERE id=${id}`;
+    await f.admin`CREATE FUNCTION public.test_incomplete_cleanup() RETURNS trigger LANGUAGE plpgsql AS $body$
+    BEGIN
+      IF OLD.disabled_at IS NOT NULL AND NEW.hello_public_key IS NULL THEN RETURN NULL; END IF;
+      RETURN NEW;
+    END
+    $body$`;
+    await f.admin`CREATE TRIGGER test_incomplete BEFORE UPDATE ON cli_devices FOR EACH ROW EXECUTE FUNCTION test_incomplete_cleanup()`;
+    try {
+      expect.soft(await manage(path, removeFrame(id))).toBeUndefined();
+      const [row] =
+        await f.admin`SELECT disabled_at IS NOT NULL AS disabled,hello_public_key IS NOT NULL AS remains FROM cli_devices WHERE id=${id}`;
+      expect(row).toEqual({ disabled: true, remains: true });
+    } finally {
+      await f.admin`DROP TRIGGER test_incomplete ON cli_devices`;
+      await f.admin`DROP FUNCTION public.test_incomplete_cleanup()`;
+    }
+    expect((await manage(path, removeFrame(id)))?.disabled).toEqual([id]);
+    const [row] = await f.admin`SELECT hello_public_key IS NULL AS cleared FROM cli_devices WHERE id=${id}`;
+    expect(row?.["cleared"]).toBe(true);
   } finally {
     await close();
   }
