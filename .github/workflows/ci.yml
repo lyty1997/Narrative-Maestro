@@ -59,7 +59,8 @@ jobs:
         with:
           msystem: UCRT64
           cache: false
-          install: mingw-w64-ucrt-x86_64-qemu
+          # QEMU 11.1.4 的系统模拟器链接 libncursesw6.dll，安装包未声明这项运行库。
+          install: mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-ncurses
 
       - name: Verify Windows OpenSSH with an isolated Linux writing machine
         if: runner.os == 'Windows'

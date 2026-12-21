@@ -121,7 +121,7 @@ node scripts/native-check/run.ts
 2. 运行 `connect`，在写作机网页预览这台设备和本次选用的助手，选择要分享的内容。成功登录还需网页授权。查询与交稿不会延长授权。退出时前台凭据随原连接失效，网页授权另行收回。
 3. 若交稿后失联，请在原作品网页用操作号查回。保留结果未知的操作号，不重新交稿。再次使用前台需重新配对。
 
-在一次性 Windows x64 测试机可用 `node --experimental-strip-types scripts/native-check/toolchain.ts --remote` 复验。需系统 OpenSSH、锁定的构建依赖和下载公开发行包的网络。按 [QEMU 官方说明](https://www.qemu.org/download/#windows)用 MSYS2 安装 `mingw-w64-ucrt-x86_64-qemu`，将测试环境变量 `NM_TEST_MSYS2` 设为 MSYS2 的绝对安装目录。验收记录模拟器版本、程序和固件摘要，在临时目录核对固定的来宾镜像与工具摘要。Ubuntu 来宾仅向宿主回环提供专用 SSH。测试用独立身份与虚构样书，包含断开来宾网卡。普通安装不运行这套演练，Windows 客户端无须 MSYS2 或 QEMU。
+在一次性 Windows x64 测试机可用 `node --experimental-strip-types scripts/native-check/toolchain.ts --remote` 复验。需系统 OpenSSH、锁定的构建依赖和下载公开发行包的网络。按 [QEMU 官方说明](https://www.qemu.org/download/#windows)用 MSYS2 安装 `mingw-w64-ucrt-x86_64-qemu` 和 `mingw-w64-ucrt-x86_64-ncurses`，将测试环境变量 `NM_TEST_MSYS2` 设为 MSYS2 的绝对安装目录。验收记录模拟器版本、程序和固件摘要，在临时目录核对固定的来宾镜像与工具摘要。Ubuntu 来宾仅向宿主回环提供专用 SSH。测试用独立身份与虚构样书，包含断开来宾网卡。普通安装不运行这套演练，Windows 客户端无须 MSYS2 或 QEMU。
 
 ### 让本机助手配对
 
