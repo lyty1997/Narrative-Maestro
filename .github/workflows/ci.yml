@@ -51,8 +51,20 @@ jobs:
       - name: Build and verify native clients outside the checkout
         run: node --experimental-strip-types scripts/native-check/toolchain.ts
 
+      # 只为隔离写作机安装模拟器。客户端从原生 Windows 进程运行，系统 OpenSSH 路径固定。
+      - name: Prepare QEMU for the isolated writing machine
+        if: runner.os == 'Windows'
+        id: emulator
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          cache: false
+          install: mingw-w64-ucrt-x86_64-qemu
+
       - name: Verify Windows OpenSSH with an isolated Linux writing machine
         if: runner.os == 'Windows'
+        env:
+          NM_TEST_MSYS2: ${{ steps.emulator.outputs.msys2-location }}
         run: node --experimental-strip-types scripts/native-check/toolchain.ts --remote
 
   quality:

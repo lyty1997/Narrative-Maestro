@@ -1,14 +1,15 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：在 Windows x64 的临时目录取得按摘要锁定的公开依赖，免安装运行隔离 Linux 写作机。
+ * 文件摘要：核对 Windows 原生模拟器和按摘要锁定的只读磁盘，运行隔离 Linux 写作机。
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { download, runtimeFor, unpack } from "../native-check/downloads.ts";
 import { clean, system, win } from "../native-check/process.ts";
+import { fileHash } from "../native/files.ts";
 import { sshProgram } from "../native/ssh.ts";
 import { remote } from "./run.ts";
 import { check } from "./scenario.ts";
@@ -33,18 +34,6 @@ async function dependencies(cwd: string, env: NodeJS.ProcessEnv): Promise<void> 
     "https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img",
     "998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
   );
-  await download(
-    cwd,
-    "qemu.exe",
-    "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20261218.exe",
-    "ce9e978ccf715a9cb987c7097ce7e99eb60567af771672eb215895943e89e3e0fa86dafa21394cd4dcfcb9b3f796515c43daa3dd1bef8983917bcc0466a6d2c8"
-  );
-  execFileSync("C:\\Program Files\\7-Zip\\7z.exe", ["x", "-oqemu", "-y", "qemu.exe"], {
-    cwd,
-    env,
-    timeout: 120000,
-    stdio: "ignore"
-  });
   const seed = join(cwd, "seed");
   mkdirSync(seed);
   await download(
@@ -91,14 +80,25 @@ export async function windowsCheck(cwd: string, distribution: string): Promise<v
   check(win && process.arch === "x64" && statSync(sshProgram()).isFile(), "需要原生 Windows x64 OpenSSH");
   mkdirSync(cwd);
   const env = { ...clean(cwd), PATH: system };
+  // https://www.qemu.org/download/#windows 的 UCRT64 发行包。此路径只在 CI 验收进程使用。
+  const root = process.env["NM_TEST_MSYS2"];
+  check(root && isAbsolute(root), "请用 NM_TEST_MSYS2 指定已核实的 MSYS2 绝对安装目录");
+  const exe = join(root, "ucrt64", "bin", "qemu-system-x86_64.exe");
+  const share = join(root, "ucrt64", "share", "qemu");
+  const bios = join(share, "bios-256k.bin");
+  const executableHash = fileHash(exe);
+  const biosHash = fileHash(bios);
+  const version = execFileSync(exe, ["--version"], { cwd, env, encoding: "utf8", timeout: 30000 });
+  const release = /^QEMU emulator version (\d+\.\d+\.\d+)/u.exec(version)?.[1];
+  check(release, "未识别 Windows 的 QEMU");
+  console.log("隔离模拟器 QEMU", release, "程序和固件 SHA-256", executableHash, biosHash);
   await dependencies(cwd, env);
-  const qemu = join(cwd, "qemu");
   await remote(
     {
       cwd,
       env,
-      exe: join(qemu, "qemu-system-x86_64.exe"),
-      firmware: ["-L", join(qemu, "share"), "-bios", join(qemu, "share", "bios-256k.bin")]
+      exe,
+      firmware: ["-L", share, "-bios", bios]
     },
     distribution
   );
