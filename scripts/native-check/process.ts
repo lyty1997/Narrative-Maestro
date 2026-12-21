@@ -86,13 +86,20 @@ export async function runChild(run: Run): Promise<string> {
       child.kill("SIGKILL");
     } else output.push(chunk);
   });
-  child.stderr.resume();
+  // 仅识别已知阶段，不把标准错误、路径或请求内容转到 CI 日志。
+  let diagnostic = Buffer.alloc(0);
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (diagnostic.length < 1024)
+      diagnostic = Buffer.concat([diagnostic, chunk.subarray(0, 1024 - diagnostic.length)]);
+  });
   child.stdin.on("error", () => {
     state.failed = true;
   });
   const status = new Promise<number | null>((resolve) => {
-    child.once("error", () => {
+    child.once("error", (err: NodeJS.ErrnoException) => {
       state.failed = true;
+      if (err.code && ["ENOENT", "EACCES", "EPERM", "EBUSY", "ETIMEDOUT"].includes(err.code))
+        console.error("无法启动原生进程", err.code);
     });
     child.once("close", resolve);
   });
@@ -118,14 +125,27 @@ export async function runChild(run: Run): Promise<string> {
   }
   child.stdin.end(input);
   const actual = await status;
-  if (state.failed || actual !== (run.status ?? 0))
+  if (state.failed || actual !== (run.status ?? 0)) {
+    const stage = [
+      "安装包校验失败",
+      "选择目录或读取登记失败",
+      "选择入口或核对版本失败",
+      "独占写入与自检失败",
+      "入口未配置或安装内容与登记不符",
+      "程序正在使用或权限不足",
+      "文件缺失",
+      "新程序自检超时"
+    ].filter((label) => diagnostic.includes(label));
     throw new Error(
       "原生进程异常 " +
         (run.shell ?? "direct") +
         " " +
         (run.args?.[0] ?? "安装程序") +
         " 退出码 " +
-        String(actual)
+        String(actual) +
+        " " +
+        stage.join(" ")
     );
+  }
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(output));
 }

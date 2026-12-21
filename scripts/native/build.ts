@@ -78,8 +78,9 @@ async function pack(dir: string): Promise<void> {
   await sea(dir, "setup", setup, { __MAESTRO_MANIFEST__: JSON.stringify(digest(body)) });
   const archive = ["narrative-maestro", version, process.platform, process.arch].join("-") + ".tar.gz";
   const tar = win ? join(process.env["SystemRoot"] ?? "", "System32", "tar.exe") : "/usr/bin/tar";
-  execFileSync(tar, ["-czf", archive, "-C", dir, setup, "manifest.json", ...files], {
-    cwd: output,
+  // 让系统创建进程时设置 Unicode 工作目录，避免 Windows tar.exe 将 -C 的中文参数转成问号。
+  execFileSync(tar, ["-czf", join("..", archive), setup, "manifest.json", ...files], {
+    cwd: dir,
     stdio: "inherit"
   });
   const sha = fileHash(join(output, archive));

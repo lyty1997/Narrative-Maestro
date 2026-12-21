@@ -38,7 +38,7 @@ const first = "1.0.0",
   second = "1.1.0";
 
 function build(number: string): string {
-  const dir = join(temp, "package-" + number);
+  const dir = join(temp, "构建 包-" + number);
   execFileSync(process.execPath, [resolve(import.meta.dirname, "../native/build.ts"), dir, number], {
     stdio: "inherit",
     timeout: 240000
@@ -49,7 +49,7 @@ function build(number: string): string {
   const destination = join(dir, "安装 包");
   mkdirSync(destination);
   const tar = win ? join(system, "tar.exe") : "/usr/bin/tar";
-  execFileSync(tar, ["-xzf", name, "-C", destination], { cwd: dir });
+  execFileSync(tar, ["-xzf", join("..", name)], { cwd: destination, stdio: "inherit" });
   const bundle = manifest.parse(JSON.parse(readFileSync(join(destination, "manifest.json"), "utf8")));
   assert.equal(bundle.version, number);
   return destination;

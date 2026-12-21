@@ -7699,3 +7699,8 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 
 - [首次原生 CI](https://github.com/lyty1997/Narrative-Maestro/actions/runs/50754938896) 的 Linux 任务通过。Windows Server 2025 上，构建进程取得的是 8.3 格式临时路径。程序把同一目录的[长短文件名](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#short-vs-long-names)判断为路径被替换，尚未进入安装。用真实目录文件号和受控别名在相同位置复现。
 - 保留逐层链接拒绝，改在解析前后核对卷和完整文件号。安装登记、读取和程序定位统一使用核对后的路径。定向测试从 7 过 1 败变为 8 过，指向其他目录的反例仍拒绝。两端保留使用实际临时目录的原生测试。
+
+### 2026-12-21 | #520 用系统工作目录保留中文路径
+
+- [短路径修复后的 Windows 任务](https://github.com/lyty1997/Narrative-Maestro/actions/runs/50756571674/job/156625524683) 已完成首包构建。解压命令传入的目录名是 `安装 包`，系统 tar 报告无法进入 `?? ?`。打包的同种调用也会传递用户目录。
+- 参照 [Windows 创建进程时设置目录](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw) 和 [Node.js 子进程工作目录](https://nodejs.org/api/child_process.html#child_processexecfilesyncfile-args-options)，打包和解压都在启动进程前设置目标目录，只向 tar 传相对归档名和包内文件名。原生验收同时在含中文和空格的目录构建、解压、安装和执行。子进程失败时仅补充白名单中的阶段或系统错误标记，不打印输入和原始错误。
