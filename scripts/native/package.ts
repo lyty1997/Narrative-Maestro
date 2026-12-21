@@ -15,8 +15,11 @@ export const receipt = "narrative-maestro.json";
 export const notice = "NOTICE.txt";
 export const windowsStore = "maestro-vault.exe";
 export const windowsReminder = "maestro-reminder.exe";
+export const windowsUse = "maestro-use.lock";
 export const files =
-  process.platform === "win32" ? [client, notice, windowsStore, windowsReminder] : [client, notice];
+  process.platform === "win32"
+    ? [client, notice, windowsStore, windowsReminder, windowsUse]
+    : [client, notice];
 export const digest = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 const sha = z.string().regex(/^[a-f0-9]{64}$/u);
 export const versionNumber = z.string().regex(/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/u);
@@ -33,9 +36,10 @@ export const manifest = z
           [client]: sha,
           [notice]: sha,
           [windowsStore]: sha,
-          [windowsReminder]: sha.optional()
+          [windowsReminder]: sha.optional(),
+          [windowsUse]: z.literal(digest("")).optional()
         })
-        .refine(() => process.platform === "win32")
+        .refine((row) => process.platform === "win32" && (!row[windowsUse] || !!row[windowsReminder]))
     ])
   })
   .refine((row) => row.platform === process.platform && row.arch === process.arch);

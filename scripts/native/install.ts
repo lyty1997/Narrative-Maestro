@@ -5,6 +5,7 @@
  */
 
 import { clearRetired } from "./delegation.ts";
+import { versionInUse } from "./version-use.ts";
 import { changeSkill, type SkillChange } from "./skill-files.ts";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -29,6 +30,8 @@ import {
   sameClient,
   installPath,
   receipt,
+  windowsReminder,
+  windowsUse,
   type Entry,
   type Manifest,
   type Registration
@@ -240,7 +243,13 @@ export function apply(job: Plan, source: string, skill?: SkillChange): void {
         console.error("原委托的系统凭据清理未核实。请在网页收回原授权，并检查系统安全存储。");
       }
     }
-    if (prior && prior.path !== next?.path) removeVersion(prior);
+    if (prior && prior.path !== next?.path) {
+      // 最早带有提醒的包还没有占用文件，无法排除后台仍需要同版的本机组件。
+      const files = prior.package.files;
+      if (Object.hasOwn(files, windowsReminder) && (!Object.hasOwn(files, windowsUse) || versionInUse(prior)))
+        console.error("无法确认原程序已退出，已保留旧版本目录。请在协作和提醒都结束后核对。");
+      else removeVersion(prior);
+    }
   } finally {
     if (sameFile(info, inspect(lock))) unlinkSync(lock);
   }

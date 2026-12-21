@@ -118,7 +118,8 @@ async function run(): Promise<void> {
           : "未指定写作机，保持离线。"
     );
   }
-  if (prior && prior.path !== job.next?.path) console.log("将移除旧登记及清单中未改动的程序和许可证。");
+  if (prior && prior.path !== job.next?.path)
+    console.log("将移除旧登记，清理清单内未改动的文件。仍在使用或无法核对时保留。");
   if (action === "2") console.log("原入口将停用，须重新配对。");
   stage = "核对官方 Skill 和同名目录";
   const skill = await chooseSkill(job, action === "5", ask);

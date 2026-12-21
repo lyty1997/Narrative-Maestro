@@ -26,6 +26,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileHash, readRegistration } from "../native/files.ts";
 import {
   client,
+  encode,
   notice,
   receipt,
   setup,
@@ -33,8 +34,10 @@ import {
   manifest,
   windowsStore,
   windowsReminder,
+  windowsUse,
   releaseFiles
 } from "../native/package.ts";
+import { versionInUse } from "../native/version-use.ts";
 import { runChild, system, win, type Shell } from "./process.ts";
 import { checkHelloProjection } from "./hello.ts";
 import { checkReminderWindow } from "./reminders.ts";
@@ -70,6 +73,7 @@ function build(number: string): string {
   assert.equal(bundle.version, number);
   assert.equal(releaseFiles(bundle).includes(windowsStore), win);
   assert.equal(releaseFiles(bundle).includes(windowsReminder), win);
+  assert.equal(releaseFiles(bundle).includes(windowsUse), win);
   if (win) {
     const older = {
       [client]: bundle.files[client],
@@ -81,6 +85,21 @@ function build(number: string): string {
       notice,
       windowsStore
     ]);
+    const previous = { ...older, [windowsReminder]: bundle.files[windowsReminder] };
+    assert.deepEqual(releaseFiles(manifest.parse({ ...bundle, files: previous })), [
+      client,
+      notice,
+      windowsStore,
+      windowsReminder
+    ]);
+    assert.equal(
+      manifest.safeParse({ ...bundle, files: { ...older, [windowsUse]: bundle.files[windowsUse] } }).success,
+      false
+    );
+    assert.equal(
+      manifest.safeParse({ ...bundle, files: { ...previous, [windowsUse]: bundle.files[client] } }).success,
+      false
+    );
   }
   const prior = { ...bundle, files: { [client]: bundle.files[client], [notice]: bundle.files[notice] } };
   assert.deepEqual(releaseFiles(manifest.parse(prior)), [client, notice]);
@@ -211,6 +230,7 @@ async function check(): Promise<void> {
       await program(a, ["1", occupied, "1", String(server.port), "YES"]);
       const live = readRegistration(occupied);
       assert.ok(live);
+      assert.equal(versionInUse(live), false);
       const result = await runChild({
         cwd,
         exe: live.path,
@@ -218,6 +238,7 @@ async function check(): Promise<void> {
         input: '{"op":"status"}\n',
         status: 1,
         afterFirstLine: async () => {
+          assert.equal(versionInUse(live), true);
           await program(b, ["1", occupied, "YES"]);
           assert.equal(readRegistration(occupied)?.package.version, second);
           for (const name of releaseFiles(live.package)) {
@@ -226,14 +247,35 @@ async function check(): Promise<void> {
         }
       });
       assert.ok(result.endsWith('{"error_code":"cli.grant_invalid"}\n'));
+      assert.equal(versionInUse(live), false);
       await program(b, ["3", occupied, "YES"]);
       assert.ok(!readRegistration(occupied));
       console.log("升级中仍在用的旧版保持完整，原前台拒绝新命令并退出");
+      const legacy = join(home, "尚无占用文件");
+      await program(a, ["1", legacy, "1", "", "YES"]);
+      const prior = readRegistration(legacy);
+      assert.ok(prior);
+      const originalFiles = Object.fromEntries(
+        Object.entries(prior.package.files).filter(([name]) => name !== windowsUse)
+      );
+      const older = manifest.parse({ ...prior.package, files: originalFiles });
+      const marker = join(dirname(prior.path), windowsUse);
+      // 模拟升级已安装的第一版提醒。即使用户在旧版目录里自行创建同名文件也不探测或接管。
+      writeFileSync(join(legacy, receipt), encode({ ...prior, package: older }));
+      await program(b, ["1", legacy, "YES"]);
+      assert.equal(readRegistration(legacy)?.package.version, second);
+      assert.equal(readFileSync(marker).length, 0);
+      for (const name of releaseFiles(older))
+        assert.equal(fileHash(join(dirname(prior.path), name)), older.files[name]);
+      await program(b, ["3", legacy, "YES"]);
+      assert.ok(!readRegistration(legacy));
+      console.log("无法核实提醒占用的旧包及目录内同名用户文件均保留");
     }
     await program(b, ["1", root, "YES"]);
     assert.ok(!existsSync(row.path));
     if (win) assert.ok(!existsSync(join(dirname(row.path), windowsStore)));
     if (win) assert.ok(!existsSync(join(dirname(row.path), windowsReminder)));
+    if (win) assert.ok(!existsSync(join(dirname(row.path), windowsUse)));
     const upgraded = current(second);
     assert.deepEqual(upgraded.entry, configured.entry);
     await program(a, ["1", root, "YES"], 1);
@@ -289,6 +331,7 @@ async function check(): Promise<void> {
     assert.ok(!existsSync(upgraded.path) && !existsSync(join(root, receipt)));
     if (win) assert.ok(!existsSync(join(dirname(upgraded.path), windowsStore)));
     if (win) assert.ok(!existsSync(join(dirname(upgraded.path), windowsReminder)));
+    if (win) assert.ok(!existsSync(join(dirname(upgraded.path), windowsUse)));
     assert.equal(readFileSync(config, "utf8"), "我的设置");
     assert.ok(readFileSync(changed, "utf8").endsWith("个人注释"));
     assert.ok(!existsSync(join(cwd, "seen")));

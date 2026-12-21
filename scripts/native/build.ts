@@ -19,7 +19,8 @@ import {
   setup,
   versionNumber,
   windowsStore,
-  windowsReminder
+  windowsReminder,
+  windowsUse
 } from "./package.ts";
 import { fileHash, localPath } from "./files.ts";
 
@@ -78,6 +79,7 @@ async function pack(dir: string): Promise<void> {
     join(dirname(fileURLToPath(import.meta.resolve("zod/package.json"))), "LICENSE")
   ].map((path) => readFileSync(path, "utf8"));
   writeFileSync(join(dir, notice), licenses.join("\n\n"));
+  if (win) writeFileSync(join(dir, windowsUse), "", { flag: "wx" });
   const body =
     JSON.stringify(
       manifest.parse({

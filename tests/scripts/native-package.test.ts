@@ -27,6 +27,7 @@ import {
   manifest,
   installPath,
   receipt,
+  windowsUse,
   compareVersion,
   type Registration
 } from "../../scripts/native/package.ts";
@@ -35,6 +36,7 @@ import { addComputer } from "../../scripts/native/wizard.ts";
 import { newRequest, storedRequest } from "../../scripts/native/device-request.ts";
 import { sshProgram } from "../../scripts/native/ssh.ts";
 import { apply, plan } from "../../scripts/native/install.ts";
+import { holdVersion, versionInUse } from "../../scripts/native/version-use.ts";
 
 const write = vi.hoisted(() => ({ fail: false, changed: false }));
 const names = vi.hoisted(() => ({ short: "", long: "", resolved: "", missing: "", busy: "" }));
@@ -128,6 +130,57 @@ function area() {
   const next = { ...old.package, version: "1.1.0" };
   return { base, root, source, old, next, record };
 }
+
+it("同版可同时运行，最后一个读者退出后才允许清理，期间未写入占用文件", () => {
+  const { old } = area();
+  const file = join(dirname(old.path), windowsUse);
+  writeFileSync(file, "");
+  expect(versionInUse(old)).toBe(false);
+  const first = holdVersion(old);
+  try {
+    const second = holdVersion(old);
+    try {
+      expect(versionInUse(old)).toBe(true);
+    } finally {
+      second.close();
+    }
+    expect(versionInUse(old)).toBe(true);
+  } finally {
+    first.close();
+  }
+  expect(versionInUse(old)).toBe(false);
+  expect(readFileSync(file)).toHaveLength(0);
+  for (const suffix of ["-journal", "-wal", "-shm"]) expect(existsSync(file + suffix)).toBe(false);
+});
+
+it("拿到旧版读锁时登记已切换则拒绝执行，释放占用", () => {
+  const { old, record } = area();
+  writeFileSync(join(dirname(old.path), windowsUse), "");
+  writeFileSync(record, encode({ ...old, entry: { ...old.entry, entry_id: createUuidV7() } }));
+  expect(() => holdVersion(old)).toThrow("原登记已变化");
+  expect(versionInUse(old)).toBe(false);
+});
+
+it.each(["缺失", "改写", "硬链接", "-journal", "-shm", "-wal"])(
+  "无法核实版本占用时保留，拒绝操作异常文件 %s",
+  (kind) => {
+    const { old } = area();
+    const file = join(dirname(old.path), windowsUse);
+    if (kind === "硬链接") {
+      writeFileSync(file, "");
+      linkSync(file, file + ".user");
+    } else if (kind === "改写") writeFileSync(file, "原件");
+    else if (kind.startsWith("-")) {
+      writeFileSync(file, "");
+      writeFileSync(file + kind, "原件");
+    }
+    expect(versionInUse(old)).toBe(true);
+    expect(() => holdVersion(old)).toThrow();
+    if (kind === "缺失") expect(existsSync(file)).toBe(false);
+    else if (kind === "硬链接") expect(readFileSync(file + ".user")).toHaveLength(0);
+    else expect(readFileSync(kind === "改写" ? file : file + kind, "utf8")).toBe("原件");
+  }
+);
 
 it("主程序仍占用时不拆掉同版本的依赖，仅移除原登记并提示核对", () => {
   const { root, source, old, next, record } = area();

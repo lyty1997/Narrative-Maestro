@@ -13,7 +13,8 @@ import { installed, inspect } from "./files.ts";
 import { independent } from "./independent.ts";
 import { foreground } from "./foreground.ts";
 import { acceptReminder } from "./reminder-launch.ts";
-import { versionNumber, type Registration } from "./package.ts";
+import { versionNumber, windowsUse, type Registration } from "./package.ts";
+import { holdVersion } from "./version-use.ts";
 
 declare const __MAESTRO_VERSION__: string;
 const version = versionNumber.parse(__MAESTRO_VERSION__);
@@ -33,14 +34,33 @@ async function main(args: string[]): Promise<number> {
     console.log("程序位置", process.execPath);
   }
   let current: Registration;
+  let use: ReturnType<typeof holdVersion> | undefined;
   try {
     current = installed(process.execPath);
     if (current.package.version !== version) throw new Error("登记版本不符");
+    if (process.platform === "win32" && !diagnose) {
+      if (!Object.hasOwn(current.package.files, windowsUse)) throw new Error("登记缺少版本占用文件");
+      use = holdVersion(current);
+    }
   } catch {
     if (jsonl && !connected) console.log(JSON.stringify({ error_code: "cli.grant_invalid" }));
     console.error("入口未配置或安装内容与登记不符，请核对本机安装。");
     return 2;
   }
+  try {
+    return await run(current, args, diagnose, connected, jsonl);
+  } finally {
+    use?.close();
+  }
+}
+
+async function run(
+  current: Registration,
+  args: string[],
+  diagnose: boolean,
+  connected: boolean,
+  jsonl: boolean
+) {
   if (!args.length) {
     const reminder = await acceptReminder(args);
     if (reminder !== undefined) return reminder;
@@ -76,7 +96,7 @@ async function main(args: string[]): Promise<number> {
     return diagnose ? 0 : 2;
   }
   console.error("仅授权必要内容，助手宿主可能保留记录或将输入发送给模型。");
-  return foreground(current, option === "--jsonl");
+  return foreground(current, jsonl);
 }
 try {
   process.exitCode = await main(process.argv.slice(2));
