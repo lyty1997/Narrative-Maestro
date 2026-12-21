@@ -33,7 +33,7 @@ const home = join(temp, "临时 用户");
 const cwd = join(home, "雨过 天晴");
 const root = join(home, "写作 工具");
 const config = join(root, "作者 偏好.txt");
-const shells: Shell[] = win ? ["PowerShell", "cmd.exe", "direct"] : ["direct"];
+const shells: Shell[] = win ? ["direct", "cmd.exe", "PowerShell"] : ["direct"];
 const first = "1.0.0",
   second = "1.1.0";
 

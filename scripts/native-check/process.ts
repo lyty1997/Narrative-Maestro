@@ -18,7 +18,10 @@ export function clean(home: string): NodeJS.ProcessEnv {
     PATH: home,
     HOME: home,
     USERPROFILE: home,
-    ...(win ? { SystemRoot: systemRoot, TEMP: home, TMP: home, LOCALAPPDATA: home, APPDATA: home } : {})
+    // Windows PowerShell 需要识别本机可执行扩展名。搜索路径仍只有放同名假程序的临时目录。
+    ...(win
+      ? { SystemRoot: systemRoot, PATHEXT: ".EXE", TEMP: home, TMP: home, LOCALAPPDATA: home, APPDATA: home }
+      : {})
   };
 }
 
@@ -59,7 +62,7 @@ function command(run: Run): { file: string; args: string[]; input: string } {
         file.replaceAll("'", "''") +
         "' " +
         args.join(" ") +
-        "; exit $LASTEXITCODE"
+        "; if ($null -eq $LASTEXITCODE) { exit 125 }; exit $LASTEXITCODE"
     ],
     input: ""
   };
@@ -125,7 +128,7 @@ export async function runChild(run: Run): Promise<string> {
   }
   child.stdin.end(input);
   const actual = await status;
-  if (state.failed || actual !== (run.status ?? 0)) {
+  if (state.failed || actual !== (run.status ?? 0) || (run.args?.[0] === "--version" && size === 0)) {
     const stage = [
       "安装包校验失败",
       "选择目录或读取登记失败",
@@ -134,7 +137,13 @@ export async function runChild(run: Run): Promise<string> {
       "入口未配置或安装内容与登记不符",
       "程序正在使用或权限不足",
       "文件缺失",
-      "新程序自检超时"
+      "新程序自检超时",
+      "CommandNotFoundException",
+      "NativeCommandFailed",
+      "ApplicationFailedException",
+      "MethodInvocationException",
+      "InvalidOperation",
+      "ParserError"
     ].filter((label) => diagnostic.includes(label));
     throw new Error(
       "原生进程异常 " +

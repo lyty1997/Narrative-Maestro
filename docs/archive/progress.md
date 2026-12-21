@@ -7704,3 +7704,8 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 
 - [短路径修复后的 Windows 任务](https://github.com/lyty1997/Narrative-Maestro/actions/runs/50756571674/job/156625524683) 已完成首包构建。解压命令传入的目录名是 `安装 包`，系统 tar 报告无法进入 `?? ?`。打包的同种调用也会传递用户目录。
 - 参照 [Windows 创建进程时设置目录](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw) 和 [Node.js 子进程工作目录](https://nodejs.org/api/child_process.html#child_processexecfilesyncfile-args-options)，打包和解压都在启动进程前设置目标目录，只向 tar 传相对归档名和包内文件名。原生验收同时在含中文和空格的目录构建、解压、安装和执行。子进程失败时仅补充白名单中的阶段或系统错误标记，不打印输入和原始错误。
+
+### 2026-12-21 | #520 核对 Windows 外壳里的实际程序
+
+- [中文路径修复后的 Windows 任务](https://github.com/lyty1997/Narrative-Maestro/actions/runs/50758583384/job/156632063281) 已生成并解开两版包，通过安装和登记。Windows PowerShell 配置的版本检查退出 0，实际输出为空，断言按预期拒绝。
+- 检查最小运行环境时发现测试没有保留 [PowerShell 识别原生程序的扩展名](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables?view=powershell-5.1)。只补 `PATHEXT=.EXE`，路径仍只含同名测试程序。单独检查 `$LASTEXITCODE`，缺失或版本输出为空均失败，日志只补充已知错误类型。保留直接执行和 cmd.exe 的独立对照。
