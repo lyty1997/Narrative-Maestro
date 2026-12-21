@@ -20,6 +20,7 @@ import { openCliFixture } from "./cli-fixture.ts";
 import { book } from "./cli-activity-fixture.ts";
 import { grantKey, catalogKey } from "./cli-session-fixture.ts";
 import { readRegistration, fileHash } from "../../scripts/native/files.ts";
+import { skillPath } from "../../scripts/native/skill-files.ts";
 import { runChild } from "../../scripts/native-check/process.ts";
 import { independentClient } from "../../scripts/native-check/single.ts";
 
@@ -127,7 +128,33 @@ it.runIf(process.platform === "linux" && !!release)(
         );
         expect(grant.status).toBe(201);
         const { basis_id, grant_id } = z.object({ data: CliGrantSchema }).parse(grant.body).data;
-        expect(await c.status(session_id)).toHaveProperty("scope", "project");
+        const priorStatus = await c.status(session_id);
+        expect(priorStatus).toHaveProperty("scope", "project");
+        // 先用两个不同范围的委托，再在原入口补装 Skill。向导不应访问委托或改写已登记的连接。
+        const beforeInstall = calls;
+        await runChild({
+          exe: join(dir, "maestro-setup"),
+          cwd,
+          input: ["5", home, "YES", ""].join("\n")
+        });
+        const bound = readRegistration(home);
+        const skill = skillPath(cwd, "antigravity");
+        expect(bound?.entry).toEqual(row.entry);
+        expect(bound?.skill_sha256).toBe(fileHash(skill));
+        expect(calls).toBe(beforeInstall);
+        const installed = readFileSync(skill, "utf8");
+        for (const hidden of [
+          p.pair_code,
+          catalog.pair_code,
+          a.token,
+          session_id,
+          catalog.session_id,
+          question
+        ])
+          expect(installed.includes(hidden)).toBe(false);
+        await c.restart();
+        expect(JSON.stringify(await c.status(session_id)) === JSON.stringify(priorStatus)).toBe(true);
+        expect(await c.status(catalog.session_id)).toHaveProperty("scope", "catalog");
         const context = await c.run("context", { op: "context", session_id });
         expect(
           z

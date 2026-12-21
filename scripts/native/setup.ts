@@ -10,6 +10,7 @@ import { addComputer } from "./wizard.ts";
 import { lines } from "../maestro/input.ts";
 import { checkedBytes, directory, inspect, localPath, readRegistration, verifyFiles } from "./files.ts";
 import { apply, plan } from "./install.ts";
+import { chooseSkill, skillGuide } from "./skill-choice.ts";
 import { assistant, digest, manifest, target, type Entry } from "./package.ts";
 
 declare const __MAESTRO_MANIFEST__: string;
@@ -72,12 +73,15 @@ async function run(): Promise<void> {
   verifyFiles(source, release);
   stage = "选择目录或读取登记";
   console.log("Narrative Maestro", release.version, release.platform, release.arch, "v2");
-  const action = await ask("1 安装或升级    2 重新指定助手和写作机    3 卸载    4 连接另一台电脑");
-  if (!/^[1234]$/u.test(action)) throw new Error("不支持的选项");
+  const action = await ask(
+    "1 安装或升级程序    2 重新指定助手和写作机    3 卸载    4 连接另一台电脑    5 安装或升级程序并勾选对应助手的官方 Skill"
+  );
+  if (!/^[12345]$/u.test(action)) throw new Error("不支持的选项");
+  const installing = action === "1" || action === "5";
   const root = localPath(await ask("粘贴专用安装目录的绝对路径，父目录须已存在。"));
   if (inspect(root)) directory(root);
   const prior = readRegistration(root);
-  if (action !== "1" && !prior) throw new Error("未找到已有安装");
+  if (!installing && !prior) throw new Error("未找到已有安装");
   // 重新配置与设备核对都沿用现有程序。同一版本号的另一次构建也须核对文件摘要。
   if ((action === "2" || action === "4") && JSON.stringify(prior?.package) !== JSON.stringify(release)) {
     console.error("已有安装与当前包不一致。请用原安装包，或先选择 1 升级到新版本。原登记未改变。");
@@ -101,7 +105,7 @@ async function run(): Promise<void> {
     return;
   }
   stage = "选择入口或核对版本";
-  const entry = action === "3" ? undefined : action === "1" && prior ? prior.entry : await choose();
+  const entry = action === "3" ? undefined : installing && prior ? prior.entry : await choose();
   const job = plan(root, release, prior, entry);
   if (prior) console.log("现有入口", prior.path, cliExecutorLabel(prior.entry.assistant));
   if (job.next) {
@@ -116,18 +120,21 @@ async function run(): Promise<void> {
   }
   if (prior && prior.path !== job.next?.path) console.log("将移除旧登记及清单中未改动的程序和许可证。");
   if (action === "2") console.log("原入口将停用，须重新配对。");
-  console.log("不修改系统搜索路径、SSH、已有个人设置或助手偏好。");
-  if ((await ask("核对以上变更，输入 YES 执行，其他输入取消。")) !== "YES") {
+  stage = "核对官方 Skill 和同名目录";
+  const skill = await chooseSkill(job, action === "5", ask);
+  console.log("不修改系统搜索路径、SSH 或助手的信任设置。");
+  if (skill === false || (await ask("核对以上变更，输入 YES 执行，其他输入取消。")) !== "YES") {
     console.log("已取消，未写入。");
     return;
   }
   stage = "独占写入与自检";
-  apply(job, source);
+  apply(job, source, skill);
   if (!job.next) {
     console.log("已移除工具登记。网页授权请另行收回。");
     return;
   }
   console.log("已登记", job.next.path);
+  if (skill) skillGuide(skill);
   console.log(
     "先运行 doctor。连接另一台电脑，请在本安装程序中选 4，并在写作机打开“设置 → 外部助手 → 添加电脑”并核对准备步骤。"
   );

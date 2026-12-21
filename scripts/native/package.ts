@@ -52,7 +52,9 @@ export type Entry = z.infer<typeof entry>;
 const registration = z.strictObject({
   path: z.string(),
   package: manifest,
-  entry
+  entry,
+  // 仅在作者勾选并成功安装时记录。旧登记没有归属凭据，不据此认领用户目录中的同名文件。
+  skill_sha256: sha.optional()
 });
 export type Registration = z.infer<typeof registration>;
 export const installPath = (root: string, version: string): string =>
@@ -65,11 +67,16 @@ export function encode(row: Registration): string {
 
 // 校验值用于发现手工改写。可信来源必须在运行安装程序之前由作者独立核对。
 export function decode(text: string, root: string): Registration {
-  const { path, package: release, entry } = registration.extend({ sha256: sha }).parse(JSON.parse(text));
-  const data = { path, package: release, entry };
+  const { sha256, ...data } = registration.extend({ sha256: sha }).parse(JSON.parse(text));
+  if (sha256 !== digest(JSON.stringify(data))) throw new Error("登记校验值不符");
   if (text !== encode(data) || data.path !== installPath(root, data.package.version))
     throw new Error("登记内容已更改");
   return data;
+}
+
+// 补装 Skill 不改变已核实的程序、助手和写作机，也不打断正在使用的授权。
+export function sameClient(a: Registration, b: Registration): boolean {
+  return encode({ ...a, skill_sha256: undefined }) === encode({ ...b, skill_sha256: undefined });
 }
 
 export function compareVersion(a: string, b: string): number {

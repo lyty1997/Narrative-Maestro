@@ -5,6 +5,7 @@
  */
 
 import { clearRetired } from "./delegation.ts";
+import { changeSkill, type SkillChange } from "./skill-files.ts";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -25,6 +26,7 @@ import {
   compareVersion,
   encode,
   releaseFiles,
+  sameClient,
   installPath,
   receipt,
   type Entry,
@@ -66,7 +68,18 @@ export function plan(
     )
       throw new Error("同版清单冲突");
   }
-  const next = entry ? { path: installPath(root, release.version), package: release, entry } : undefined;
+  const next: Registration | undefined = entry
+    ? { path: installPath(root, release.version), package: release, entry }
+    : undefined;
+  // 原入口选择另一台电脑时沿用本机 Skill，变更目标无需重写说明。
+  if (
+    next &&
+    prior?.skill_sha256 &&
+    prior.path === next.path &&
+    prior.entry.entry_id === next.entry.entry_id &&
+    prior.entry.assistant === next.entry.assistant
+  )
+    next.skill_sha256 = prior.skill_sha256;
   return { root, prior, next };
 }
 
@@ -164,7 +177,23 @@ function replaceRegistration(job: Plan, next: Registration): void {
   }
 }
 
-function install(job: Plan, next: Registration, source: string): void {
+function register(job: Plan, skill?: SkillChange): void {
+  if (
+    skill &&
+    ((skill.prior && skill.prior !== job.prior) ||
+      (skill.next && (!job.next || !sameClient(skill.next, job.next))))
+  )
+    throw new Error("技能入口与预览不符");
+  const commit = () => {
+    if (!unchanged(job)) throw new Error("预览后的登记已变化");
+    if (job.next) replaceRegistration(job, skill?.next ?? job.next);
+    else unlinkSync(join(job.root, receipt));
+  };
+  if (skill) changeSkill(skill, stageFile, commit);
+  else commit();
+}
+
+function install(job: Plan, next: Registration, source: string, skill?: SkillChange): void {
   const dir = dirname(next.path);
   const staged: string[] = [];
   const fresh = job.prior?.path !== next.path;
@@ -181,14 +210,14 @@ function install(job: Plan, next: Registration, source: string): void {
     }
     selfCheck(next);
     verifyFiles(dir, next.package);
-    replaceRegistration(job, next);
+    register(job, skill);
   } catch (cause) {
     if (fresh) removeVersion(next, staged);
     throw new Error("新版本未启用", { cause });
   }
 }
 
-export function apply(job: Plan, source: string): void {
+export function apply(job: Plan, source: string, skill?: SkillChange): void {
   const { root, prior, next } = job;
   directory(dirname(root));
   if (!inspect(root) && !prior) mkdirSync(root, { mode: 0o700 });
@@ -199,8 +228,8 @@ export function apply(job: Plan, source: string): void {
   closeSync(fd);
   try {
     if (!unchanged(job)) throw new Error("登记已变化");
-    if (next) install(job, next, source);
-    else if (prior) unlinkSync(join(root, receipt));
+    if (next) install(job, next, source, skill);
+    else if (prior) register(job, skill);
     if (prior && JSON.stringify(prior.entry) !== JSON.stringify(next?.entry)) {
       try {
         clearRetired(prior, true);

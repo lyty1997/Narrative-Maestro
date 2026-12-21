@@ -6,6 +6,8 @@
 
 import { cliExecutorLabel } from "@narrative-maestro/shared";
 import { dirname } from "node:path";
+import { homedir } from "node:os";
+import { skillState } from "./skill-files.ts";
 import { connectionFiles, sshProgram } from "./ssh.ts";
 import { installed, inspect } from "./files.ts";
 import { independent } from "./independent.ts";
@@ -28,7 +30,6 @@ async function main(args: string[]): Promise<number> {
   if (diagnose) {
     console.log(name);
     console.log("程序位置", process.execPath);
-    console.log("官方 Skill 及宿主工具登记未核实。");
   }
   let current: Registration;
   try {
@@ -43,6 +44,14 @@ async function main(args: string[]): Promise<number> {
   const { entry } = current;
   if (diagnose) {
     console.log("已登记入口", cliExecutorLabel(entry.assistant));
+    const skill = skillState(homedir(), current);
+    console.log(
+      skill === "owned"
+        ? "官方 Skill 文件与登记入口一致。助手是否自动选中还需在宿主核对。"
+        : skill === "absent"
+          ? "未发现本入口的官方 Skill。如需安装请用安装向导选 5。"
+          : "同名 Skill 内容不符或无法核对，请先检查用户目录。"
+    );
     if (entry.target?.kind === "ssh") {
       console.log("已指定写作机", entry.target.name);
       try {

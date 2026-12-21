@@ -19,7 +19,7 @@ import {
   client,
   decode,
   digest,
-  encode,
+  sameClient,
   releaseFiles,
   receipt,
   type Manifest,
@@ -127,7 +127,7 @@ export function requireCurrent(initial: Registration): void {
     const dir = dirname(initial.path);
     directory(dir);
     const current = readRegistration(dirname(dir));
-    if (current && encode(current) === encode(initial)) return;
+    if (current && sameClient(current, initial)) return;
   } catch (cause) {
     throw new EntryChanged("无法确认原登记", { cause });
   }

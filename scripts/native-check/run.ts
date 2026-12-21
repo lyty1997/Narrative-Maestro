@@ -40,6 +40,7 @@ import { independentTrials } from "./independent.ts";
 import { loopback } from "./pair.ts";
 import { writing } from "./writing.ts";
 import { failures, rejectChanges } from "./failures.ts";
+import { skillTrials } from "./skills.ts";
 
 const temp = mkdtempSync(join(tmpdir(), "nm-native-"));
 const home = join(temp, "临时 用户");
@@ -142,6 +143,8 @@ async function check(): Promise<void> {
     b = build(second);
   const server = await loopback();
   try {
+    await skillTrials(cwd, a, b);
+    assert.equal(server.count(), 0);
     await program(a, ["1", root, "1", "", "NO"]);
     assert.ok(!existsSync(root));
     const installed = await program(a, ["1", root, "1", "", "YES"]);
