@@ -9,17 +9,21 @@ import { getDefaultAuthEpochCoordinator } from "../../api/browser-auth-epoch-pla
 import { createIdempotencyKey, type BrowserGeneratedOperationType } from "../../api/idempotency.ts";
 import type { CliMutation } from "./api.ts";
 export const grantChangeEvent = (projectId: string): string => "nm:cli-grant-changed:" + projectId;
+export function announceGrantChange(scope: string, retired: string | null): void {
+  window.dispatchEvent(new CustomEvent(grantChangeEvent(scope), { detail: retired }));
+}
 export interface CliLifetime {
   readonly signal: AbortSignal;
   readonly close: () => void;
   readonly check: () => void;
 }
-export function beginCliLifetime(): CliLifetime {
+export function beginCliLifetime(): CliLifetime & { readonly epochId: string } {
   const auth = getDefaultAuthEpochCoordinator();
   const lease = auth.captureLease();
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, lease.signal]);
   return {
+    epochId: lease.epochId,
     signal,
     close: () => {
       controller.abort();

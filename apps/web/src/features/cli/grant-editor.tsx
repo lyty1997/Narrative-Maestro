@@ -112,7 +112,8 @@ export function GrantEditor({
               ? "不允许另交候选稿或建议。"
               : "仅供阅读，不能交回内容。"}
         </p>
-        <p>最多 1 小时，退出当前账号后提前失效。收回授权后，已经交出的内容无法远程收回。</p>
+        <p>你在这本书里写作或操作时，分享会继续。连续 1 小时没有操作，系统会停止分享。</p>
+        <p>退出当前账号后提前失效。收回授权后，已经交出的内容无法远程收回。</p>
         <div className={styles["buttons"]}>
           <button type="button" onClick={cancel} disabled={busy}>
             取消

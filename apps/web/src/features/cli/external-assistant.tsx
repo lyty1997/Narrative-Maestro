@@ -10,11 +10,11 @@ import * as React from "react";
 import type { CliGrant, CliGrantRequest, ProjectResource } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
-import { CliLauncher } from "./launcher.tsx";
+import { CliLauncher, useGrantClocks } from "./launcher.tsx";
 import { createGrant, grantPage, revokeGrant, type CliMutation } from "./api.ts";
 import { GrantEditor } from "./grant-editor.tsx";
 import { Suggestions } from "./suggestions.tsx";
-import { cliMutation, grantChangeEvent, type CliLifetime } from "./lifetime.ts";
+import { announceGrantChange, cliMutation, type CliLifetime } from "./lifetime.ts";
 import { loadMenu, materialKey, materialLabel, scopeText, type SelectionMenu } from "./materials.ts";
 import styles from "./assistant.module.css";
 
@@ -28,7 +28,12 @@ function when(value: string): string {
     hour12: false
   });
 }
-const stateNames = { active: "已授权", revoked: "已收回", expired: "已到期", session_ended: "原登录已结束" };
+const stateNames = {
+  active: "已授权",
+  revoked: "已收回",
+  expired: "已自动收回",
+  session_ended: "登录已结束"
+};
 interface ProjectProps {
   readonly project: Readonly<ProjectResource>;
 }
@@ -37,6 +42,7 @@ interface DialogProps extends ProjectProps {
   readonly close: () => void;
 }
 function ProjectDialog({ project, owner, close }: DialogProps): React.ReactElement {
+  const clocks = useGrantClocks();
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [menu, setMenu] = React.useState<SelectionMenu | null>(null);
   const [menuFailed, setMenuFailed] = React.useState(false);
@@ -119,7 +125,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
         await refresh(null, owner.signal);
       }
       pending.current = null;
-      if (!owner.signal.aborted) window.dispatchEvent(new Event(grantChangeEvent(id)));
+      if (!owner.signal.aborted) announceGrantChange(id, typeof input === "string" ? input : null);
     } catch (reason) {
       if (!owner.signal.aborted) {
         const info = presentApiError(reason);
@@ -222,7 +228,12 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                 </button>
               </div>
             ) : null}
-            {items.map((grant) => {
+            {items.some((row) => clocks.current(row).state === "active") ? (
+              <p>你在这本书里写作或操作时，分享会继续。连续 1 小时没有操作，系统会停止分享。</p>
+            ) : null}
+            {clocks.uncertain ? <p role="status">暂时无法确认分享期限，请重新打开核对。</p> : null}
+            {items.map((item) => {
+              const grant = clocks.current(item);
               const target = menu?.targets.find((t) => t.id === grant.chapter_id);
               return (
                 <article className={styles["grant"]} key={grant.grant_id}>
@@ -256,7 +267,9 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                   ) : (
                     <p>{grant.history_message_ids?.length ? "未另选原稿" : "未交出原文"}</p>
                   )}
-                  <p>授权到期时间 · {when(grant.expires_at)}</p>
+                  {grant.state === "active" ? (
+                    <p>若无新操作，将于 {when(grant.expires_at)} 自动收回</p>
+                  ) : null}
                   {grant.state === "active" ? (
                     <button
                       type="button"

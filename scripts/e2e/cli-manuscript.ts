@@ -221,9 +221,23 @@ async function prepare(
       return Array.from(rows);
     });
   }
+  // 与受控浏览器同步推进样书里指定授权的年龄。不开生产计时后门，不改系统时钟。
+  async function ageGrant(grantId: string, minutes: number): Promise<void> {
+    await sql.begin(async (tx) => {
+      await guard(tx);
+      const changed = await tx`UPDATE cli_grants
+        SET created_at=created_at-${minutes}*interval '1 minute',
+            last_author_activity_at=last_author_activity_at-${minutes}*interval '1 minute',
+            expires_at=expires_at-${minutes}*interval '1 minute'
+        WHERE id=${grantId} AND project_id=${id} RETURNING id`;
+      assert.equal(changed.length, 1);
+    });
+  }
   return {
     id,
     path: a.path,
+    post: a.post,
+    ageGrant,
     url,
     chapterId,
     draft,

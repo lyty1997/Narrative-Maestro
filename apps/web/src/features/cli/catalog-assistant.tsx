@@ -16,12 +16,12 @@ import {
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { catalogBooks, catalogPage, saveCatalog, type BookChoice } from "./catalog-api.ts";
-import { CliLauncher } from "./launcher.tsx";
-import { cliMutation, type CliLifetime } from "./lifetime.ts";
+import { CliLauncher, useGrantClocks } from "./launcher.tsx";
+import { announceGrantChange, cliMutation, type CliLifetime } from "./lifetime.ts";
 import type { CliMutation } from "./api.ts";
 import styles from "./assistant.module.css";
 
-const states = { active: "允许查找", revoked: "已收回", expired: "已到期", session_ended: "原登录已结束" };
+const states = { active: "允许查找", revoked: "已收回", expired: "已自动收回", session_ended: "登录已结束" };
 const when = (at: string) =>
   new Date(at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "medium", hour12: false });
 type Change = CliCatalogRequest | string;
@@ -60,7 +60,7 @@ function Picker({
         </ul>
         <p>助手只能查看这些书的书名、编号和更新时间。不会分享原稿、对话或之后新建的书。</p>
         <p className={styles["muted"]}>
-          最长一小时，可随时收回。读稿时，请打开选定的书，用新配对码另行授权。
+          在书目页操作可以继续分享书名。写作和助手查书不会延长这份授权。连续 1 小时没有操作，系统会停止分享。
         </p>
         <div className={styles["buttons"]}>
           <button
@@ -154,6 +154,7 @@ function Picker({
   );
 }
 function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
+  const clocks = useGrantClocks();
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [books, setBooks] = React.useState<BookChoice[] | null>(null);
   const [unavailable, setUnavailable] = React.useState(false);
@@ -229,6 +230,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
         setEditing(false);
         await refresh(null, owner.signal);
       }
+      if (!owner.signal.aborted) announceGrantChange("catalog", typeof input === "string" ? input : null);
     } catch (reason) {
       if (!owner.signal.aborted) {
         const detail = presentApiError(reason);
@@ -301,7 +303,9 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
               <p className={styles["muted"]}>
                 这份许可只用于找书。需要读稿时，请打开选定的书，在「外部助手」中用新码确认。
               </p>
-              {grants.map((g) => (
+              <p>在书目页操作可以继续分享书名。写作和助手查书不会延长这份授权。</p>
+              {clocks.uncertain ? <p role="status">暂时无法确认分享期限，请重新打开核对。</p> : null}
+              {grants.map(clocks.current).map((g) => (
                 <article key={g.grant_id} className={styles["grant"]}>
                   <h3>
                     {states[g.state]} · {when(g.created_at)}
@@ -311,9 +315,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
                       <li key={id}>{titles.get(id) ?? (books ? "已不可见的作品" : "暂时无法显示书名")}</li>
                     ))}
                   </ul>
-                  <p>
-                    {g.state === "active" ? "有效至" : "原到期时间"} {when(g.expires_at)}
-                  </p>
+                  {g.state === "active" ? <p>若无新操作，将于 {when(g.expires_at)} 自动收回</p> : null}
                   {g.state === "active" ? (
                     <button
                       type="button"

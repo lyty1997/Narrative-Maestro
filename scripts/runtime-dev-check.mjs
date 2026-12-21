@@ -19,7 +19,7 @@ import { cleanupTestDirectory } from "./lib/test-directories.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profile = process.argv[2] ?? "smoke";
-const cliAudit = profile === "cli-m1";
+const cliAudit = profile === "cli-m1" || profile === "cli-activity";
 const noModels = cliAudit || profile === "handwrite";
 const interactive = interactiveCli(process.argv.slice(2));
 /** @param {string[]} names */
