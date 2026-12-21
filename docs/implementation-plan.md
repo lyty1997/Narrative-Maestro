@@ -495,9 +495,37 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 交互验证需从实际终端开始。[隔离测试运行器](../scripts/test-db-runner.ts)仅在明确选择 [CLI 交互演练](../README.md#工具接入与隔离演练)并核实输入输出都连接终端后透传输入。#408 独立核对输入确实到达前台工具、退出和中断可回收资源、测试用数据库与登录凭据不传给 CLI。固定浏览器回归与助手实际作答分别留证。
 
+#### #348 M1 增补验收
+
+**[作者空闲后自动收回](cross-cutting/security-boundary.md#作者离开后自动收回授权)，技术细节待确认。** 本机和跨机同时覆盖书目及单书。10:00 授权，10:50 作者继续写作，11:00 外部助手仍能查看允许的材料。此后只有后台自动保存、轮询和助手读稿，11:50 起服务端拒绝原授权的访问和交回。作者再操作也不能恢复旧授权，网页可查此前交稿。另验一直写作超过两小时、离线或关页、多标签页、另一登录操作、重放、撤回和续期并发、到期前发起但到期后才获锁的交稿。用受控时间验证截止点前、等于、超过三种情形，区分授权期限、登录有效期和连接寿命。
+
+**首次配置体验提案，未纳入已确认接口。** 从未设置过 Narrative Maestro 的 Windows 用户和 Linux 写作机开始，按[添加电脑向导](backend/services/agent-tools-spec.md#352-首次添加电脑)验收。覆盖未准备专用入口、拒绝管理权限、无共享剪贴板、申请错配、主机变化、断网重试、在新目录再次使用和移除在线设备。确认设备测试不读取作品。单独验仅在 Antigravity 聊天、没有调用 Narrative CLI 时原授权仍按时自动收回。
+
+独立安装、跨机安全连接和多 Agent 署名均为 [#348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 关闭条件。范围已纳入，新增技术契约确认后再编码。已验收的 #408 只证明本机 Codex 与网页原路径，#17、#369 的前置不变。见[工具 §3.5](backend/services/agent-tools-spec.md#35-发现与连接提案)、[安全 §2.2](cross-cutting/security-boundary.md#22-两台自管机器提案)、[接口 §10.7](backend/api/m1-api-contract.md#多-agent-署名增量)和[数据 §8.1](backend/data/data-model.md)。
+
+| 直接子项 | 直接前置 | 正例与反例 |
+|---|---|---|
+| [#520 Windows 与 Linux 原生安装 CLI 并在仓库外运行](https://github.com/lyty1997/Narrative-Maestro/issues/520) | #408 | 两平台分别在无源码和运行时的干净环境验安装、诊断、升级、卸载。Windows 原生 `.exe` 无需 WSL。验中文与空格路径、错平台包、损坏包和同名假命令。 |
+| [#521 限制跨机连接只能运行写作 CLI](https://github.com/lyty1997/Narrative-Maestro/issues/521) | #520 | 两端实测授权与回收。错主机拒连，不能执行其他命令、传文件或转发端口。 |
+| [#522 按原轮保存和读回 Director 的执行方](https://github.com/lyty1997/Narrative-Maestro/issues/522) | #514 | 原轮、回执与获准历史署名一致。验证旧记录、异参重放、撤权及有损降级。 |
+| [#523 保留候选稿与建议交回时的执行方](https://github.com/lyty1997/Narrative-Maestro/issues/523) | #406 | 三类交稿均按原件查回。未声明的旧稿保留原状，同号换署名被拒。 |
+| [#524 从指定客户端入口传递执行方并保持会话](https://github.com/lyty1997/Narrative-Maestro/issues/524) | #520、#522、#523 | 两端原生交互与 UTF-8 逐行模式保留中文和换行，使用固定入口的声明。换助手重新配对，旧端不得静默改签，断线不重投。 |
+| [#525 网页核对不同外部助手的声明来源](https://github.com/lyty1997/Narrative-Maestro/issues/525) | #522、#523 | 桌面和窄屏逐条核对混合历史及候选。换书或重登不串用当前助手名称。 |
+| [#526 Windows Antigravity 与 Linux 写作机实机联验](https://github.com/lyty1997/Narrative-Maestro/issues/526) | #521、#524、#525、#529、#532、#534 | 从仅装 Skill 开始，分别验证首次添加电脑、独立命令与前台模式。确认 Windows 宿主启动本机 `.exe`，仓库外找同名书、换码单书授权、读稿、续答、交候选与意见。网页重登核对署名，撤权后拒收。 |
+| [#527 登记网页作者活动的共享写操作](https://github.com/lyty1997/Narrative-Maestro/issues/527) | #518 | 在 shared 单独核验网页操作名、摘要和入口拒绝，保持 CLI 原有写操作不变。 |
+| [#528 按作者空闲时间自动收回书目和单书权限](https://github.com/lyty1997/Narrative-Maestro/issues/528) | #527、#512、#513 | 真实库验证两类授权锁后复核、期限提前截止、原键不续期、已过期不恢复。 |
+| [#529 仅用有效的作者网页操作更新授权期限](https://github.com/lyty1997/Narrative-Maestro/issues/529) | #528 | 网页持续写作可跨过一小时，自动保存、后台刷新和助手自行调用均不续期。 |
+| [#530 在 Linux 写作机引导准备受限连接](https://github.com/lyty1997/Narrative-Maestro/issues/530) | #521 | 在隔离环境预检就绪状态、配置冲突、管理员拒绝和回退，不擅自改机。 |
+| [#531 引导 Windows 与 Linux 首次添加电脑并复用连接](https://github.com/lyty1997/Narrative-Maestro/issues/531) | #530 | 双向核对申请与写作机身份。换目录和重启仍可连接，测试连接不开放作品。 |
+| [#532 移除设备时终止其已有连接和后续访问](https://github.com/lyty1997/Narrative-Maestro/issues/532) | #531 | 移除后同时拒绝旧连接与重连，保留其他设备访问和作者已收内容。 |
+| [#533 让独立 CLI 命令在有效授权内分次执行](https://github.com/lyty1997/Narrative-Maestro/issues/533) | #524、#528 | 每次重新启动原生进程。验证授权范围、原操作号、到期、换助手与失联不重投。 |
+| [#534 在仓库外发现并调用官方写作 Skill](https://github.com/lyty1997/Narrative-Maestro/issues/534) | #533 | 普通目录自然语言选择登记工具。仅装 Skill、同名假程序、无授权和闲聊不会误调用。 |
+
+父项独立复核本机 Codex 与跨机 Antigravity 换手、改稿后迟到、断线未知、退出撤权和旧客户端并存。记录两端系统、宿主与包版本、实际入口、平台零新增调用和清理证据。只用虚构样书，未经授权不外呼、不消费。模拟输入、仅列出 Skill 或其他客户端实测都不能代签。官方 Skill 发现和独立命令分别归 #534 和 #533。MCP 适配及更多宿主的兼容性另验。
+
 #### 2026-12-16 契约与任务分工
 
-两张表按能力列出直接子项。按 [Issue 拆解规范](../codex-rules/rules/issue-workflow.md)复核时，原有 46 项中 40 项转为组合验收，6 项继续独立验收。首次拆分新增 102 项，后为 #348 增补 #512–#516 五项。沿 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 的子任务和直接前置去重，本轮共有 113 个待验收叶子。父子关系表示范围归属，各叶子仅等待自身列出的直接前置。父级另验组合、失败处理与全量回归。以 GitHub 当前任务树和依赖为准。
+两张表按能力列出直接子项。按 [Issue 拆解规范](../codex-rules/rules/issue-workflow.md)复核时，原有 46 项中 40 项转为组合验收，6 项继续独立验收。首次拆分新增 102 项，后为 #348 增补 #512–#516 五项。沿 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 的子任务和直接前置去重，当时共有 113 个待验收叶子。该历史统计不含后续 #520–#534，不能当作当前剩余数。父子关系表示范围归属，各叶子仅等待自身列出的直接前置。父级另验组合、失败处理与全量回归。以 GitHub 当前任务树和依赖为准。
 
 - **先用 CLI 联验。** [#410](https://github.com/lyty1997/Narrative-Maestro/issues/410) 验本机连接边界，#411、#412 分别验授权裁决和网页操作。#405 取材后，#413、#414 分别验交回和回执，#407 验网页查阅。[#415](https://github.com/lyty1997/Narrative-Maestro/issues/415) 的固定回归通过后，由当前助手实际完成 [#416](https://github.com/lyty1997/Narrative-Maestro/issues/416)。[跨端联验 #516](https://github.com/lyty1997/Narrative-Maestro/issues/516) 在 #416、#512、#515 后实际验证同名搜书、重登续问和子代理接管，三项实测与回归均汇入 #408。技术契约已确认。
 - **可独立准备。** #417 验流式结束，#423 验计价，#424 验原章定位，#444 验零输入建书建章，#448 验原件解码，#464 验孤立写作扫描，#489 验离线评分，#251 只验恢复设计。#370 下的 #496–#506 分别补测 11 个未达标组，父项重算全部 12 组。无任务前置不代表已获外呼或交付授权。
@@ -631,7 +659,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | M3.C.05 | [灵感同步 §6](frontend/pwa-offline.md)，跨设备重放、版本冲突、离线换书与换账号验证 | 待估 | M3.C.04 |
 | M3.D.01 | M3 e2e 追加（启用 Stylist + 故意触发 F2 验证降级 + 熔断） | 2 PD | 全部 |
 
-M3 核验 Stylist 正常润色、F1/F2 降级和五层恢复。另验手机离线记录、跨端取回、账号隔离、未来素材选入和改稿冲突。家里电脑关机仍能记录，不因同步触发 AI。[外部入口 #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 的本机 CLI 归 M1，[常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) 的交付期次另定。
+M3 核验 Stylist 正常润色、F1/F2 降级和五层恢复。另验手机离线记录、跨端取回、账号隔离、未来素材选入和改稿冲突。家里电脑关机仍能记录，不因同步触发 AI。[外部入口 #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 的独立 CLI、受限跨机与多 Agent 署名归 M1，[常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) 的交付期次另定。
 
 ---
 

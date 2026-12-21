@@ -100,7 +100,10 @@ Phase 1 的核心目标是：
 | [作者主动使用外部 Agent #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) | 作者授权检索书目和阅读材料。当前 Codex 可自行或委派子代理承担 Director，与网页共享主会话、交回候选和审阅建议 | 产品直接启动、反向调度或控制第三方 Agent，代管个人订阅登录态，自动批准，隐性追加平台审核费用 |
 | [可选本地常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) | 监听作者选定的 Markdown，双向同步、本地缓存与索引、提醒。可配合 Obsidian、VS Code、Typora | 静默覆盖别处新稿、跨账号索引、擅自切换作品、因文件内容执行指令 |
 
-- 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。M1 先验当前 Codex 主动调用项目 CLI 及网页回读。外部建议注明来源，不能替代正式审核、作者批准或真实模型计量。[配对和权限](cross-cutting/security-boundary.md)与[业务接口](backend/api/m1-api-contract.md)分别定义。MCP、独立 Skill、更多客户端及会员权益另定。
+- 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。M1 先验当前 Codex 主动调用项目 CLI 及网页回读。外部建议注明来源，不能替代正式审核、作者批准或真实模型计量。[配对和权限](cross-cutting/security-boundary.md)与[业务接口](backend/api/m1-api-contract.md)分别定义。会员权益另定。
+- **#348 的 M1 新增验收，尚未交付。** [独立 CLI](backend/services/agent-tools-spec.md#35-发现与连接提案)随包提供运行依赖。助手在仓库外通过作者指定的入口保持一次前台会话，按每条回答和贡献保存执行方声明。Skill 只提供说明，MCP 适配另议。跨机按已选的[受限 SSH](cross-cutting/security-boundary.md#22-两台自管机器提案)把输入输出接到写作机的前台 CLI。作品服务、登录和授权仍留在写作机，开发端口不对外开放。新入口和执行方契约待确认。
+- #348 的书目和单书权限改按[作者连续一小时无操作自动收回](cross-cutting/security-boundary.md#作者离开后自动收回授权)设计。原登录失效或作者主动撤回仍立即生效。活动认定及接口增量待确认。
+- #521 当前依赖预设的受限 SSH 目标。[首次添加电脑向导](backend/services/agent-tools-spec.md#352-首次添加电脑)是待确认提案。设备连接与分享作品分别管理。另验[跨进程分次执行](backend/services/agent-tools-spec.md#354-在任意目录分次调用)与官方 Skill 发现。现有前台进程结束就清理配对凭据，独立命令如何延续作品授权仍须单独确认。
 - 后台若要进一步处理手机发起的任务，可另评估按 Token 计费的正式模型 API。尚未确定付费主体、授权和上限。不得自动切换到收费路径。平台调用继续遵守[模型网关](backend/services/llm-gateway-spec.md)与[用量规则](cross-cutting/quota-billing.md)。
 - 本地推理只提供约定接口，用户自备 Ollama 等服务。不承诺安装、托管、逐模型适配、硬件支持或调优。按[Ollama 兼容说明](https://docs.ollama.com/api/openai-compatibility)核对所需能力，缺失时明确提示，禁止静默改用云端。接口细节另行确认。
 
