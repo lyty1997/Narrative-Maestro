@@ -86,6 +86,7 @@ docs/
 | M1 新增命令、版本存储与失败证据 | [接口 §10.1–10.6](backend/api/m1-api-contract.md) · [数据 §8](backend/data/data-model.md) · [事件 §11.1](backend/data/eventstore-spec.md) |
 | 怎样用 CLI 搜书、让 Codex 或子代理接管 Director 并共享历史（M1 #348 已确认） | [命令与分工 §3.4](backend/services/agent-tools-spec.md) · [网页 §3.1](frontend/director-and-author.md) · [授权 §2.1](cross-cutting/security-boundary.md) · [接口 §10.7](backend/api/m1-api-contract.md) · [存储 §8.1](backend/data/data-model.md) |
 | M1 #348 如何独立安装 CLI、跨机协作和核对多 Agent 署名 | [当前用法](../README.md#让本机助手配对) · [增补验收](implementation-plan.md#348-m1-增补验收) · [独立工具与客户端](backend/services/agent-tools-spec.md#35-发现与连接提案) · [跨机边界](cross-cutting/security-boundary.md#22-两台自管机器提案) |
+| 怎样在 Windows Antigravity 和 Linux 写作机核对自动发现、交稿和本人续期 | [实机步骤与记录表](cross-cutting/cli-acceptance.md) |
 | 首次怎样添加电脑、在任意目录调用工具，离开后何时停止分享 | [连接向导](backend/services/agent-tools-spec.md#352-首次添加电脑) · [独立命令](backend/services/agent-tools-spec.md#354-在任意目录分次调用) · [官方 Skill](backend/services/agent-tools-spec.md#355-官方-skill-发现) · [自动收回](cross-cutting/security-boundary.md#作者离开后自动收回授权) |
 | #348 换助手、跨进程继续和 Windows 本人续期如何实现 | [交接与委托](backend/api/m1-api-contract.md#单书交接和委托绑定) · [续期](backend/api/m1-api-contract.md#作者活动与自动收回) · [授权存储](backend/data/data-model.md#委托与交接增量) · [事务](backend/data/repository-and-transaction-contract.md#8-service-facade) · [验收依赖](implementation-plan.md#348-m1-增补验收) |
 | 送审后继续写、取消旧审核、换稿和故障重试 | [作者操作](frontend/editor-and-author-mode.md) · [审核 §11](backend/services/auto-review-spec.md) · [写作进程恢复](backend/agents/writer-spec.md) |

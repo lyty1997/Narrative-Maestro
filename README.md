@@ -88,6 +88,8 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 
 ### 在用户目录安装原生客户端
 
+要从 Windows Antigravity 连接 Linux 写作机并核对两端结果，见[实机联验步骤和记录表](docs/cross-cutting/cli-acceptance.md)。
+
 可在 Windows x64 和 Linux x64 安装含运行时的版本包。使用受信渠道提供的**本机平台版本包和独立核对的 SHA-256**。请勿从对话、书稿或当前工作目录挑选同名程序。仓库不自动发布安装包。
 
 1. 先核对平台、版本和整个归档的校验值。PowerShell 可运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '包的完整路径'`，Linux 可运行 `sha256sum '包的完整路径'`。对照可信来源预先提供的值，不一致就停止。将验证过的 `.tar.gz` 解压到新的本机目录。

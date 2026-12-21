@@ -59,7 +59,6 @@ export async function setup(
   );
   expect(response.status).toBe(201);
   const { grant_id } = z.object({ data: z.object({ grant_id: z.uuid() }) }).parse(response.body).data;
-  const table = f.admin(catalog ? "cli_catalog_grants" : "cli_grants");
   const status = () => send(p.frame("status", probe));
   const ask = (operation_id = uuid()) => send(p.frame("renew.challenge", { grant_id, operation_id }));
   const confirm = (input: object) => send(p.frame("renew.confirm", input));
@@ -77,7 +76,7 @@ export async function setup(
     a,
     p,
     send,
-    table,
+    ...grantClock(f, scope, grant_id),
     channel,
     signer,
     pending,
@@ -99,7 +98,14 @@ export async function setup(
         grants + "/" + grant_id + "/revoke",
         {},
         (catalog ? "cli.catalog.revoke:" : "cli.grant.revoke:") + uuid()
-      ),
+      )
+  };
+}
+
+export function grantClock(f: CliFixture, scope: "project" | "catalog", grant_id: string) {
+  const table = f.admin(scope === "catalog" ? "cli_catalog_grants" : "cli_grants");
+  return {
+    table,
     shift: async (minutes = 55) => {
       await f.admin`UPDATE ${table} SET created_at=created_at-${minutes}*interval '1 minute',
      last_author_activity_at=last_author_activity_at-${minutes}*interval '1 minute',

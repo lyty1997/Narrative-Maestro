@@ -8,7 +8,6 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { z } from "zod";
 import {
   createUuidV7 as uuid,
-  CliGrantSchema,
   CliContextSchema,
   CliContributionReceiptSchema,
   CliBoundGrantSchema
@@ -19,11 +18,11 @@ import {
   local,
   previewPath,
   originHeaders,
-  grantKey,
   device,
   trusted,
   type Entry
 } from "./cli-session-fixture.ts";
+import { twin, approve } from "./cli-device-books.ts";
 
 let f: CliFixture;
 beforeAll(async () => {
@@ -37,32 +36,6 @@ const version = { "X-Maestro-Version": "2" };
 async function show(a: CliAuthor, p: Entry) {
   return f.web(a, previewPath, { pair_code: p.code }, undefined, originHeaders);
 }
-async function twin(a: CliAuthor): Promise<CliAuthor> {
-  const project = uuid(),
-    volume = uuid(),
-    chapter = uuid();
-  await f.admin`INSERT INTO projects(id,tenant_id,title,template_id,git_repo_path) VALUES(${project},${a.tenantId},'同名书·续','xuanhuan',${project})`;
-  await f.admin`INSERT INTO volumes(id,tenant_id,project_id,volume_number,title,chapter_range) VALUES (${volume},${a.tenantId},${project},1,'第一卷','[1,10)')`;
-  await f.admin`INSERT INTO chapters(id,tenant_id,project_id,volume_id,chapter_number,title,draft_content_temp,draft_session_id,draft_updated_at,draft_revision)
-   VALUES(${chapter},${a.tenantId},${project},${volume},1,'回声','样书乙的原稿',${uuid()},now(),2)`;
-  return { ...a, project, chapter, grants: "/api/v1/projects/" + project + "/cli-grants" };
-}
-async function approve(a: CliAuthor, p: Entry, chat = false) {
-  const result = await f.web(
-    a,
-    a.grants,
-    {
-      ...p.grant,
-      chapter_id: a.chapter,
-      materials: [{ kind: "draft", id: a.chapter, revision: 2 }],
-      allow: ["draft", "discussion", "review_note"],
-      director_chat: chat
-    },
-    grantKey()
-  );
-  expect(result.status).toBe(201);
-  return z.object({ data: CliGrantSchema }).parse(result.body).data;
-}
 const page = z.object({ data: z.array(CliBoundGrantSchema) });
 const receipt = z.object({ data: CliContributionReceiptSchema });
 const ack = z.object({ data: z.object({ turn_id: z.uuid() }) });
@@ -75,7 +48,7 @@ it.each([
   ["codex", "同机同入口"]
 ] as const)("交错操作，另一窗口为 %s，%s，原稿和倒序交回各归原书", async (assistant, scenario) => {
   const a = await f.author("同名书"),
-    b = scenario === "同名跨作者" ? await f.author("同名书") : await twin(a);
+    b = scenario === "同名跨作者" ? await f.author("同名书") : await twin(f, a);
   // 一个租户内有效书名唯一。跨作者用完全相同的标题，同一作者另验两本标题相近的书。
   if (scenario === "同名跨作者")
     await f.admin`UPDATE chapters SET draft_content_temp='样书乙的原稿' WHERE id=${b.chapter}`;
@@ -105,8 +78,8 @@ it.each([
     });
     expect((await f.web(book, book.grants)).body).toMatchObject({ data: [] });
   }
-  const ga = await approve(a, p),
-    gb = await approve(b, q);
+  const ga = await approve(f, a, p),
+    gb = await approve(f, b, q);
   const rows = [
     { a, p, send: left, g: ga, other: gb, name: "写作机甲", text: "只在原稿可见", op: uuid() },
     { a: b, p: q, send: right, g: gb, other: ga, name: rightName, text: "样书乙的原稿", op: uuid() }
@@ -211,7 +184,7 @@ it("仅有公开码、设备、别处的证明、非原入口或旧路由都不�
     (await send({ ...p.begin, payload: { ...p.registration, entry_id: q.registration.entry_id } })).status
   ).toBe(401);
   expect((await send({ ...p.begin, payload: { ...p.registration, mode: "independent" } })).status).toBe(401);
-  const g = await approve(a, p);
+  const g = await approve(f, a, p);
   const read = p.frame("context");
   for (const r of [
     await wrong(read),
@@ -246,7 +219,7 @@ it("同一 Codex 委托逐轮声明，旧回执不改签，撤权优先于重放
   const send = trusted(f, await device(f, "甲", p));
   expect((await send(p.begin)).status).toBe(201);
   await f.admin`INSERT INTO conversations(id,tenant_id,project_id) VALUES(${uuid()},${a.tenantId},${a.project})`;
-  const grant = await approve(a, p, true);
+  const grant = await approve(f, a, p, true);
   const basis_id = grant.basis_id;
   const history: string[] = [];
   for (const executor of ["codex_subagent", "codex"]) {
@@ -304,7 +277,7 @@ it("已经失配的助手声明不应申请主会话租约，也不能被正在�
   const send = trusted(f, await device(f, "本次入口", p));
   expect((await send(p.begin)).status).toBe(201);
   await f.admin`INSERT INTO conversations(id,tenant_id,project_id) VALUES(${main},${a.tenantId},${a.project})`;
-  const { basis_id } = await approve(a, p, true);
+  const { basis_id } = await approve(f, a, p, true);
   const request = { basis_id, expected_revision: 0, content: "请回答。" };
   const question = await send(
     p.frame("director.chat", { ...request, operation_id: uuid(), client_message_id: uuid() })
