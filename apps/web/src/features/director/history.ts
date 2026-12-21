@@ -49,13 +49,21 @@ export class DirectorHistory implements DirectorHistorySnapshot {
       ) {
         throw new DirectorHistoryIntegrityError("invalid_page_chain");
       }
-      for (const origin of page.origins ?? []) this.#origins.set(origin.id, origin);
       recordDirectorPageCursor(seenCursors, page);
       nextCursor = page.next_cursor;
     }
     const messages = pages.flatMap((page) => page.items);
     this.hasNextPage = historyUnknown || nextCursor !== null;
     try {
+      // 同一问答可落在相邻两页，但后到的页面不能为已有回答改签。
+      for (const page of pages) {
+        for (const origin of page.origins ?? []) {
+          const known = this.#origins.get(origin.id);
+          if (known && (origin.source !== known.source || origin.executor !== known.executor))
+            throw new DirectorHistoryIntegrityError("conflicting_message", origin.id);
+          if (!known) this.#origins.set(origin.id, Object.freeze({ ...origin }));
+        }
+      }
       const raw = new DirectorMessageIndex(messages);
       // 不能用额外证据修补本次完整 GET 的损坏行，否则会掩盖服务端完整性错误。
       if (!this.hasNextPage) requireCompleteDirectorTargets(raw.messages);

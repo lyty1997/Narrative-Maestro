@@ -7,6 +7,7 @@
 "use client";
 import * as React from "react";
 import type { TextRange } from "@narrative-maestro/shared";
+import { Byline } from "../cli/byline.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
 import { EditorDialog } from "./editor-dialog.tsx";
 import type { ActiveDraftState } from "./sync-state.ts";
@@ -49,6 +50,7 @@ export function ProposalPreview({
   const text = state.edit?.content ?? "";
   const valid = applies(state, candidate);
   const append = candidate.mode === "continue";
+  const byline = "cli_contribution_id" in candidate.ref ? <Byline executor={candidate.executor} /> : null;
   const movable = !append && !candidate.target && text.length > 0;
   function ranges() {
     const from = partial ? readRange(candidate.text, source.current) : whole(candidate.text);
@@ -90,6 +92,7 @@ export function ProposalPreview({
   return (
     <section className={styles["draft"]} aria-label="建议稿">
       <h4>{append ? "续写建议" : candidate.mode === "rewrite" ? "改写建议" : "另拟的一稿"}</h4>
+      {byline}
       <textarea
         readOnly
         aria-label="建议正文"
@@ -205,6 +208,7 @@ export function ProposalPreview({
             </button>
           }
         >
+          {byline}
           <p>请核对下面的改动。采纳前会保留原稿，定稿和本章安排不变。</p>
           <LocalComparison
             plain

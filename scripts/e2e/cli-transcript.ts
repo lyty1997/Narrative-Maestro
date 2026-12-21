@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { SourcedDirectorHistorySchema } from "@narrative-maestro/shared";
+import { cliExecutorLabel, SourcedDirectorHistorySchema } from "@narrative-maestro/shared";
 import { z } from "zod";
 import type { Page } from "playwright-core";
 import type { SharedMessage } from "./cli-handoff.ts";
@@ -16,7 +16,7 @@ export async function transcript(page: Page, book: SampleBook, messages: SharedM
   await reenter(page);
   await page.goto("/projects/" + book.id + "/inspiration");
   const list = page.getByRole("list", { name: "按时间顺序排列的对话记录" });
-  await list.getByText("外部助手 · Director", { exact: true }).first().waitFor();
+  await list.getByRole("listitem").first().waitFor();
   const response = await page.request.get(book.path + "/director/messages?include_source=true");
   assert.equal(response.status(), 200);
   const h = z.object({ data: SourcedDirectorHistorySchema }).parse(await response.json()).data;
@@ -41,11 +41,9 @@ export async function transcript(page: Page, book: SampleBook, messages: SharedM
       "网页和工具记录不同"
     );
     assert.ok((await row.locator("div").last().textContent()) === m.content, "网页未显示完整问答");
-    assert.equal(
-      await row.getByText("助手申报由专职子代理回答", { exact: true }).count(),
-      Number(m.role === "director" && m.executor === "codex_subagent")
-    );
-    if (m.role === "director") await row.getByText("外部助手 · Director", { exact: true }).waitFor();
+    const speaker =
+      m.role === "user" ? "你" : m.source === "platform" ? "站内 Director" : cliExecutorLabel(m.executor);
+    assert.equal(await row.locator("strong").textContent(), speaker);
   }
   await book.verifyConversation(messages);
 }

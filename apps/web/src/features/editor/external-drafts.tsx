@@ -7,7 +7,8 @@
 "use client";
 
 import * as React from "react";
-import type { CliContributionReceipt } from "@narrative-maestro/shared";
+import { cliExecutorLabel, type CliContributionReceipt } from "@narrative-maestro/shared";
+import { nameNotice } from "../cli/byline.tsx";
 import { contributionDetail } from "../cli/history-api.ts";
 import { reading, useContributions } from "../cli/use-contributions.ts";
 import { type Candidate } from "./proposal-model.ts";
@@ -80,6 +81,7 @@ function Candidates({ state, owner, choose, candidate }: Props) {
         if (hint !== null) remember((prev) => new Map(prev).set(row.contribution_id, hint));
         choose({
           ref: { cli_contribution_id: row.contribution_id },
+          ...(detail.executor && { executor: detail.executor }),
           chapterId,
           basis,
           text: detail.text,
@@ -99,7 +101,14 @@ function Candidates({ state, owner, choose, candidate }: Props) {
       {!error && !busy && !drafts.length ? (
         <p role="status">{next ? "最近的回复中没有候选稿，可以往前查找。" : "本章还没收到候选稿。"}</p>
       ) : null}
-      {drafts.length ? <p>点开一份稿子，选好想用的文字。对比确认后才会改动正文。</p> : null}
+      {drafts.length ? (
+        <p>
+          选择一份稿子，对比确认后才会改动正文。
+          {!candidate && drafts.some((item) => item.executor && item.executor !== "external_agent")
+            ? nameNotice
+            : null}
+        </p>
+      ) : null}
       <div className={styles["turns"]}>
         <div className={styles["actions"]}>
           {drafts.map((item, i) => (
@@ -111,7 +120,9 @@ function Candidates({ state, owner, choose, candidate }: Props) {
                 preview(item);
               }}
             >
-              候选 {i + 1} · <bdi>{openings.get(item.contribution_id) ?? received(item.created_at)}</bdi>
+              候选 {i + 1} · {cliExecutorLabel(item.executor)}
+              <br />
+              <bdi>{openings.get(item.contribution_id) ?? received(item.created_at)}</bdi>
             </button>
           ))}
           {next ? (

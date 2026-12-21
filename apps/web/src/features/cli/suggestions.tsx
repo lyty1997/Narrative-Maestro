@@ -8,12 +8,14 @@
 
 import * as React from "react";
 import {
+  cliExecutorLabel,
   CliOperationIdSchema,
   type CliContributionDetail,
   type CliContributionReceipt
 } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { reading, useContributions } from "./use-contributions.ts";
+import { Byline, nameNotice } from "./byline.tsx";
 import { contributionDetail, type HistoryFilter } from "./history-api.ts";
 import type { CliLifetime } from "./lifetime.ts";
 import { materialKey, materialLabel, type SelectionMenu } from "./materials.ts";
@@ -25,7 +27,7 @@ interface Props {
   readonly menu: SelectionMenu | null;
   readonly back: () => void;
 }
-const sources = { draft: "外部助手起草", review_note: "外部审阅意见", discussion: "外部助手的讨论建议" };
+const kinds = { draft: "整章候选稿", review_note: "审阅意见", discussion: "讨论建议" };
 function targetName(id: string | null, menu: SelectionMenu | null): string {
   if (!id) return "全书讨论";
   return menu?.targets.find((t) => t.id === id)?.label ?? "指定章节";
@@ -84,7 +86,8 @@ function ReadSuggestion({
         </button>
       </div>
       <div>
-        <h3>{sources[receipt.kind]}</h3>
+        <h3>{kinds[receipt.kind]}</h3>
+        <Byline executor={receipt.executor} />
         <p className={styles["muted"]}>
           {targetName(receipt.chapter_id, menu)} · {received(receipt.created_at)} 收到
         </p>
@@ -144,6 +147,9 @@ function Results({ projectId, filter, menu, owner, open }: ResultsProps): React.
   return (
     <div className={styles["results"]}>
       {error ? <p role="alert">{error}</p> : null}
+      {rows.some((row) => row.executor && row.executor !== "external_agent") ? (
+        <p className={styles["muted"]}>{nameNotice}</p>
+      ) : null}
       {rows.map((row) => (
         <button
           key={row.contribution_id}
@@ -154,7 +160,8 @@ function Results({ projectId, filter, menu, owner, open }: ResultsProps): React.
           }}
         >
           <span>
-            <strong>{sources[row.kind]}</strong>
+            <strong>{kinds[row.kind]}</strong>
+            <span>{cliExecutorLabel(row.executor)}</span>
             <span>{targetName(row.chapter_id, menu)}</span>
             <small>{received(row.created_at)}</small>
           </span>

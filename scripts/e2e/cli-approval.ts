@@ -6,7 +6,12 @@
 
 import assert from "node:assert/strict";
 import { sha256Hex } from "@narrative-maestro/core";
-import { CliStatusSchema, type CliContributionReceipt, type CliKind } from "@narrative-maestro/shared";
+import {
+  cliExecutorLabel,
+  CliStatusSchema,
+  type CliContributionReceipt,
+  type CliKind
+} from "@narrative-maestro/shared";
 import type { Page } from "playwright-core";
 import { button } from "./chapter-fixture.ts";
 import { reenter } from "./cli-author.ts";
@@ -19,12 +24,6 @@ export interface Product {
   receipt: CliContributionReceipt;
   text: string;
 }
-const names: Record<CliKind, RegExp> = {
-  draft: /外部助手起草/u,
-  discussion: /外部助手的讨论建议/u,
-  review_note: /外部审阅意见/u
-};
-
 const actionNames: Record<CliKind, string> = {
   draft: "整章候选稿",
   discussion: "讨论建议",
@@ -126,12 +125,20 @@ export async function viewProducts(
     );
     await button(page, "查找").click();
     await result;
-    await dialog.getByRole("button", { name: names[receipt.kind] }).click();
+    const row = dialog.getByRole("button", { name: actionNames[receipt.kind] });
+    await row.getByText(cliExecutorLabel(receipt.executor), { exact: true }).waitFor();
+    await row.click();
     const document = dialog.getByRole("document", { name: "建议原文" });
     await document.waitFor();
     assert.ok((await document.textContent()) === text, "网页查回的内容有变");
     const visible = await dialog.innerText();
-    assert.ok(visible.includes(question) && visible.includes("工作稿") && names[receipt.kind].test(visible));
+    assert.ok(
+      visible.includes(question) && visible.includes("工作稿") && visible.includes(actionNames[receipt.kind])
+    );
+    await dialog
+      .getByRole("region", { name: "建议详情" })
+      .getByText(cliExecutorLabel(receipt.executor), { exact: true })
+      .waitFor();
     assert.equal(visible.includes("原稿或材料有变化"), stale);
     assert.ok(!/审核通过|external_cli|operation_id|basis_id|grant_id/u.test(visible));
     if (receipt.kind === "review_note") assert.ok(visible.includes("仅供参考"));

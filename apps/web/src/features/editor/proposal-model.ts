@@ -6,6 +6,7 @@
 
 import type {
   ChapterWorkbenchResource,
+  CliExecutor,
   LastAdoption,
   SavedMaterialResource,
   TextRange,
@@ -18,6 +19,7 @@ import { spliceSelection, whole } from "./proposal-selection.ts";
 
 export interface Candidate {
   readonly ref: { readonly writing_id: string } | { readonly cli_contribution_id: string };
+  readonly executor?: CliExecutor;
   readonly chapterId: string;
   readonly basis: LocalBasis;
   readonly text: string;

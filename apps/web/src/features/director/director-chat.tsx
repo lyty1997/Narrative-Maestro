@@ -17,6 +17,7 @@ import { qk } from "../../api/query-keys.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
 import { DirectorDestination } from "../cli/director-destination.tsx";
+import { answerLabel, nameNotice } from "../cli/byline.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import {
   canContinueDirectorTurn,
@@ -396,6 +397,9 @@ export function DirectorChatView({
 
       <div className={styles["historyTools"]}>
         <span>对话记录</span>
+        {localCli && messages.some((message) => projection?.origin(message.id)?.source === "external_cli") ? (
+          <span>{nameNotice}</span>
+        ) : null}
         {!history.error && turns.some(({ turn }) => turn.status === "conflict") ? (
           <button
             disabled={history.isFetching}
@@ -448,19 +452,8 @@ export function DirectorChatView({
                 <strong>
                   {message.role === "user"
                     ? "你"
-                    : !localCli
-                      ? "Director"
-                      : projection?.origin(message.id)?.source === "external_cli"
-                        ? "外部助手 · Director"
-                        : projection?.origin(message.id)?.source === "platform"
-                          ? "站内 Director"
-                          : "Director"}
+                    : answerLabel(localCli ? projection?.origin(message.id) : undefined)}
                 </strong>
-                {localCli &&
-                message.role === "director" &&
-                projection?.origin(message.id)?.executor === "codex_subagent" ? (
-                  <span>助手申报由专职子代理回答</span>
-                ) : null}
                 {message.role === "user" && !pairedUserIds.has(message.id) ? (
                   <span>已送达 · 回复尚未确认</span>
                 ) : null}

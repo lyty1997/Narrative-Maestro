@@ -28,6 +28,16 @@ const earlier = "她把信沉入江底。";
 const wanted = "她将钥匙🗝️缝进船帆。\r\n天明前，潮水带来了回信。  ";
 const drafts = "外部助手的候选稿";
 const visible = (s: string) => s.replaceAll("\r\n", "\n");
+// 旧入口的声明为固定样本。相同正文也必须由原交稿决定署名。
+const past = [
+  [undefined, "外部助手"],
+  ["external_agent", "外部助手"],
+  ["codex_subagent", "外部助手 · Codex 子代理"],
+  ["codex", "外部助手 · Codex"],
+  ["antigravity", "外部助手 · Antigravity"],
+  ["claude_code", "外部助手 · Claude Code"]
+] as const;
+const pastText = "她把钥匙留在了渡口。";
 
 async function receive(page: Page, book: SampleBook) {
   const products: Product[] = [];
@@ -36,15 +46,22 @@ async function receive(page: Page, book: SampleBook) {
     api,
     async (t) => {
       const { basis_id } = await authorize(page, book, t, "请给两种结局，再谈谈各自的取舍。");
-      for (const [kind, text] of [
-        ["draft", earlier],
-        ["draft", wanted],
-        ["discussion", "可以让钥匙充当伏笔。"],
-        ["review_note", "她已经知道钥匙的用途了吗？"]
+      for (const [kind, text, executor] of [
+        ...past.map(([source]) => ["draft", pastText, source] as const),
+        // 每页十二份，最近一页含两份候选和十份其他意见。
+        ...Array.from(
+          { length: 8 },
+          (_, i) => ["discussion", "补充建议 " + String(i + 1), "external_agent"] as const
+        ),
+        ["draft", earlier, "codex"],
+        ["draft", wanted, "antigravity"],
+        ["discussion", "可以让钥匙充当伏笔。", "external_agent"],
+        ["review_note", "她已经知道钥匙的用途了吗？", "claude_code"]
       ] as const) {
         const receipt = CliContributionReceiptSchema.parse(
-          await t.send({ op: "submit", kind, basis_id, text, operation_id: createUuidV7() })
+          await t.send({ op: "submit", kind, basis_id, text, executor, operation_id: createUuidV7() })
         );
+        assert.equal(receipt.executor, executor);
         products.push({ receipt, text });
       }
       await revoke(page);
@@ -53,8 +70,8 @@ async function receive(page: Page, book: SampleBook) {
     "isolated"
   );
   await checkSample(book, baseline, products);
-  const first = products[0]?.receipt,
-    second = products[1]?.receipt;
+  const first = products.find((product) => product.text === earlier)?.receipt,
+    second = products.find((product) => product.text === wanted)?.receipt;
   assert.ok(first && second && first.contribution_id !== second.contribution_id);
   return { other: first.contribution_id, selected: second.contribution_id };
 }
@@ -73,19 +90,46 @@ async function choose(page: Page, rank: number, expected: string) {
   const buttons = editor.getByRole("button", { name: /^候选 \d+ ·/u });
   await buttons.nth(1).waitFor();
   assert.equal(await buttons.count(), 2);
+  const label = expected === wanted ? "外部助手 · Antigravity" : "外部助手 · Codex";
+  assert.ok((await buttons.nth(rank - 1).innerText()).includes(label));
   await buttons.nth(rank - 1).click();
   const field = editor.getByRole("textbox", { name: "建议正文" });
   await field.waitFor();
   assert.ok((await field.inputValue()) === visible(expected), "所显示的候选与选中项不符");
+  await editor.getByRole("region", { name: "建议稿" }).getByText(label, { exact: true }).waitFor();
   assert.equal(await buttons.nth(rank - 1).getAttribute("aria-pressed"), "true");
 }
 
 async function preview(page: Page, expected: string) {
   await button(page, "对比原稿").click();
   const dialog = page.getByRole("dialog", { name: "确认要采用的改动" });
+  await dialog
+    .getByText(expected === wanted ? "外部助手 · Antigravity" : "外部助手 · Codex", { exact: true })
+    .waitFor();
   await dialog.getByText(/采用后 · 原文/u).click();
   assert.ok((await dialog.locator("details[open] pre").textContent()) === expected, "对比页与待应用稿件不符");
   return dialog;
+}
+
+async function olderDrafts(page: Page, shots: string) {
+  await button(page, "查找更早的候选稿").click();
+  const section = page.getByRole("region", { name: "写作建议" });
+  const items = section.getByRole("button", { name: /^候选 \d+ ·/u });
+  await items.nth(past.length + 1).waitFor();
+  assert.equal(await items.count(), past.length + 2);
+  for (const [i, [, label]] of past.toReversed().entries()) {
+    const item = items.nth(i + 2);
+    assert.equal((await item.innerText()).split("\n")[0], "候选 " + String(i + 3) + " · " + label);
+    await item.click();
+    const preview = section.getByRole("region", { name: "建议稿" });
+    await preview.getByText(label, { exact: true }).waitFor();
+    assert.ok((await preview.getByLabel("建议正文").inputValue()) === pastText);
+    assert.equal(await item.getAttribute("aria-pressed"), "true");
+  }
+  await capture(shots, "older", section);
+  await button(page, "刷新列表").click();
+  await button(page, "查找更早的候选稿").waitFor();
+  assert.equal(await section.getByRole("region", { name: "建议稿" }).count(), 0);
 }
 
 async function race(page: Page, book: SampleBook, other: string, shots: string) {
@@ -172,6 +216,7 @@ export async function verifyExternalAdoption(page: Page, book: SampleBook, shots
   await reenter(page);
   await openEditor(page, book);
   await button(page, drafts).click();
+  await olderDrafts(page, shots);
   await choose(page, 2, earlier);
   await preview(page, earlier);
   await button(page, "返回修改选择").click();
@@ -225,6 +270,20 @@ export async function verifyExternalAdoption(page: Page, book: SampleBook, shots
   }
   await page.getByText(/已采用到工作稿/u).waitFor();
   await verify(wanted, version + 1);
+  async function originals() {
+    for (const [id, executor, text] of [
+      [selected, "antigravity", wanted],
+      [other, "codex", earlier]
+    ] as const) {
+      const response = await page.request.get(book.path + "/cli-contributions/" + id);
+      assert.equal(response.status(), 200);
+      const data = z
+        .object({ data: z.object({ executor: z.string(), text: z.string() }) })
+        .parse(await response.json()).data;
+      assert.ok(data.executor === executor && data.text === text, "候选原件署名变化");
+    }
+  }
+  await originals();
   console.log("外部候选 · 重登看原稿、撤销、对照过期建议、清空手稿");
   await button(page, "退出编辑").click();
   await button(page, "保留草稿稍后再编").click();
@@ -234,6 +293,7 @@ export async function verifyExternalAdoption(page: Page, book: SampleBook, shots
   await button(page, "查看上次采纳").click();
   const history = page.getByRole("region", { name: "上次采纳" });
   await history.getByText("当时选用的建议").click();
+  await history.getByText("外部助手 · Antigravity", { exact: true }).waitFor();
   assert.ok((await history.locator("details[open] pre").textContent()) === wanted);
   await history.getByText(/采纳前 · 原文/u).click();
   assert.ok((await history.locator("details[open] pre").last().textContent()) === original);
@@ -241,6 +301,8 @@ export async function verifyExternalAdoption(page: Page, book: SampleBook, shots
   await submit(page, button(page, "撤销这次采纳"), book.url + "/draft", "PATCH");
   await page.getByText(/已恢复采纳前的工作稿/u).waitFor();
   await verify(original, version + 2);
+  await originals();
+  console.log("已核对两份候选的交回、采纳、重登和撤销，原件署名与文本未变化");
   await button(page, drafts).click();
   await choose(page, 2, earlier);
   await page.getByText(/原稿或参考材料已有变化/u).waitFor();
@@ -257,6 +319,6 @@ export async function verifyExternalAdoption(page: Page, book: SampleBook, shots
   console.log(
     "外部候选通过",
     page.viewportSize()?.width,
-    "2 个候选、1 次采纳，原稿已恢复，后续删空仍有效，定稿与决定未变，报告、调用和用量均为 0。"
+    "跨页 8 个候选、1 次采纳，原稿已恢复，后续删空仍有效，定稿与决定未变，报告、调用和用量均为 0。"
   );
 }

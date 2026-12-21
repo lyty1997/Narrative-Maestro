@@ -192,6 +192,7 @@ await checkBrowsers(async (context, peer, width) => {
             operation_id: createUuidV7(),
             basis_id: grant.basis_id,
             kind,
+            executor: kind === "draft" ? "antigravity" : kind === "discussion" ? "codex" : undefined,
             text: products[kind]
           };
           const receipt = CliContributionReceiptSchema.parse(await t.send(command));
@@ -200,6 +201,7 @@ await checkBrowsers(async (context, peer, width) => {
           assert.equal(receipt.project_id, book.id);
           assert.equal(receipt.chapter_id, book.chapterId);
           assert.equal(receipt.kind, kind);
+          assert.equal(receipt.executor, command.executor);
           await confirm(t, receipt);
           assert.deepEqual(await t.send(command), receipt);
           received.push({ receipt, text: command.text });

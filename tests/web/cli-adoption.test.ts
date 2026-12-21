@@ -84,8 +84,8 @@ it("没有开启本机协作时不显示入口，也不请求建议列表", asyn
   }
 });
 it("本页只有意见时能查找较早候选。先点的一份晚到不回切，关闭后无迟到正文", async () => {
-  const first = received(),
-    second = received();
+  const first = { ...received(), executor: "codex" as const },
+    second = { ...received(), executor: "antigravity" as const };
   list
     .mockResolvedValueOnce({ items: [received("review_note"), received("discussion")], next: "later" })
     .mockResolvedValueOnce({ items: [first, second], next: null });
@@ -115,6 +115,10 @@ it("本页只有意见时能查找较早候选。先点的一份晚到不回切�
       await earlier.promise;
     });
     expect(view.getByDisplayValue("后来选择的稿子")).toBeTruthy();
+    const chosen = view.getByRole("region", { name: "建议稿" });
+    expect(chosen.textContent).toContain("外部助手 · Antigravity");
+    expect(chosen.textContent).not.toContain("Codex");
+    expect(view.getByRole("button", { name: /^候选 1/u }).textContent).toContain("外部助手 · Codex");
     expect(view.getByRole("button", { name: /^候选 2/u }).textContent).toContain("后来选择的稿子");
     expect(view.getByRole("button", { name: /^候选 1/u }).textContent).not.toContain("已经换走");
     expect(view.queryByDisplayValue("已经换走的稿子")).toBeNull();
@@ -149,6 +153,9 @@ it("取回候选期间改稿并保存，旧结果不能借用新版本号", asyn
       await later.promise;
     });
     await view.findByDisplayValue("先前的建议");
+    expect(view.getByRole("region", { name: "建议稿" }).querySelector("strong")?.textContent).toBe(
+      "外部助手"
+    );
     expect(view.queryByRole("button", { name: "对比原稿" })).toBeNull();
     expect(view.getByText(/当前正文会保留/u)).toBeTruthy();
     expect(f.state.edit?.content).toBe("新结局");

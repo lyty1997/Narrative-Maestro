@@ -8,6 +8,7 @@
 import * as React from "react";
 import { LocalCliContext } from "../cli/local-context.ts";
 import { adoptedDraft } from "../cli/history-api.ts";
+import { Byline } from "../cli/byline.tsx";
 import { withQueryReadTimeout } from "../../api/query-cache.ts";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { LocalComparison } from "../versions/local-comparison.tsx";
@@ -26,7 +27,7 @@ interface Props {
 export function AdoptionHistory({ state, owner, enabled, undo }: Props): React.ReactNode {
   const localCli = React.useContext(LocalCliContext);
   const [entry, show] = React.useState<Original | null>(null);
-  const [suggestion, setSuggestion] = React.useState<string | null>(null);
+  const [suggestion, setSuggestion] = React.useState<Awaited<ReturnType<typeof adoptedDraft>> | null>(null);
   const [notice, say] = React.useState("正在查找原稿…");
   const { projectId, chapterId } = state.snapshot.scope;
   React.useEffect(() => {
@@ -48,20 +49,20 @@ export function AdoptionHistory({ state, owner, enabled, undo }: Props): React.R
           say("已保留原稿。本机协作关闭时，暂时无法查看当时选用的建议。");
           return;
         }
-        const text = await withQueryReadTimeout(signal, (active) =>
+        const draft = await withQueryReadTimeout(signal, (active) =>
           adoptedDraft(projectId, chapterId, last.cli_contribution_id, {
             signal: active,
             traceId: createUuidV7()
           })
         );
         signal.throwIfAborted();
-        setSuggestion(text);
+        setSuggestion(draft);
         return;
       }
       const writing = await readCandidate(scope, last.writing_id, signal);
       signal.throwIfAborted();
       if (writing.usage_mode === "none") say("暂时无法查看那份建议。");
-      else setSuggestion(writing.text);
+      else setSuggestion({ text: writing.text });
     }
     void load().catch(() => {
       if (!signal.aborted) say("暂时无法核对全部内容，请稍后重新打开。");
@@ -80,7 +81,8 @@ export function AdoptionHistory({ state, owner, enabled, undo }: Props): React.R
           {suggestion !== null ? (
             <details>
               <summary>当时选用的建议</summary>
-              <pre>{suggestion}</pre>
+              {"cli_contribution_id" in entry.last ? <Byline executor={suggestion.executor} /> : null}
+              <pre>{suggestion.text}</pre>
             </details>
           ) : null}
           {entry.origin !== "draft" ? (

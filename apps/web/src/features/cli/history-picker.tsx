@@ -9,15 +9,15 @@
 import * as React from "react";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { fetchSourcedDirectorPage } from "../director/api.ts";
+import { answerLabel, nameNotice, type AnswerSource } from "./byline.tsx";
 import type { CliLifetime } from "./lifetime.ts";
 import styles from "./assistant.module.css";
 
-export interface SharedPair {
+export interface SharedPair extends Readonly<AnswerSource> {
   readonly questionId: string;
   readonly answerId: string;
   readonly question: string;
   readonly answer: string;
-  readonly source: "platform" | "external_cli";
 }
 
 function PairText({ pair }: { pair: SharedPair }): React.ReactElement {
@@ -25,7 +25,7 @@ function PairText({ pair }: { pair: SharedPair }): React.ReactElement {
     <div className={styles["excerpt"]}>
       <strong>你</strong>
       <div>{pair.question}</div>
-      <strong>{pair.source === "platform" ? "站内 Director" : "外部助手 · Director"}</strong>
+      <strong>{answerLabel(pair)}</strong>
       <div>{pair.answer}</div>
     </div>
   );
@@ -35,6 +35,9 @@ export function SharedHistory({ selected }: { selected: SharedPair[] }): React.R
   return (
     <>
       <h3>共享以下 {selected.length} 组完整问答</h3>
+      {selected.some((pair) => pair.source === "external_cli") ? (
+        <p className={styles["muted"]}>{nameNotice}</p>
+      ) : null}
       {selected.map((pair) => (
         <PairText key={pair.questionId} pair={pair} />
       ))}
@@ -78,17 +81,37 @@ export function HistoryPicker({ projectId, owner, selected, change }: PickerProp
       );
       if (signal.aborted) return;
       const complete: SharedPair[] = [];
+      const reviewed = [...pairs, ...selected];
       for (const [index, answer] of page.messages.entries()) {
         if (answer.role !== "director") continue;
         const question = page.messages[index + 1];
         if (question?.id !== answer.reply_to_message_id) throw new Error("对话不完整");
-        complete.push({
-          questionId: question.id,
-          answerId: answer.id,
-          question: question.content,
-          answer: answer.content,
-          source: answer.source
-        });
+        const known = reviewed.find(
+          (item) =>
+            item.questionId === question.id ||
+            item.answerId === answer.id ||
+            item.questionId === answer.id ||
+            item.answerId === question.id
+        );
+        if (
+          known &&
+          (known.questionId !== question.id ||
+            known.answerId !== answer.id ||
+            known.answer !== answer.content ||
+            known.question !== question.content ||
+            known.source !== answer.source ||
+            known.executor !== answer.executor)
+        )
+          throw new Error("这组问答与已核对的记录不符");
+        if (!known || !pairs.includes(known))
+          complete.push({
+            questionId: question.id,
+            answerId: answer.id,
+            question: question.content,
+            answer: answer.content,
+            source: answer.source,
+            executor: answer.executor
+          });
       }
       setPairs((previous) => [...previous, ...complete]);
       setNext(page.next_cursor);
@@ -118,6 +141,9 @@ export function HistoryPicker({ projectId, owner, selected, change }: PickerProp
       </button>
       {opened ? (
         <div className={styles["stack"]}>
+          {visible.some((pair) => pair.source === "external_cli") ? (
+            <p className={styles["muted"]}>{nameNotice}</p>
+          ) : null}
           {visible.map((pair) => {
             const checked = selected.some((item) => item.questionId === pair.questionId);
             return (

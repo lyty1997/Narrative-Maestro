@@ -53,7 +53,12 @@ async function writeDraft(request: APIRequestContext, fixture: ChapterFixture, t
   assert.equal(result.status(), 200);
   assert.ok((await fixture.draft()).draft_content_temp === text);
 }
-const names = { draft: "外部助手起草", discussion: "外部助手的讨论建议", review_note: "外部审阅意见" };
+const names = { draft: "整章候选稿", discussion: "讨论建议", review_note: "审阅意见" };
+const labels = {
+  draft: "外部助手 · Antigravity",
+  discussion: "外部助手",
+  review_note: "外部助手 · Claude Code"
+};
 const products: Record<CliKind, string> = {
   draft: "潮水托起一颗星。🌙\r\n她把信折成船。\n  天色将明。  ",
   discussion: "她出城时，让钟声再响一次。\n<script>这里仅是手稿</script>  ",
@@ -70,6 +75,7 @@ async function checkText(dialog: Locator, kind: CliKind) {
   assert.ok((await document.textContent()) === products[kind], "收到的原文、换行或尾空格被改写");
   assert.equal(await document.locator("*").count(), 0);
   const readable = await dialog.innerText();
+  await dialog.getByRole("region", { name: "建议详情" }).getByText(labels[kind], { exact: true }).waitFor();
   assert.ok(readable.includes(question) && readable.includes(names[kind]));
   assert.ok(/工作稿 · 第\d+版/u.test(readable));
   assert.doesNotMatch(
@@ -81,11 +87,13 @@ async function checkText(dialog: Locator, kind: CliKind) {
 async function list(page: Page) {
   const dialog = await open(page);
   await button(page, "外部助手的建议").click();
-  await dialog.getByRole("button", { name: /外部助手起草/u }).waitFor();
+  await dialog.getByRole("button", { name: names.draft }).waitFor();
   return dialog;
 }
 async function show(dialog: Locator, kind: CliKind) {
-  await dialog.getByRole("button", { name: new RegExp(names[kind], "u") }).click();
+  const row = dialog.getByRole("button", { name: names[kind] });
+  await row.getByText(labels[kind], { exact: true }).waitFor();
+  await row.click();
   await checkText(dialog, kind);
 }
 async function checkRefresh(page: Page, dialog: Locator, detail: string) {
@@ -187,9 +195,12 @@ await checkBrowsers(async (context, peer, width) => {
     assert.ok(materials.length === 1 && materials[0]?.text === original);
     for (const kind of ["discussion", "review_note", "draft"] as const) {
       const operation_id = createUuidV7();
+      const executor = kind === "draft" ? "antigravity" : kind === "discussion" ? undefined : "claude_code";
       const record = CliContributionReceiptSchema.parse(
-        await send({ op: "submit", operation_id, basis_id, kind, text: products[kind] })
+        await send({ op: "submit", operation_id, basis_id, kind, text: products[kind], executor })
       );
+      assert.equal(record.executor, executor);
+      assert.deepEqual(await send({ op: "receipt", operation_id }), record);
       assert.equal(record.operation_id, operation_id);
       assert.equal(record.source, "external_cli");
       receipts.set(kind, record);
@@ -204,6 +215,18 @@ await checkBrowsers(async (context, peer, width) => {
   });
   await reenter(page);
   await page.goto(shelf);
+  for (const record of receipts.values()) {
+    const response = await request.get(results + "/" + record.contribution_id);
+    assert.equal(response.status(), 200);
+    const original = z
+      .object({ data: z.object({ executor: z.string().optional(), text: z.string() }) })
+      .parse(await response.json()).data;
+    assert.ok(
+      original.executor === record.executor && original.text === products[record.kind],
+      "交稿重登核对失败"
+    );
+  }
+  console.log("撤权并重登后，三类原件与 CLI 原号回执署名、全文一致", width);
   const draft = receipts.get("draft");
   assert.ok(draft);
   const detailPath = results + "/" + draft.contribution_id;
@@ -223,8 +246,8 @@ await checkBrowsers(async (context, peer, width) => {
   }
   await dialog.getByLabel("操作号（可选）").fill(draft.operation_id);
   await button(page, "查找").click();
-  await dialog.getByRole("button", { name: /外部助手起草/u }).waitFor();
-  assert.equal(await dialog.getByRole("button", { name: /外部审阅意见/u }).count(), 0);
+  await dialog.getByRole("button", { name: names.draft }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: names.review_note }).count(), 0);
   await show(dialog, "draft");
   assert.equal((await fixture.read()).git_ref, current.git_ref);
   assert.ok((await fixture.draft()).draft_content_temp === original);
@@ -270,7 +293,8 @@ await checkBrowsers(async (context, peer, width) => {
   await button(page, "外部助手的建议").click();
   await twinDialog.getByLabel("操作号（可选）").fill(draft.operation_id);
   await button(page, "查找").click();
-  await twinDialog.getByRole("button", { name: /外部助手的讨论建议/u }).click();
+  await twinDialog.getByRole("button", { name: names.discussion }).click();
+  await twinDialog.getByRole("region", { name: "建议详情" }).getByText("外部助手", { exact: true }).waitFor();
   await inspect(twinDialog).waitFor();
   assert.ok((await inspect(twinDialog).textContent()) === "先写城门外那声马嘶。");
   assert.ok(!(await page.locator("body").innerText()).includes(question));

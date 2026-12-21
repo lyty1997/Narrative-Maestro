@@ -93,7 +93,7 @@ export async function adoptedDraft(
   chapterId: string,
   id: string,
   context: RequestContext
-): Promise<string> {
+): Promise<Pick<CliContributionDetail, "text" | "executor">> {
   const { data } = await requestJson(detail, { input: { projectId, id }, context });
   if (
     data.kind !== "draft" ||
@@ -102,5 +102,5 @@ export async function adoptedDraft(
     data.contribution_id !== id
   )
     throw new Error("未取得上次采纳的候选稿");
-  return data.text;
+  return { text: data.text, executor: data.executor };
 }
