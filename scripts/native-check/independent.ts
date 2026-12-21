@@ -16,7 +16,7 @@ import type { loopback, Probe } from "./pair.ts";
 import { independentClient } from "./single.ts";
 import { example } from "./writing.ts";
 import { win, runChild } from "./process.ts";
-import { testVaultAvailable } from "./keyring.ts";
+import { checkWindowsHost, testVaultAvailable } from "./keyring.ts";
 
 export async function independentTrials(
   row: Registration,
@@ -46,6 +46,7 @@ export async function independentTrials(
   }
   assert.equal(server.count(), calls);
   if (!testVaultAvailable()) return;
+  checkWindowsHost(cwd);
   const c = await independentClient(exe, cwd);
   const { allowed, common } = example();
   let session = "",

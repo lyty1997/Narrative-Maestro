@@ -225,7 +225,7 @@ export async function independent(
       );
     if (e instanceof VaultUnavailable) {
       const notice = "本机系统安全存储不可用，凭据清理未核实。仅可显式使用 connect 前台模式。" + verify;
-      console.error(notice);
+      console.error(notice, e.message);
       return await done(interrupted, notice, 1);
     }
     const message = writing

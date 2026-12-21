@@ -6,6 +6,7 @@
 
 import { spawn } from "node:child_process";
 import { join } from "node:path";
+import { vaultStage } from "../native/windows-vault.ts";
 
 export const win = process.platform === "win32";
 const systemRoot = process.env["SystemRoot"];
@@ -78,7 +79,7 @@ export async function runChild(run: Run): Promise<string> {
     windowsHide: true,
     windowsVerbatimArguments: run.shell === "cmd.exe",
     stdio: ["pipe", "pipe", "pipe"],
-    timeout: 45000,
+    timeout: win && run.args?.[0] === "auth" ? 105000 : 45000,
     killSignal: "SIGKILL"
   });
   const output: Buffer[] = [];
@@ -148,6 +149,9 @@ export async function runChild(run: Run): Promise<string> {
       "入口未配置或安装内容与登记不符",
       "程序正在使用或权限不足",
       "本机系统安全存储不可用",
+      "系统存储运行超时",
+      "系统存储启动失败",
+      ...[null, 0, 21, 22, 23, 24, 25, 26, 27].map(vaultStage),
       "未能核实本机记录",
       "原委托已失效",
       "写入结果未知",

@@ -13,6 +13,7 @@ import { createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { invocation, InvalidInput, parseAction } from "../../scripts/native/invocation.ts";
 import { Delegation, clearRetired, LostSession } from "../../scripts/native/delegation.ts";
 import { reserve, refused, confirm } from "../../scripts/native/journal.ts";
+import { vaultEnvironment, vaultStage, loadVault, windowsVault } from "../../scripts/native/windows-vault.ts";
 import { VaultUnavailable, type Vault } from "../../scripts/native/vault.ts";
 import { EntryChanged } from "../../scripts/native/files.ts";
 import { targets } from "../../scripts/native/targets.ts";
@@ -307,4 +308,33 @@ it("同一提交的默认主助手和显式同名主助手共用原回执，异�
   });
   expect(request({ executor: "antigravity" })).toEqual({ op: "receipt", operation_id: item.operation_id });
   expect(request({ text: item.text + " " })).toEqual({ error_code: "request.idempotency_conflict" });
+});
+
+it("Windows 存储只给固定系统路径和必要的用户目录，启动对照不调用凭据入口", () => {
+  const fixture = {
+    USERPROFILE: "C:\\Users\\临时 作者",
+    LOCALAPPDATA: "C:\\Users\\临时 作者\\AppData\\Local",
+    TEMP: "C:\\Users\\临时 作者\\Temp"
+  };
+  const env = vaultEnvironment({
+    ...fixture,
+    NODE_ENV: "test",
+    PATH: "工作目录",
+    ComSpec: "外部程序",
+    PSModulePath: "个人模块",
+    OTHER: "另一个应用"
+  });
+  expect(env).toMatchObject({
+    ...fixture,
+    PATH: "C:\\Windows\\System32",
+    ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    PSModulePath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules",
+    ProgramData: "C:\\ProgramData"
+  });
+  expect(env).not.toHaveProperty("OTHER");
+  expect(loadVault.includes("[MaestroVault]::Run()")).toBe(false);
+  expect(windowsVault.startsWith(loadVault)).toBe(true);
+  expect(new Set([21, 22, 23, 24, 25, 26, 27].map(vaultStage)).size).toBe(7);
+  expect(vaultStage(290)).toBe("系统存储进程失败");
+  expect(vaultStage(null)).toBe("系统存储进程中断");
 });

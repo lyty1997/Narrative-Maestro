@@ -6,7 +6,7 @@
 
 import { spawnSync } from "node:child_process";
 import { CliPairCodeSchema } from "@narrative-maestro/shared";
-import { windowsVault } from "./windows-vault.ts";
+import { vaultEnvironment, vaultStage, windowsVault } from "./windows-vault.ts";
 
 // 隔离模式不加载工作目录、用户 Python 包或任意插件。不要在后台解锁、
 // 弹出登录提示或自动创建密钥环。只操作专属命名空间和精确的单个槽位。
@@ -70,15 +70,7 @@ function systemAdapter(): { file: string; cwd: string; args: string[]; env: Node
       file: cwd + "\\WindowsPowerShell\\v1.0\\powershell.exe",
       cwd,
       args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsVault],
-      env: {
-        NODE_ENV: "production",
-        SystemRoot: "C:\\Windows",
-        WINDIR: "C:\\Windows",
-        PATH: cwd,
-        TEMP: env["TEMP"],
-        TMP: env["TMP"],
-        USERPROFILE: env["USERPROFILE"]
-      }
+      env: vaultEnvironment(env)
     };
   }
   const address = env["DBUS_SESSION_BUS_ADDRESS"];
@@ -105,11 +97,18 @@ function exchange(action: "get" | "put" | "drop", slot: string, secret?: Buffer)
       stdio: ["pipe", "pipe", "ignore"],
       shell: false,
       windowsHide: true,
-      timeout: 15000,
+      timeout: process.platform === "win32" ? 40000 : 15000,
       killSignal: "SIGKILL",
       maxBuffer: 256
     });
-    if (result.error || result.status !== 0 || !Buffer.isBuffer(result.stdout)) throw new VaultUnavailable();
+    if (result.error) {
+      const err: NodeJS.ErrnoException = result.error;
+      throw new VaultUnavailable(err.code === "ETIMEDOUT" ? "系统存储运行超时" : "系统存储启动失败");
+    }
+    if (result.status !== 0 || !Buffer.isBuffer(result.stdout))
+      throw new VaultUnavailable(
+        process.platform === "win32" ? vaultStage(result.status) : "系统存储进程失败"
+      );
     return result.stdout;
   } finally {
     input.fill(0);
