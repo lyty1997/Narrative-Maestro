@@ -99,6 +99,6 @@
     "@narrative-maestro/shared": "workspace:*",
     "drizzle-orm": "^0.45.2",
     "next-auth": "^4.24.15",
-    "postgres": "^3.4.9"
+    "postgres": "^4.3.0"
   }
 }
