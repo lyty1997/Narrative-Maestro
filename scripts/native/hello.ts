@@ -9,19 +9,27 @@ import { z } from "zod";
 
 // Windows PowerShell 自带 WinRT 投影。请求仅取当前用户、当前申请的密钥，
 // 本人交互由 Windows 承担。取消、系统不可用或已有同名密钥均不能替换旧凭据。
+// .NET Framework 的固定系统程序集。避免在短挑战期限内让 Add-Type 为短名称查找候选文件。
+export const winrtAssembly =
+  "System.Runtime.WindowsRuntime, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089";
+export const loadProjection = `[void][System.Reflection.Assembly]::Load('${winrtAssembly}')`;
 const setup = String.raw`
 $ErrorActionPreference = "Stop"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
+${loadProjection}
 $manager = [Windows.Security.Credentials.KeyCredentialManager,Windows.Security.Credentials,ContentType=WindowsRuntime]
 $option = [Windows.Security.Credentials.KeyCredentialCreationOption,Windows.Security.Credentials,ContentType=WindowsRuntime]
 $resultType = [Windows.Security.Credentials.KeyCredentialRetrievalResult,Windows.Security.Credentials,ContentType=WindowsRuntime]
 $signedType = [Windows.Security.Credentials.KeyCredentialOperationResult,Windows.Security.Credentials,ContentType=WindowsRuntime]
 $crypto = [Windows.Security.Cryptography.CryptographicBuffer,Windows.Security.Cryptography,ContentType=WindowsRuntime]
-$async = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq "AsTask" -and $_.IsGenericMethod -and
-    $_.GetGenericArguments().Length -eq 1 -and $_.GetParameters().Length -eq 1 -and
-    $_.GetParameters()[0].ParameterType.Name -like "IAsyncOperation*"
-} | Select-Object -First 1
+$async = $null
+foreach ($method in [System.WindowsRuntimeSystemExtensions].GetMethods()) {
+    if ($method.Name -eq "AsTask" -and $method.IsGenericMethod -and
+        $method.GetGenericArguments().Length -eq 1 -and $method.GetParameters().Length -eq 1 -and
+        $method.GetParameters()[0].ParameterType.Name -like "IAsyncOperation*") {
+        $async = $method
+        break
+    }
+}
 if ($null -eq $async) { exit 1 }
 $name = [Console]::ReadLine()
 if ([string]::IsNullOrEmpty($name)) { exit 42 }

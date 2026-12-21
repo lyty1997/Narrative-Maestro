@@ -5,7 +5,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { helloProjectionChecks } from "../native/hello.ts";
+import { helloProjectionChecks, loadProjection, winrtAssembly } from "../native/hello.ts";
 
 type Program = ReturnType<typeof helloProjectionChecks>[number];
 
@@ -19,7 +19,7 @@ function measure({ exe, args, options }: Program, env: NodeJS.ProcessEnv, label:
         "[Console]::WriteLine('start')\n" +
           program
             .replace("$manager =", "[Console]::WriteLine('assembly')\n$manager =")
-            .replace("$async =", "[Console]::WriteLine('types')\n$async =")
+            .replace("$async = $null", "[Console]::WriteLine('types')\n$async = $null")
             .replace("$name =", "[Console]::WriteLine('bridge')\n$name =")
             .replace(
               "if ([string]::IsNullOrEmpty($name))",
@@ -64,15 +64,18 @@ export function checkHelloProjection(): boolean {
   const [create, sign] = helloProjectionChecks();
   if (!create || !sign) return false;
   const env: NodeJS.ProcessEnv = { ...create.options.env };
-  const prior = { ...env };
-  delete prior["PSModulePath"];
-  measure(create, prior, "默认模块目录");
-  const ready = measure(create, env, "系统模块目录");
+  const script = create.args.at(-1);
+  if (!script?.includes(loadProjection) || !sign.args.at(-1)?.includes(loadProjection)) return false;
+  // 仅替换程序集加载语句。保留相同的时限、脚本后半段和空输入。
+  for (const [name, label] of [
+    ["System.Runtime.WindowsRuntime", "Add-Type 短名"],
+    [winrtAssembly, "Add-Type 全名"]
+  ] as const) {
+    const control = script.replace(loadProjection, "Add-Type -AssemblyName '" + name + "'");
+    measure({ ...create, args: [...create.args.slice(0, -1), control] }, env, label);
+  }
+  const ready = measure(create, env, "完整名称直接加载");
   if (ready) return measure(sign, env, "签名脚本");
   measure(create, env, "分段核对", true);
-  const paths = { ...env };
-  for (const name of ["SystemDrive", "ProgramFiles", "ProgramData", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA"])
-    paths[name] = process.env[name];
-  measure(create, paths, "系统与用户目录对照", true);
   return false;
 }
