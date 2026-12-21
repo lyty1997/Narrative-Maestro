@@ -51,6 +51,7 @@ import {
   type CliAccessRecord
 } from "./cli-access.ts";
 import { createCatalogService, type CliCatalogService } from "./cli-catalog.ts";
+import { createRenewalService } from "./cli-renewal.ts";
 
 import { cliMain, createCliDirectorService, type CliDirectorService } from "./cli-director.ts";
 import type { DirectorMainTurnLeaseService } from "./director-main-turn-lease.ts";
@@ -62,6 +63,7 @@ export type CliStatusRecord = CliAccessRecord & {
 export interface CliService {
   readonly director: CliDirectorService;
   readonly pairing: ReturnType<typeof createPairService>;
+  readonly renewal: ReturnType<typeof createRenewalService>;
   endSession(source: CliSessionProof, operationId: string): Promise<IdempotentOutcome<{ ended: true }>>;
   sessionStatus(source: CliSessionProof): Promise<CliStatusRecord | { pendingUntil: Date }>;
   readonly history: CliHistoryService;
@@ -148,6 +150,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
   }
   return {
     pairing: createPairService(deps.withSystemTransaction),
+    renewal: createRenewalService(deps),
     catalog: createCatalogService(deps),
     director: createCliDirectorService(deps),
     history: createCliHistoryService(deps),

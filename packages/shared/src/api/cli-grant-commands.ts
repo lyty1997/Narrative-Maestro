@@ -7,7 +7,9 @@
 import { z } from "zod";
 import { DELEGATED_GRANT_OPERATIONS } from "../idempotency.ts";
 import { CliOperationIdSchema } from "./cli.ts";
-import { UuidSchema } from "./common.ts";
+import { IsoDateSchema, UuidSchema } from "./common.ts";
+import { CliBindingSchema } from "./cli-session.ts";
+import { PostgresTextSchema } from "./postgres.ts";
 
 export const CLI_GRANT_ACTIVITY_PATH = "/api/v1/cli-grant-activity";
 
@@ -51,9 +53,35 @@ export const CliBase64UrlSchema = z
         return false;
     }
   });
-export const CliRenewConfirmPayloadSchema = z.strictObject({
+// 仅设备通道消费这些帧。没有给助手的 CliCommandSchema 增加操作或字段。
+export const CliRenewStatusPayloadSchema = z.strictObject({ for_renewal: z.literal(true) });
+const active = { grant_id: Id, expires_at: IsoDateSchema, binding: CliBindingSchema };
+export const CliRenewActiveSchema = z.discriminatedUnion("scope", [
+  z.strictObject({ scope: z.literal("catalog"), ...active }),
+  z.strictObject({ scope: z.literal("project"), title: PostgresTextSchema, ...active })
+]);
+export type CliRenewActive = z.infer<typeof CliRenewActiveSchema>;
+export const CliRenewStatusSchema = z.union([
+  CliRenewActiveSchema,
+  z.strictObject({ state: z.literal("pending"), pending_until: IsoDateSchema })
+]);
+export type CliRenewStatus = z.infer<typeof CliRenewStatusSchema>;
+export const CliRenewChallengePayloadSchema = z.strictObject({
   operation_id: CliOperationIdSchema,
-  grant_id: Id,
+  grant_id: Id
+});
+export type CliRenewChallengePayload = z.infer<typeof CliRenewChallengePayloadSchema>;
+export const CliRenewChallengeSchema = z.strictObject({
+  challenge_id: Id,
+  challenge: CliBase64UrlSchema.length(43),
+  expires_at: IsoDateSchema,
+  grant_expires_at: IsoDateSchema
+});
+export type CliRenewChallenge = z.infer<typeof CliRenewChallengeSchema>;
+export const CliRenewConfirmPayloadSchema = CliRenewChallengePayloadSchema.extend({
   challenge_id: Id,
   signature: CliBase64UrlSchema
 });
+export type CliRenewConfirmPayload = z.infer<typeof CliRenewConfirmPayloadSchema>;
+export const CliRenewResultSchema = z.strictObject({ updated: z.literal(true), expires_at: IsoDateSchema });
+export type CliRenewResult = z.infer<typeof CliRenewResultSchema>;

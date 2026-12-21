@@ -12,10 +12,9 @@ import type { Action, Result } from "../maestro/results.ts";
 import { lines } from "../maestro/input.ts";
 import { targets } from "./targets.ts";
 import { addComputer } from "./wizard.ts";
-import { begin, logout, runAction, verifyExecutor, type Session } from "./session.ts";
+import { begin, logout, runAction, verifyExecutor, single, type Session } from "./session.ts";
 import { checkScope } from "./scope.ts";
 import { EntryChanged, requireCurrent } from "./files.ts";
-import { connectSsh } from "./ssh.ts";
 import { clearRetired, Delegation, LostSession } from "./delegation.ts";
 import { reserve, confirm, refused } from "./journal.ts";
 import { VaultUnavailable } from "./vault.ts";
@@ -26,17 +25,6 @@ const interrupted: FailureResult = { error_code: "system.dependency_unavailable"
 const denied: FailureResult = { error_code: "cli.grant_invalid" };
 const verify = "请在原网页核对。不要重新配对或重新提交来确认原操作。";
 const localOnly = "本机已退出，写作机是否收回尚未确认。" + verify;
-
-async function single<T>(session: Session, send: (channel: Session) => Promise<T>): Promise<T> {
-  session.signal.throwIfAborted();
-  if (session.registration.entry.target?.kind !== "ssh") return send(session);
-  const ssh = connectSsh(session.registration, session.signal, () => undefined);
-  try {
-    return await send({ ...session, ssh });
-  } finally {
-    await ssh.close();
-  }
-}
 
 async function login(registration: Registration, signal: AbortSignal) {
   const ref = new Delegation(registration, createUuidV7());

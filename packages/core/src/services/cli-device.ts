@@ -62,19 +62,21 @@ export function transfer<T>(input: string | Buffer, schema: z.ZodType<T>): Trans
   return { raw, data: uniqueObject(raw, schema), sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
+export function helloPublicKey(key: string) {
+  const bytes = Buffer.from(key, "base64url");
+  const publicKey = createPublicKey({ key: bytes, type: "spki", format: "der" });
+  if (
+    publicKey.asymmetricKeyType !== "rsa" ||
+    (publicKey.asymmetricKeyDetails?.modulusLength ?? 0) < 2048 ||
+    publicKey.export({ type: "spki", format: "der" }).toString("base64url") !== key
+  )
+    throw new Error("本人公钥格式无效");
+  return publicKey;
+}
 export function deviceRequest(input: string | Buffer): Transfer<DeviceRequest> {
   const record = transfer(input, DeviceRequestSchema);
   const { hello_public_key: key } = record.data;
-  if (key) {
-    const bytes = Buffer.from(key, "base64url");
-    const publicKey = createPublicKey({ key: bytes, type: "spki", format: "der" });
-    if (
-      publicKey.asymmetricKeyType !== "rsa" ||
-      (publicKey.asymmetricKeyDetails?.modulusLength ?? 0) < 2048 ||
-      publicKey.export({ type: "spki", format: "der" }).toString("base64url") !== key
-    )
-      throw new Error("本人公钥格式无效");
-  }
+  if (key) helloPublicKey(key);
   return record;
 }
 export function deviceAnswer(

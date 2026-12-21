@@ -36,7 +36,15 @@ export async function rejectChanges(row: Registration, cwd: string, run: RunScen
     { ...submit, assistant },
     { ...submit, entry_id: row.entry.entry_id },
     { ...submit, source: "external_cli" },
-    { op: "renew.confirm" },
+    { op: "renew.challenge", grant_id: createUuidV7(), operation_id: createUuidV7() },
+    {
+      op: "renew.confirm",
+      grant_id: createUuidV7(),
+      operation_id: createUuidV7(),
+      challenge_id: createUuidV7(),
+      signature: "AQ"
+    },
+    { ...status, for_renewal: true },
     { op: "pair.begin" },
     { op: "auth.logout" },
     { ...status, device_id: createUuidV7() },

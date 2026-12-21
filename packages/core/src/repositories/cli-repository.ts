@@ -7,6 +7,7 @@
 import type { CliBinding, CliExecutor, CliGrantState, CliKind, CliMaterial } from "@narrative-maestro/shared";
 import type { ConversationMessageRecord } from "../domain/records.ts";
 import type { CliIdentityReader, CliSessionProof, CliEndPrincipal } from "./cli-pair.ts";
+import type { CliRenewalRepository } from "./cli-renewal.ts";
 export type { CliIdentityReader };
 import type { PageQuery, Page } from "../context.ts";
 
@@ -182,6 +183,7 @@ export interface CliDirectorRepository {
   ): Promise<CliAnswerRecord>;
 }
 export interface CliRepository {
+  readonly renewal: CliRenewalRepository;
   endPair(source: CliSessionProof, grant: CliEndPrincipal): Promise<boolean>;
   readonly director: CliDirectorRepository;
   readonly history: CliHistoryRepository;

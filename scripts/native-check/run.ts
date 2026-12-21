@@ -35,6 +35,7 @@ import {
   releaseFiles
 } from "../native/package.ts";
 import { runChild, system, win, type Shell } from "./process.ts";
+import { checkHelloProjection } from "../native/hello.ts";
 import { independentTrials } from "./independent.ts";
 import { loopback } from "./pair.ts";
 import { writing } from "./writing.ts";
@@ -121,6 +122,10 @@ async function rejected(dir: string) {
 
 async function check(): Promise<void> {
   console.log("原生系统", version(), release(), machine(), process.platform, process.arch);
+  if (win) {
+    assert.ok(checkHelloProjection(), "未能加载 Windows 本人确认接口或缺少输入时未停止");
+    console.log("Windows Hello 类型加载和空输入退出通过，未创建凭据，未验证本人");
+  }
   mkdirSync(home);
   mkdirSync(cwd);
   // 当前目录和 PATH 的同名文件都无法代替登记入口，工作区内也没有 Node 或 pnpm。

@@ -97,6 +97,17 @@ it("单次帧保留原文，规范化公开编号，拒绝多帧、覆盖字段�
   ).toEqual({ session_id, command: { ...command, executor: "antigravity" } });
   expect(await run("context", id, false)).toEqual({ session_id, command: { op: "context" } });
   expect(await run("auth logout", id, false)).toMatchObject({ session_id, command: { op: "auth.logout" } });
+  for (const cmd of ["renew challenge", "renew confirm", "auth renew"]) {
+    await expect(run(cmd, id, false)).rejects.toBeInstanceOf(InvalidInput);
+  }
+  const status = { op: "status", session_id: id };
+  expect(await run("auth status", JSON.stringify(status))).toEqual({
+    session_id: id,
+    command: { op: "status" }
+  });
+  await expect(run("auth status", JSON.stringify({ ...status, for_renewal: true }))).rejects.toBeInstanceOf(
+    InvalidInput
+  );
   for (const raw of [
     "",
     id,

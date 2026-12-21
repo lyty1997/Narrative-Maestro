@@ -2786,6 +2786,7 @@ M1 API 相关任务完成时必须满足：
 
 - 网页 `POST /api/v1/cli-grant-activity` 的严格请求体二选一。书内为 `{scope:"project",project_id:UUID,grant_id:UUID}`，书目页为 `{scope:"catalog",grant_id:UUID}`。每次只对页面已知的一份授权报告，书目页有多份时分别发送。校验原登录、作者、种类和原授权归属，客户端不得传时间、正文或登录标识。旧标签页发来的操作不能续新授权。空对象和混合字段返回 400。CLI 不开放此入口。
 - 成功为 200 `{updated:boolean}`，无匹配有效授权或无法再延长为 false，不披露其他人的授权。原键重放读取原结果，查询列表才代表现状。服务端在锁后复核并计时，不接受过期后补报。
+- **#543、#544 本人确认前的最小状态（2026-12-21 已确认）。** Windows 提醒程序经已登记的设备通道以 v2 `status` 和严格的 `payload: {"for_renewal":true}` 查询原委托。只接受该委托的证明，不接受设备或授权编号。已生效时仅返回 `{scope,grant_id,expires_at,binding}`，单书另含 `title` 供本人核对。待确认仍只回 `{state:"pending",pending_until}`，失权沿用 401。该查询不续期，不读取书目列表、材料、历史或正文。CLI 助手输入、原 `status {}`、本机回环和旧协议均不增加字段。本人确认仍需原授权编号、挑战和签名。
 - Windows 原生提醒程序仅经已登记设备的专用通道调用 `renew.challenge {session_id,grant_id,operation_id}`。只在剩余时间大于 0 且不超过 300 秒、仍可延长时签发。返回 `{challenge_id,challenge,expires_at,grant_expires_at}`，一次性随机挑战 32 字节，最长 120 秒，不超过当前授权截止。重复申请同号不刷新有效期。
 - `renew.confirm {session_id,grant_id,operation_id,challenge_id,signature}` 复用挑战的操作号。挑战与签名均为无填充 base64url。写作机使用登记的本人验证公钥，按[安全 §2.1](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)核验后返回 `{updated:true,expires_at}`。同号同参只回原结果，过期撤权后仍拒绝。拒绝签名、非本人入口或提前请求用 403 `cli.scope_denied`，证明失效或已收权用 401，截止点已变先刷新，不得沿用旧挑战。此操作不能扩大范围。
 - 列表与 `status.expires_at` 取若无后续操作时的截止点。空闲用 `expired`，人工收回、交接或移除用 `revoked`，原登录结束用 `session_ended`。已收结果仍可由本人网页查看。

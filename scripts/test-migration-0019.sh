@@ -819,6 +819,38 @@ expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_disable_device($disabled
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_disable_device($disabled_args,true)")" "t" "0047 允许移除预登记"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_clear_device($disabled_args)")" "t" "0047 清理"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_disabled_device($disabled_args,true)")" "t" "0047 核对禁用"
+echo "▶ #543 续期组件的受限权限与有历史时的回退保护"
+link_migrations 48 48
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+renew_down="$TEST_ROOT/packages/core/migrations/0048_cli_renewal.down.sql"
+privileges="$(psql_db "$TEST_DB" -tAX -v app="$TEST_APP_ROLE" -v sys="$TEST_SYSTEM_ROLE" <<'SQL'
+SELECT has_table_privilege(:'app','cli_renewal_challenges','SELECT,INSERT,UPDATE,DELETE'),
+       has_table_privilege(:'sys','cli_renewal_challenges','SELECT,INSERT,UPDATE,DELETE'),
+       has_function_privilege(:'app','cli_renewal_target(uuid,uuid,text,text,boolean)','EXECUTE'),
+       has_function_privilege(:'app','cli_renewal_status(uuid,uuid,text,text)','EXECUTE'),
+       has_function_privilege(:'app','cli_renewal_challenge(uuid,uuid,text,text,uuid,uuid,uuid,bytea)','EXECUTE'),
+       has_function_privilege(:'app','cli_consume_renewal(uuid,uuid,text,text,uuid,uuid,uuid,bytea)','EXECUTE'),
+       has_function_privilege(:'sys','cli_consume_renewal(uuid,uuid,text,text,uuid,uuid,uuid,bytea)','EXECUTE'),
+       has_column_privilege(:'app','cli_grants','expires_at','UPDATE'),
+       has_column_privilege(:'app','cli_catalog_grants','expires_at','UPDATE');
+SQL
+)"
+expect_equal "$privileges" "f|f|f|t|t|t|f|f|f" "0048 挑战数据、确认入口和普通角色"
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO cli_renewal_challenges(session_id,operation_id,grant_id,scope,expected_expires_at,challenge,created_at,expires_at)
+  SELECT pair_session_id,'00000000-0000-7000-8000-000000000543',id,'project',expires_at,
+    decode(repeat('00',32),'hex'),created_at,created_at+interval '1 minute'
+  FROM cli_grants WHERE pair_session_id IS NOT NULL;
+SQL
+if output="$(psql_db "$TEST_DB" < "$renew_down" 2>&1)"; then
+  echo "✗ 挑战历史存在时不得丢弃操作号" >&2
+  exit 1
+fi
+grep -Fq 'cannot discard renewal history' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_renewal_challenges")" "1" "0048 回退失败保留防重记录"
+psql_db "$TEST_DB" <<< "DELETE FROM cli_renewal_challenges WHERE operation_id='00000000-0000-7000-8000-000000000543'"
+psql_db "$TEST_DB" < "$renew_down"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regclass('cli_renewal_challenges') IS NULL AND to_regprocedure('cli_renewal_status(uuid,uuid,text,text)') IS NULL")" "t" "0048 关闭续期入口"
 psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0047_cli_remove_device.down.sql"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_disable_device(uuid,text,boolean)') IS NULL AND to_regprocedure('cli_disabled_device(uuid,text,boolean)') IS NULL AND to_regprocedure('cli_clear_device(uuid,text)') IS NULL")" "t" "0047 回退关闭管理函数"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_activate_device($disabled_args,'新名称',NULL)")" "f" "0047 回退不恢复原设备"
@@ -833,4 +865,4 @@ expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessi
 psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0044_cli_transport.down.sql"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_connected_device(text,uuid)') IS NULL")" "t" "0044 回退关闭核对"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE disabled_at IS NOT NULL")" "2" "0044 回退不重启两台已禁用设备"
-echo "✓ 旧库升级、回退保护及 0020–0047 升级通过"
+echo "✓ 旧库升级、回退保护及 0020–0048 升级通过"

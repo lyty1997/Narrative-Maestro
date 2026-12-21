@@ -12,13 +12,20 @@ import {
   CliBeginPayloadSchema,
   CliPairPendingSchema,
   CliGrantEndResultSchema,
+  CliRenewStatusSchema,
+  CliRenewChallengeSchema,
+  CliRenewResultSchema,
+  CliRenewChallengePayloadSchema,
+  CliRenewConfirmPayloadSchema,
+  type CliRenewChallengePayload,
+  type CliRenewConfirmPayload,
   type CliReceipt
 } from "@narrative-maestro/shared";
 import { checkReceipt, expectedReceipt, type ExpectedReceipt } from "../maestro/receipts.ts";
 import { checkScope, type Approved } from "./scope.ts";
 import { meta, readResult, type Action, type Result } from "../maestro/results.ts";
 import { sendFrame, readResponse, type FailureResult } from "../maestro/transport.ts";
-import type { SshConnection } from "./ssh.ts";
+import { connectSsh, type SshConnection } from "./ssh.ts";
 import { requireCurrent } from "./files.ts";
 import { digest, type Registration } from "./package.ts";
 
@@ -31,9 +38,20 @@ export interface Session {
 }
 const limit = CLI_FRAME_BYTES;
 
+export async function single<T>(session: Session, send: (channel: Session) => Promise<T>): Promise<T> {
+  session.signal.throwIfAborted();
+  if (session.registration.entry.target?.kind !== "ssh") return send(session);
+  const ssh = connectSsh(session.registration, session.signal, () => undefined);
+  try {
+    return await send({ ...session, ssh });
+  } finally {
+    await ssh.close();
+  }
+}
+
 async function request<T>(
   session: Session,
-  op: "pair.begin" | "auth.logout" | Action["op"],
+  op: "pair.begin" | "auth.logout" | "renew.challenge" | "renew.confirm" | Action["op"],
   payload: unknown,
   success: 200 | 201,
   schema: z.ZodType<T>
@@ -48,7 +66,10 @@ async function request<T>(
     return { error_code: "request.body_too_large" };
   const target = registration.entry.target;
   if (!target || (target.kind === "ssh") !== !!ssh) throw new Error("已登记的传输不可用");
-  const max = op === "status" || op === "pair.begin" ? 65536 : limit;
+  const max =
+    op === "status" || op === "pair.begin" || op === "renew.challenge" || op === "renew.confirm"
+      ? 65536
+      : limit;
   const result = ssh
     ? readResponse(await ssh.exchange(body), schema, { limit: max })
     : await sendFrame({ body, port: target.port, signal, success, limit: max }, schema);
@@ -95,6 +116,28 @@ export async function logout(session: Session, operation_id: string) {
     z.strictObject({ data: CliGrantEndResultSchema, meta })
   );
   return "error_code" in response ? response : response.data;
+}
+
+// 只供 Windows 本人提醒使用。没有公开到命令行，不得经本机回环转送。
+export function renewalFrames(session: Session) {
+  if (!session.ssh || session.registration.entry.target?.kind !== "ssh")
+    throw new Error("本人确认需要已登记设备");
+  async function send<T>(
+    op: "status" | "renew.challenge" | "renew.confirm",
+    payload: unknown,
+    data: z.ZodType<T>
+  ) {
+    session.signal.throwIfAborted();
+    const response = await request(session, op, payload, 200, z.strictObject({ data, meta }));
+    return "error_code" in response ? response : response.data;
+  }
+  return {
+    status: () => send("status", { for_renewal: true }, CliRenewStatusSchema),
+    challenge: (input: CliRenewChallengePayload) =>
+      send("renew.challenge", CliRenewChallengePayloadSchema.parse(input), CliRenewChallengeSchema),
+    confirm: (input: CliRenewConfirmPayload) =>
+      send("renew.confirm", CliRenewConfirmPayloadSchema.parse(input), CliRenewResultSchema)
+  };
 }
 
 export async function runAction(session: Session, command: Action): Promise<Result> {

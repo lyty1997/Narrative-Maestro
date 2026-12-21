@@ -16,6 +16,9 @@ import {
   CliCommandSchema,
   CliBeginPayloadSchema,
   CliGrantEndPayloadSchema,
+  CliRenewStatusPayloadSchema,
+  CliRenewChallengePayloadSchema,
+  CliRenewConfirmPayloadSchema,
   CliPairCodeSchema,
   CliSessionStatusSchema,
   type CliCommand
@@ -191,6 +194,21 @@ export async function handleCliFrame(
     const end = CliGrantEndPayloadSchema.safeParse(payload);
     if (!end.success) invalid();
     const result = await service.endSession(source, end.data.operation_id);
+    return result.replayed
+      ? replayResponse(c, result.responseBody, result.responseStatus)
+      : ok(c, result.result);
+  }
+  if (op === "status" && identity && CliRenewStatusPayloadSchema.safeParse(payload).success)
+    return ok(c, await service.renewal.status(source));
+  if (op === "renew.challenge") {
+    const ask = CliRenewChallengePayloadSchema.safeParse(payload);
+    if (!ask.success) invalid();
+    return ok(c, await service.renewal.challenge(source, ask.data));
+  }
+  if (op === "renew.confirm") {
+    const confirmation = CliRenewConfirmPayloadSchema.safeParse(payload);
+    if (!confirmation.success) invalid();
+    const result = await service.renewal.confirm(source, confirmation.data);
     return result.replayed
       ? replayResponse(c, result.responseBody, result.responseStatus)
       : ok(c, result.result);

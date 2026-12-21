@@ -47,6 +47,7 @@ import {
 } from "./cli-common.ts";
 import type { CliEndPrincipal, CliSessionProof } from "../cli-pair.ts";
 import { PgCliCatalogRepository } from "./cli-catalog.ts";
+import { PgCliRenewalRepository } from "./cli-renewal.ts";
 
 const Target = z.strictObject({
   revision: z.int().positive(),
@@ -128,11 +129,13 @@ function mapGrant(row: {
   };
 }
 export class PgCliRepository implements CliRepository {
+  readonly renewal: PgCliRenewalRepository;
   readonly catalog: PgCliCatalogRepository;
   readonly director: PgCliDirectorRepository;
   readonly history: PgCliHistoryRepository;
   constructor(private readonly tx: DbTransaction) {
     this.catalog = new PgCliCatalogRepository(tx);
+    this.renewal = new PgCliRenewalRepository(tx);
     this.director = new PgCliDirectorRepository(tx);
     this.history = new PgCliHistoryRepository(tx);
   }
