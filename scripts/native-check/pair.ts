@@ -8,17 +8,43 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import { z } from "zod";
-import { CliBeginPayloadSchema, CliPairCodeSchema, createUuidV7 } from "@narrative-maestro/shared";
+import {
+  CliBeginPayloadSchema,
+  CliCommandSchema,
+  CliPairCodeSchema,
+  createUuidV7,
+  type CliAssistant
+} from "@narrative-maestro/shared";
+import type { Action } from "../maestro/results.ts";
 import { clean, runChild, type Shell } from "./process.ts";
 import type { Registration } from "../native/package.ts";
 
 const frame = z.strictObject({
   v: z.literal(2),
-  op: z.enum(["status", "pair.begin"]),
+  op: z.string(),
   session_id: z.uuidv7(),
   proof: CliPairCodeSchema,
-  payload: z.unknown()
+  payload: z.record(z.string(), z.unknown())
 });
+interface Binding {
+  session_id: string;
+  mode: "foreground";
+  assistant: CliAssistant;
+  device_name: string;
+}
+export type Trial = (
+  command: Action,
+  binding: Binding
+) =>
+  { data: unknown; status?: number; page?: unknown } | { error_code: string; status: number } | "disconnect";
+export interface Scenario {
+  readonly row: Registration;
+  readonly cwd: string;
+  readonly input: string;
+  readonly human?: boolean;
+  readonly status?: number;
+  readonly handle: Trial;
+}
 async function parse(req: IncomingMessage) {
   if (
     req.method !== "POST" ||
@@ -42,14 +68,15 @@ export async function loopback() {
   let calls = 0;
   let rejected = false;
   let delay: (() => Promise<void>) | undefined;
+  let trial: Trial | undefined;
   const server = createServer((req, res) => {
     void parse(req)
       .then(async (row) => {
         if (!entry) throw new Error("未登记");
         const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
-        const reply = (status: number, data: unknown) => {
+        const reply = (status: number, data: unknown, page?: unknown) => {
           res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-          res.end(JSON.stringify({ data, meta }));
+          res.end(JSON.stringify({ data, meta, page }));
         };
         if (row.op === "pair.begin") {
           const begin = CliBeginPayloadSchema.parse(row.payload);
@@ -78,8 +105,29 @@ export async function loopback() {
           reply(201, { session_id: row.session_id, pair_code: calculated, pending_until: current.until });
           return;
         }
-        z.strictObject({}).parse(row.payload);
         if (row.session_id !== current?.id || row.proof !== current.proof) throw new Error("委托不符");
+        if (trial) {
+          if ("op" in row.payload) throw new Error("重复动作");
+          const action = CliCommandSchema.parse({ op: row.op, ...row.payload });
+          if (action.op === "exit") throw new Error("不允许向服务端发送本机退出指令");
+          const value = trial(action, {
+            session_id: current.id,
+            mode: "foreground",
+            assistant: entry.assistant,
+            device_name: "本机"
+          });
+          if (value === "disconnect") {
+            res.destroy();
+            return;
+          }
+          if ("error_code" in value) {
+            res.writeHead(value.status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+            res.end(JSON.stringify({ error_code: value.error_code, ...meta }));
+          } else reply(value.status ?? 200, value.data, value.page);
+          return;
+        }
+        if (row.op !== "status") throw new Error("本次只核对状态");
+        z.strictObject({}).parse(row.payload);
         if (current.pending) {
           current.pending = false;
           if (delay) {
@@ -121,6 +169,24 @@ export async function loopback() {
   return {
     port,
     count: () => calls,
+    run: async ({ row, cwd, input, human, status = 0, handle }: Scenario) => {
+      entry = row.entry;
+      current = undefined;
+      trial = handle;
+      try {
+        const output = await runChild({
+          cwd,
+          exe: row.path,
+          args: human ? ["connect"] : ["connect", "--jsonl"],
+          input,
+          status
+        });
+        confirmPair(current, output, rejected);
+        return output;
+      } finally {
+        trial = undefined;
+      }
+    },
     async changeBeforeResponse(row: Registration, cwd: string, change: () => Promise<void>) {
       entry = row.entry;
       delay = change;
@@ -157,8 +223,7 @@ export async function loopback() {
           NODE_OPTIONS: "--require=not-installed"
         }
       });
-      if (!current || rejected || output.includes(current.proof) || !output.includes(current.code))
-        throw new Error("公开码或委托校验失败");
+      confirmPair(current, output, rejected);
       assert.equal(calls - before, 3);
       if (jsonl) {
         const lines = output.trimEnd().split(/\r?\n/u);
@@ -184,4 +249,13 @@ export async function loopback() {
       );
     }
   };
+}
+
+function confirmPair<T extends { code: string; proof: string }>(
+  current: T | undefined,
+  output: string,
+  rejected: boolean
+): asserts current is T {
+  if (!current || rejected || output.includes(current.proof) || !output.includes(current.code))
+    throw new Error("公开码或委托校验失败");
 }

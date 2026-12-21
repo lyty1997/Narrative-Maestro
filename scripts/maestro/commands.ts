@@ -5,44 +5,20 @@
  */
 
 import {
-  CliContributionRequestSchema,
-  CliDirectorChatSchema,
-  CliDirectorReplySchema,
+  CliCommandSchema as Command,
+  type CliCommand,
+  type CliAssistant,
   CLI_TEXT_LIMIT,
-  CliOperationIdSchema,
   CliKindSchema,
-  CliProjectSearchSchema,
-  UuidSchema,
   createUuidV7
 } from "@narrative-maestro/shared";
-import { z } from "zod";
 import type { FailureResult } from "./transport.ts";
 import { MAX_LINE_BYTES, type InputLine } from "./input.ts";
 
-const paging = {
-  limit: z.int().positive().optional(),
-  cursor: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{1,2048}$/u)
-    .optional()
-};
-const Command = z.union([
-  z.strictObject({ op: z.literal("director.history"), ...paging }),
-  CliDirectorChatSchema.extend({ op: z.literal("director.chat"), operation_id: CliOperationIdSchema }),
-  CliDirectorReplySchema.extend({
-    op: z.literal("director.reply"),
-    operation_id: CliOperationIdSchema,
-    turn_id: UuidSchema.toLowerCase()
-  }),
-  z.strictObject({ op: z.literal("project.list"), ...paging }),
-  z.strictObject({ op: z.literal("project.search"), q: CliProjectSearchSchema, ...paging }),
-  z.strictObject({ op: z.literal("project.show"), project_id: UuidSchema.toLowerCase() }),
-  z.strictObject({ op: z.enum(["status", "context", "exit"]) }),
-  z.strictObject({ op: z.literal("receipt"), operation_id: CliOperationIdSchema }),
-  CliContributionRequestSchema.extend({ op: z.literal("submit"), operation_id: CliOperationIdSchema })
-]);
-export type Command = z.infer<typeof Command>;
+export type Command = CliCommand;
 export interface Foreground {
+  readonly assistant?: CliAssistant;
+  readonly confirmReply?: boolean;
   readonly print: (text: string) => Promise<void>;
   basisId?: string;
   older?: string;
@@ -57,26 +33,32 @@ const labels = new Map([
 ]);
 
 // 多行模式只收正文。未确认就退出或输入结束，一律不发送。溢出后继续丢弃本段，防止正文被误解成工具指令。
-async function paragraph(
+async function contentInput(
+  inline: string | undefined,
   stream: AsyncIterator<InputLine>,
-  human: Foreground
+  human: Foreground,
+  rejected?: FailureResult
 ): Promise<string | FailureResult> {
+  if (inline?.trim()) return rejected ?? inline;
+  // 段首即使被拒绝，已粘贴的后续各行也仍是正文，必须读到显式结束处。
   await human.print(
-    "请粘贴正文。另起一行输入 /交回 完成，输入 /取消 放弃。正文里若要写这两行，请在开头多加一个 /。"
+    rejected
+      ? "这次无法交回，已粘贴的正文不会发送。请另起一行输入 /取消 结束本段。"
+      : "请粘贴正文。另起一行输入 /交回 完成，输入 /取消 放弃。正文里若要写这两行，请在开头多加一个 /。"
   );
   const lines: string[] = [];
   let size = 0;
-  let issue: FailureResult | undefined;
+  let issue = rejected;
   for (;;) {
     const row = await stream.next();
-    if (row.done) return invalid;
+    if (row.done) return rejected ?? invalid;
     if (typeof row.value !== "string") {
       issue ??= row.value === null ? large : invalid;
       continue;
     }
     // 仅移除指令行和正文结束处的回车，原文内部的 CRLF 保持不变。
     const control = row.value.replace(/\r$/u, "");
-    if (control === "/取消") return invalid;
+    if (control === "/取消") return rejected ?? invalid;
     if (control === "/交回") return issue ?? lines.join("\n").replace(/\r$/u, "");
     if (issue) continue;
     const text = /^\/{2,}(交回|取消)$/u.test(control) ? row.value.slice(1) : row.value;
@@ -109,13 +91,26 @@ async function humanCommand(
   if (turn) {
     if (!human.basisId || !human.dialog) {
       await human.print("请在网页允许外部助手参与 Director 对话，再输入 status 核对。");
-      return { error_code: "cli.scope_denied" };
+      const denied: FailureResult = { error_code: "cli.scope_denied" };
+      await contentInput(turn[2], stream, human, denied);
+      return denied;
     }
     const answering = turn[1] === "reply";
-    if ((answering && !human.dialog.pending) || (!answering && human.dialog.pending))
-      return { error_code: answering ? "director.turn_superseded" : "director.turn_in_progress" };
-    const content = turn[2] ?? (await paragraph(stream, human));
+    const rejection: FailureResult | undefined =
+      (answering && !human.dialog.pending) || (!answering && human.dialog.pending)
+        ? { error_code: answering ? "director.turn_superseded" : "director.turn_in_progress" }
+        : undefined;
+    const content = await contentInput(turn[2], stream, human, rejection);
     if (typeof content !== "string") return content;
+    let delegated = false;
+    if (answering && human.assistant === "codex" && human.confirmReply) {
+      await human.print(
+        "核对本轮回答。主助手本人作答输入 1，已核实隔离和交接的 Codex 子代理作答输入 2，其他输入取消。"
+      );
+      const choice = await stream.next();
+      if (choice.done || typeof choice.value !== "string" || !/^[12]\r?$/u.test(choice.value)) return invalid;
+      delegated = choice.value.startsWith("2");
+    }
     return (
       Command.safeParse({
         operation_id: createUuidV7(),
@@ -123,7 +118,11 @@ async function humanCommand(
         expected_revision: human.dialog.revision,
         content,
         ...(answering
-          ? { op: "director.reply", turn_id: human.dialog.pending, executor: "codex" }
+          ? {
+              op: "director.reply",
+              turn_id: human.dialog.pending,
+              executor: delegated ? "codex_subagent" : (human.assistant ?? "codex")
+            }
           : { op: "director.chat", client_message_id: createUuidV7() })
       }).data ?? invalid
     );
@@ -134,12 +133,12 @@ async function humanCommand(
   if (!match) return Command.safeParse({ op: text.trim() }).data ?? invalid;
   const name = match[1] ?? "";
   const kind = CliKindSchema.safeParse(labels.get(name) ?? name);
-  if (!kind.success) return invalid;
-  if (!human.basisId) {
-    await human.print("请先输入 status 核对作品和授权范围。");
+  if (!kind.success || !human.basisId) {
+    if (!human.basisId) await human.print("请先输入 status 核对作品和授权范围。");
+    await contentInput(match[2], stream, human, invalid);
     return invalid;
   }
-  const body = match[2] ?? (await paragraph(stream, human));
+  const body = await contentInput(match[2], stream, human);
   if (typeof body !== "string") return body;
   return (
     Command.safeParse({

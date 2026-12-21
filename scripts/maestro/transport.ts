@@ -6,31 +6,8 @@
 
 import { request } from "node:http";
 import { z } from "zod";
-import {
-  CliAccessSchema,
-  CliHistorySchema,
-  type CliHistory,
-  CliChatReceiptSchema,
-  CliReplyReceiptSchema,
-  CliReceiptSchema,
-  type CliReceipt,
-  type CliTurnReceipt,
-  CliProjectSchema,
-  type CliAccess,
-  type CliProject,
-  CliContextSchema,
-  type CliContext,
-  CliContributionReceiptSchema,
-  CliOperationIdSchema,
-  type CliContributionReceipt,
-  type CliContributionRequest,
-  ERROR_HTTP_STATUS,
-  ErrorCodeSchema,
-  UuidSchema,
-  type ErrorCode
-} from "@narrative-maestro/shared";
-
-import type { Command } from "./commands.ts";
+import { ERROR_HTTP_STATUS, ErrorCodeSchema, UuidSchema, type ErrorCode } from "@narrative-maestro/shared";
+import { readResult, type Action, type Result } from "./results.ts";
 const Failure = z.object({ error_code: ErrorCodeSchema, request_id: UuidSchema, trace_id: UuidSchema });
 export interface CliConnection {
   readonly port: number;
@@ -42,142 +19,6 @@ export interface FailureResult {
   readonly error_code: ErrorCode;
 }
 
-export function status(connection: CliConnection): Promise<CliAccess | FailureResult> {
-  return exchange(connection, "status", CliAccessSchema);
-}
-export function context(connection: CliConnection): Promise<CliContext | FailureResult> {
-  return exchange(connection, "context", CliContextSchema);
-}
-export async function receipt(connection: CliConnection, id: string): Promise<CliReceipt | FailureResult> {
-  const operationId = CliOperationIdSchema.parse(id);
-  const data = await exchange(connection, `receipts/${operationId}`, CliReceiptSchema);
-  if (!("error_code" in data) && data.operation_id !== operationId) throw new Error("回执与操作号不符");
-  return data;
-}
-export async function sendTurn(
-  connection: CliConnection,
-  command: Extract<Command, { op: "director.reply" | "director.chat" }>
-): Promise<CliTurnReceipt | FailureResult> {
-  const { operation_id, basis_id, content, expected_revision } = command;
-  const shared = { basis_id, content, expected_revision };
-  const result =
-    command.op === "director.chat"
-      ? await exchange(connection, "director/turns", CliChatReceiptSchema, {
-          body: JSON.stringify({ ...shared, client_message_id: command.client_message_id }),
-          key: "cli.director.chat:" + operation_id,
-          success: 201
-        })
-      : await exchange(connection, `director/turns/${command.turn_id}/reply`, CliReplyReceiptSchema, {
-          body: JSON.stringify({ ...shared, executor: command.executor }),
-          key: "cli.director.reply:" + operation_id,
-          success: 201
-        });
-  if ("error_code" in result) return result;
-  if (
-    result.operation_id !== operation_id ||
-    result.basis_id !== basis_id ||
-    (command.op === "director.chat"
-      ? result.operation !== "cli.director.chat" ||
-        result.conversation_revision !== expected_revision ||
-        result.client_message_id !== command.client_message_id ||
-        result.content !== content
-      : result.operation !== "cli.director.reply" ||
-        result.conversation_revision !== expected_revision + 2 ||
-        result.turn_id !== command.turn_id ||
-        result.executor !== command.executor)
-  )
-    throw new Error("回执与本轮对话不符");
-  return result;
-}
-export async function submit(
-  connection: CliConnection,
-  operationId: string,
-  input: CliContributionRequest
-): Promise<CliContributionReceipt | FailureResult> {
-  const data = await exchange(connection, "contributions", CliContributionReceiptSchema, {
-    key: "cli.contribution.create:" + operationId,
-    body: JSON.stringify(input),
-    success: 201
-  });
-  if (
-    !("error_code" in data) &&
-    (data.operation_id !== operationId ||
-      data.basis_id !== input.basis_id ||
-      data.kind !== input.kind ||
-      data.executor !== input.executor)
-  )
-    throw new Error("回执与本次交稿不符");
-  return data;
-}
-const meta = z.strictObject({ request_id: UuidSchema, trace_id: UuidSchema });
-const cursor = z
-  .string()
-  .regex(/^[A-Za-z0-9_-]{1,2048}$/u)
-  .nullable();
-const bookPage = z.strictObject({
-  data: z.array(CliProjectSchema).max(50),
-  page: z.strictObject({ cursor, next_cursor: cursor, limit: z.int().min(1).max(50), has_more: z.boolean() }),
-  meta
-});
-const historyPage = z.strictObject({
-  data: CliHistorySchema,
-  page: bookPage.shape.page.extend({ limit: z.int().min(1).max(100) }),
-  meta
-});
-export type HistoryPage = CliHistory & { next_cursor: string | null };
-export async function history(
-  connection: CliConnection,
-  query: Extract<Command, { op: "director.history" }>
-): Promise<HistoryPage | FailureResult> {
-  const parameters = new URLSearchParams();
-  if (query.limit !== undefined) parameters.set("limit", String(query.limit));
-  if (query.cursor) parameters.set("cursor", query.cursor);
-  const result = await requestBody(connection, `director/history?${parameters.toString()}`, historyPage);
-  if ("error_code" in result) return result;
-  const { data, page } = result;
-  const count = data.messages.length / 2;
-  if (
-    page.cursor !== (query.cursor ?? null) ||
-    page.limit !== Math.min(100, query.limit ?? 20) ||
-    count > page.limit ||
-    page.has_more !== (page.next_cursor !== null) ||
-    (page.has_more && (page.next_cursor === page.cursor || count !== page.limit))
-  )
-    throw new Error("历史分页不匹配");
-  return { ...data, next_cursor: page.next_cursor };
-}
-export interface ProjectPage {
-  items: CliProject[];
-  next_cursor: string | null;
-}
-export async function projects(
-  connection: CliConnection,
-  query: { q?: string; limit?: number | undefined; cursor?: string | undefined }
-): Promise<ProjectPage | FailureResult> {
-  const parameters = new URLSearchParams();
-  if (query.q !== undefined) parameters.set("q", query.q);
-  if (query.limit !== undefined) parameters.set("limit", String(query.limit));
-  if (query.cursor) parameters.set("cursor", query.cursor);
-  const result = await requestBody(connection, `projects?${parameters.toString()}`, bookPage);
-  if ("error_code" in result) return result;
-  const { data, page } = result;
-  if (
-    page.cursor !== (query.cursor ?? null) ||
-    page.limit !== Math.min(50, query.limit ?? 20) ||
-    data.length > page.limit ||
-    page.has_more !== (page.next_cursor !== null) ||
-    (page.has_more && (page.next_cursor === page.cursor || data.length !== page.limit)) ||
-    new Set(data.map((p) => p.project_id)).size !== data.length ||
-    (query.q !== undefined && data.some((p) => !p.title.includes(query.q ?? "")))
-  )
-    throw new Error("书目返回不匹配");
-  return { items: data, next_cursor: page.next_cursor };
-}
-export async function project(connection: CliConnection, id: string): Promise<CliProject | FailureResult> {
-  const result = await exchange(connection, `projects/${UuidSchema.parse(id)}`, CliProjectSchema);
-  if (!("error_code" in result) && result.project_id !== id) throw new Error("书名与所选作品不符");
-  return result;
-}
 type Path =
   | `director/history?${string}`
   | "director/turns"
@@ -206,15 +47,58 @@ export function sendFrame<T>(frame: Frame, schema: z.ZodType<T>): Promise<T | Fa
   if (Buffer.byteLength(frame.body) > 4 * 1024 * 1024) throw new Error("单帧超过上限");
   return requestBody(frame, "session", schema);
 }
-async function exchange<T>(
-  connection: CliConnection,
-  path: Path,
-  schema: z.ZodType<T>,
-  write?: Write
-): Promise<T | FailureResult> {
-  const result = await requestBody(connection, path, z.strictObject({ data: schema, meta }), write);
-  return "error_code" in result ? result : result.data;
+// 只有原仓库命令可以选择旧路径。原生客户端只提交完整的 v2 帧。
+export function sendLegacy(connection: CliConnection, command: Action): Promise<Result> {
+  const get = (path: Path, write?: Write) =>
+    readResult(command, 1, (schema) => requestBody(connection, path, schema, write));
+  switch (command.op) {
+    case "status":
+    case "context":
+      return get(command.op);
+    case "project.show":
+      return get(`projects/${command.project_id}`);
+    case "receipt":
+      return get(`receipts/${command.operation_id}`);
+    case "project.search":
+    case "project.list":
+    case "director.history": {
+      const parameters = new URLSearchParams();
+      if (command.op === "project.search") parameters.set("q", command.q);
+      if (command.limit !== undefined) parameters.set("limit", String(command.limit));
+      if (command.cursor) parameters.set("cursor", command.cursor);
+      return get(
+        command.op === "director.history"
+          ? `director/history?${parameters.toString()}`
+          : `projects?${parameters.toString()}`
+      );
+    }
+    case "director.chat":
+    case "director.reply": {
+      const { basis_id, content, expected_revision, operation_id } = command;
+      const shared = { basis_id, content, expected_revision };
+      return command.op === "director.chat"
+        ? get("director/turns", {
+            body: JSON.stringify({ ...shared, client_message_id: command.client_message_id }),
+            key: "cli.director.chat:" + operation_id,
+            success: 201
+          })
+        : get(`director/turns/${command.turn_id}/reply`, {
+            body: JSON.stringify({ ...shared, executor: command.executor }),
+            key: "cli.director.reply:" + operation_id,
+            success: 201
+          });
+    }
+    case "submit": {
+      const { operation_id, basis_id, kind, text, executor } = command;
+      return get("contributions", {
+        body: JSON.stringify({ basis_id, kind, text, executor }),
+        key: "cli.contribution.create:" + operation_id,
+        success: 201
+      });
+    }
+  }
 }
+
 async function requestBody<T>(
   connection: CliConnection | Frame,
   path: Path | "session",

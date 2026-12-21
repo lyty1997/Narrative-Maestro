@@ -1,0 +1,146 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：按固定登记封装 v2 帧，核对原操作与授权，未知结果只准查原号。
+ */
+
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { cliExecutorMatches, CliBeginPayloadSchema, CliPairPendingSchema } from "@narrative-maestro/shared";
+import { checkReceipt, expectedReceipt, type ExpectedReceipt } from "../maestro/receipts.ts";
+import { checkScope, type Approved } from "./scope.ts";
+import { meta, readResult, type Action, type Result } from "../maestro/results.ts";
+import { sendFrame, type FailureResult } from "../maestro/transport.ts";
+import { requireCurrent } from "./files.ts";
+import { digest, type Registration } from "./package.ts";
+
+export interface Session {
+  readonly registration: Registration;
+  readonly port: number;
+  readonly signal: AbortSignal;
+  readonly session_id: string;
+  readonly secret: Buffer;
+}
+const limit = 4 * 1024 * 1024;
+
+async function request<T>(
+  session: Session,
+  op: "pair.begin" | Action["op"],
+  payload: unknown,
+  success: 200 | 201,
+  schema: z.ZodType<T>
+): Promise<T | FailureResult> {
+  const { registration, session_id, port, signal, secret } = session;
+  requireCurrent(registration);
+  const body = JSON.stringify({ v: 2, op, session_id, proof: secret.toString("base64url"), payload });
+  if (
+    Buffer.byteLength(body) > limit ||
+    (op !== "submit" && Buffer.byteLength(JSON.stringify(payload)) > 32768)
+  )
+    return { error_code: "request.body_too_large" };
+  const result = await sendFrame(
+    { body, port, signal, success, limit: op === "status" || op === "pair.begin" ? 65536 : limit },
+    schema
+  );
+  requireCurrent(registration);
+  return result;
+}
+
+export async function begin(session: Session) {
+  const { entry } = session.registration;
+  const pair_code = createHash("sha256")
+    .update("nm-pair-v2", "ascii")
+    .update(session.secret)
+    .digest("base64url");
+  const payload = CliBeginPayloadSchema.parse({
+    assistant: entry.assistant,
+    entry_id: entry.entry_id,
+    mode: "foreground",
+    pair_code
+  });
+  const response = await request(
+    session,
+    "pair.begin",
+    payload,
+    201,
+    z.strictObject({ data: CliPairPendingSchema, meta })
+  );
+  if ("error_code" in response) return response;
+  const pair = response.data;
+  if (
+    pair.pair_code !== pair_code ||
+    pair.session_id !== session.session_id ||
+    Date.parse(pair.pending_until) <= Date.now()
+  )
+    throw new Error("配对确认无效");
+  return pair;
+}
+
+export class CommandDeclined extends Error {}
+
+export function actions(session: Session, pendingUntil: string) {
+  const { assistant } = session.registration.entry;
+  // 仅保留本次前台的回执摘要，不能因下一条来自主助手就改写先前子代理的声明。
+  const received = new Map<string, string>();
+  let active: Approved | undefined;
+  let uncertain: ExpectedReceipt | undefined;
+  return async (input: Action): Promise<Result> => {
+    if (uncertain && (input.op !== "receipt" || input.operation_id !== uncertain.operation_id))
+      return { error_code: "request.idempotency_in_progress" };
+    const command =
+      input.op === "submit" && input.executor === undefined ? { ...input, executor: assistant } : input;
+    if (
+      (command.op === "submit" || command.op === "director.reply") &&
+      !cliExecutorMatches(assistant, command.op, command.executor)
+    )
+      return { error_code: "request.validation_failed" };
+    if (active?.scope === "project" && "basis_id" in command && command.basis_id !== active.basis_id)
+      return { error_code: "cli.basis_changed" };
+    const { op, ...payload } = command;
+    const write = op === "submit" || op === "director.chat" || op === "director.reply";
+    const result = await readResult(command, 2, (schema) =>
+      request(session, op, payload, write ? 201 : 200, schema)
+    );
+    if ("error_code" in result) {
+      if (result.error_code === "request.validation_failed")
+        throw new CommandDeclined("写作机不接受新版命令");
+      if (
+        write &&
+        (result.error_code === "system.dependency_unavailable" ||
+          result.error_code === "request.idempotency_in_progress")
+      )
+        uncertain = expectedReceipt(command);
+      return result;
+    }
+    if ("state" in result && result.state === "pending") {
+      if (active !== undefined || result.pending_until !== pendingUntil) throw new Error("申请不符");
+      return result;
+    }
+    if (active) checkScope(active, result);
+    if ("binding" in result) {
+      const { binding } = result;
+      if (
+        binding.session_id !== session.session_id ||
+        binding.assistant !== assistant ||
+        binding.mode !== "foreground"
+      )
+        throw new Error("委托不符");
+      active = result;
+    } else if ("operation_id" in result) {
+      if (uncertain) checkReceipt(uncertain, result);
+      if (
+        "contribution_id" in result
+          ? !cliExecutorMatches(assistant, "submit", result.executor)
+          : result.operation === "cli.director.reply" &&
+            !cliExecutorMatches(assistant, "director.reply", result.executor)
+      )
+        throw new Error("原操作署名不符");
+      const checksum = digest(JSON.stringify(result));
+      const original = received.get(result.operation_id);
+      if (original && original !== checksum) throw new Error("原回执已更改");
+      received.set(result.operation_id, checksum);
+      uncertain = undefined;
+    }
+    return result;
+  };
+}

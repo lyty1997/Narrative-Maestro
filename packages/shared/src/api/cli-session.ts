@@ -34,3 +34,4 @@ export const CliSessionStatusSchema = z.union([
   CliAccessSchema.options[0].safeExtend(bound),
   CliAccessSchema.options[1].extend(bound)
 ]);
+export type CliSessionStatus = z.infer<typeof CliSessionStatusSchema>;

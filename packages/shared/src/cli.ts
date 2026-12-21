@@ -17,6 +17,19 @@ export const CliExecutorSchema = z.enum([
   "external_agent"
 ]);
 export type CliExecutor = z.infer<typeof CliExecutorSchema>;
+export type CliAssistant = Exclude<CliExecutor, "codex_subagent">;
+
+// 只约束逐条声明。实际的隔离、交接和复核由发起本轮委派的 Codex 主助手负责。
+export function cliExecutorMatches(
+  assistant: CliAssistant,
+  op: "submit" | "director.reply",
+  executor: CliExecutor | undefined
+): boolean {
+  return (
+    executor === assistant ||
+    (op === "director.reply" && assistant === "codex" && executor === "codex_subagent")
+  );
+}
 const executorLabels: Readonly<Record<CliExecutor, string>> = {
   codex: "外部助手 · Codex",
   codex_subagent: "外部助手 · Codex 子代理",

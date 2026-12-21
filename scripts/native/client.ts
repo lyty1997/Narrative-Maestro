@@ -7,7 +7,7 @@
 import { cliExecutorLabel } from "@narrative-maestro/shared";
 import { installed } from "./files.ts";
 import { foreground } from "./foreground.ts";
-import { versionNumber } from "./package.ts";
+import { versionNumber, type Registration } from "./package.ts";
 
 declare const __MAESTRO_VERSION__: string;
 const version = versionNumber.parse(__MAESTRO_VERSION__);
@@ -32,8 +32,14 @@ async function main(args: string[]): Promise<number> {
     console.log("程序位置", process.execPath);
     console.log("官方 Skill 及宿主工具登记未核实。");
   }
-  const current = installed(process.execPath);
-  if (current.package.version !== version) throw new Error("登记版本不符");
+  let current: Registration;
+  try {
+    current = installed(process.execPath);
+    if (current.package.version !== version) throw new Error("登记版本不符");
+  } catch {
+    console.error("入口未配置或安装内容与登记不符，请核对本机安装。");
+    return 2;
+  }
   const { entry } = current;
   if (diagnose) {
     console.log("已登记入口", cliExecutorLabel(entry.assistant));
@@ -45,7 +51,7 @@ async function main(args: string[]): Promise<number> {
       console.error(
         "请在安装程序中指定本机写作机。连接另一台电脑，请先在写作机“设置 → 外部助手 → 添加电脑”核对准备步骤。"
       );
-    return diagnose ? 0 : 1;
+    return diagnose ? 0 : 2;
   }
   console.error("仅授权必要内容，助手宿主可能保留记录或将输入发送给模型。");
   return foreground(current, option === "--jsonl");
@@ -53,6 +59,6 @@ async function main(args: string[]): Promise<number> {
 try {
   process.exitCode = await main(process.argv.slice(2));
 } catch {
-  console.error("入口未配置或安装内容与登记不符，请核对本机安装。");
+  console.error("前台运行中断，请在网页核对原操作。");
   process.exitCode = 1;
 }

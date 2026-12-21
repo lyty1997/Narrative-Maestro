@@ -27,6 +27,8 @@ import { fileHash, readRegistration } from "../native/files.ts";
 import { client, notice, receipt, setup, installPath, manifest } from "../native/package.ts";
 import { runChild, system, win, type Shell } from "./process.ts";
 import { loopback } from "./pair.ts";
+import { writing } from "./writing.ts";
+import { failures, rejectChanges } from "./failures.ts";
 
 const temp = mkdtempSync(join(tmpdir(), "nm-native-"));
 const home = join(temp, "临时 用户");
@@ -128,7 +130,7 @@ async function check(): Promise<void> {
     writeFileSync(config, "我的设置");
     for (const shell of shells) {
       await offline(first, shell);
-      await runChild({ cwd, exe: row.path, shell, args: ["connect"], status: 1 });
+      await runChild({ cwd, exe: row.path, shell, args: ["connect"], status: 2 });
     }
     for (const args of [
       ["--api", "http://127.0.0.1:" + String(server.port)],
@@ -139,6 +141,17 @@ async function check(): Promise<void> {
     }
     await program(a, ["2", root, "1", String(server.port), "YES"]);
     const configured = current(first);
+    const registration = join(root, receipt);
+    const original = readFileSync(registration, "utf8");
+    try {
+      const changed = original.replace('"codex"', '"claude_code"');
+      assert.ok(changed !== original);
+      writeFileSync(registration, changed);
+      for (const op of ["doctor", "connect"])
+        await runChild({ cwd, exe: configured.path, args: [op], status: 2 });
+    } finally {
+      writeFileSync(registration, original);
+    }
     assert.ok(configured.entry.entry_id !== row.entry.entry_id);
     await program(a, ["1", root, "YES"]);
     assert.deepEqual(current(first).entry, configured.entry);
@@ -174,6 +187,16 @@ async function check(): Promise<void> {
     await server.changeBeforeResponse(current(second), cwd, async () => {
       await program(b, ["2", root, "1", String(server.port), "YES"]);
     });
+    const seen = new Set<string>();
+    for (const choice of ["1", "2", "3", "4"]) {
+      if (choice !== "1") await program(b, ["2", root, choice, String(server.port), "YES"]);
+      const selected = current(second);
+      assert.ok(!seen.has(selected.entry.entry_id));
+      seen.add(selected.entry.entry_id);
+      await writing(selected, cwd, server.run);
+      await rejectChanges(selected, cwd, server.run);
+      if (selected.entry.assistant === "codex") await failures(selected, cwd, server.run);
+    }
     const changed = join(dirname(upgraded.path), notice);
     appendFileSync(changed, "\n个人注释");
     await program(b, ["3", root, "YES"]);

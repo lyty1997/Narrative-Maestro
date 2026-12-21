@@ -20,6 +20,71 @@ import { takeWriting } from "../../scripts/e2e/cli-writing.ts";
 import { commands, type Foreground } from "../../scripts/maestro/commands.ts";
 import { lines } from "../../scripts/maestro/input.ts";
 
+it.each(["director reply", "director reply  ", "director chat", "submit 未知", "submit discussion   "])(
+  "拒绝或取消 %s 后跳过整个段落，输入的命令字样不能独立执行",
+  async (intro) => {
+    const input = Readable.from([
+      Buffer.from([intro, "submit discussion 只是正文", "context", "//交回", "/取消", "status"].join("\r\n"))
+    ]);
+    const results = [];
+    for await (const row of commands(lines(input), {
+      basisId: createUuidV7(),
+      print: () => Promise.resolve()
+    }))
+      results.push(row);
+    expect(results).toEqual([
+      { error_code: intro.startsWith("director") ? "cli.scope_denied" : "request.validation_failed" },
+      { op: "status" }
+    ]);
+  }
+);
+
+it("原生 Codex 交互按原轮确认隔离交回，下一轮与取消均不沿用", async () => {
+  const input = Readable.from([
+    Buffer.from(
+      "director reply\r\n子代理  \r\n/交回\r\n2\r\ndirector reply 主助手  \r\n1\r\ndirector reply 取消\r\n0\r\nexit\r\n"
+    )
+  ]);
+  const human: Foreground = {
+    assistant: "codex",
+    confirmReply: true,
+    print: () => Promise.resolve(),
+    basisId: createUuidV7(),
+    dialog: { revision: 0, pending: createUuidV7() }
+  };
+  const results = [];
+  for await (const row of commands(lines(input), human)) {
+    results.push(row);
+    human.dialog = { revision: 2, pending: createUuidV7() };
+  }
+  expect(results).toMatchObject([
+    { op: "director.reply", expected_revision: 0, executor: "codex_subagent", content: "子代理  " },
+    { op: "director.reply", expected_revision: 2, executor: "codex", content: "主助手  " },
+    { error_code: "request.validation_failed" },
+    { op: "exit" }
+  ]);
+});
+
+it("其他助手与旧仓库终端不读取 Codex 交接确认行", async () => {
+  const results = [];
+  for (const owner of [{ assistant: "claude_code" as const, confirmReply: true }, {}]) {
+    const input = Readable.from([Buffer.from("director reply 正文\nstatus\n")]);
+    for await (const row of commands(lines(input), {
+      ...owner,
+      print: () => Promise.resolve(),
+      basisId: createUuidV7(),
+      dialog: { revision: 0, pending: createUuidV7() }
+    }))
+      results.push(row);
+  }
+  expect(results).toMatchObject([
+    { executor: "claude_code" },
+    { op: "status" },
+    { executor: "codex" },
+    { op: "status" }
+  ]);
+});
+
 it("只为显式指定的 CLI 终端演练传输入，选项有误和重定向时不得改跑固定场景", () => {
   expect(interactiveCli(["cli-m1"], false, false)).toBe(false);
   expect(interactiveCli(["m1", "--interactive"], true, true)).toBe(false);
