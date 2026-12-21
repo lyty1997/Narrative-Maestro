@@ -14,6 +14,7 @@ import {
   createUuidV7 as uuid,
   CliGrantSchema,
   CliChatReceiptSchema,
+  PendingQuestionSchema,
   CliContributionReceiptSchema
 } from "@narrative-maestro/shared";
 import { openCliFixture } from "./cli-fixture.ts";
@@ -165,29 +166,53 @@ it.runIf(process.platform === "linux" && !!release)(
             .safeParse(context).success
         ).toBe(true);
         const turn = { session_id, basis_id, expected_revision: 0 };
+        const prompt = "  另一种结尾？\r\n保留海浪声。  ";
         const chat = CliChatReceiptSchema.parse(
           await c.run("director chat", {
             op: "director.chat",
             ...turn,
             operation_id: uuid(),
-            content: "另一种结尾？",
+            content: prompt,
             client_message_id: uuid()
           })
         );
         const text = "微光。🌊  \r\n\r\n回到起点。\\n  ";
         await c.restart();
+        // 另一次启动只从原委托恢复待答问题，不能依赖发问进程的回执来组装回答。
+        const state = z
+          .object({ pending_turn_id: z.uuid(), conversation_revision: z.number(), basis_id: z.uuid() })
+          .parse(await c.status(session_id));
+        const { pending_turn } = z
+          .object({ pending_turn: PendingQuestionSchema })
+          .parse(await c.run("director history", { op: "director.history", session_id }));
+        expect(
+          state.pending_turn_id === chat.turn_id &&
+            pending_turn.turn_id === state.pending_turn_id &&
+            pending_turn.expected_revision === state.conversation_revision &&
+            pending_turn.basis_id === state.basis_id &&
+            pending_turn.content === prompt.trim() &&
+            chat.content === pending_turn.content
+        ).toBe(true);
         await c.run("director reply", {
           op: "director.reply",
-          ...turn,
+          session_id,
+          basis_id: pending_turn.basis_id,
+          expected_revision: pending_turn.expected_revision,
           operation_id: uuid(),
-          turn_id: chat.turn_id,
+          turn_id: pending_turn.turn_id,
           executor: "antigravity",
           content: text
         });
         const history = await c.run("director history", { op: "director.history", session_id });
         expect(
           z
-            .object({ messages: z.tuple([z.unknown(), z.object({ content: z.literal(text) })]) })
+            .object({
+              pending_turn: z.null(),
+              messages: z.tuple([
+                z.object({ content: z.literal(prompt.trim()) }),
+                z.object({ content: z.literal(text) })
+              ])
+            })
             .safeParse(history).success
         ).toBe(true);
         const operation_id = uuid();
@@ -218,7 +243,15 @@ it.runIf(process.platform === "linux" && !!release)(
           expect(added.kind === kind && added.project_id === a.project).toBe(true);
         }
         const index = readFileSync(join(home, ".maestro-sessions", "checks"));
-        for (const hidden of [text, p.pair_code, catalog.pair_code, a.token, question, "另一种结尾？"])
+        for (const hidden of [
+          text,
+          p.pair_code,
+          catalog.pair_code,
+          a.token,
+          question,
+          "另一种结尾？",
+          prompt.trim()
+        ])
           expect(index.includes(hidden)).toBe(false);
         expect(await c.logout(session_id)).toEqual({ ended: true });
         await c.error("receipt", receipt, "cli.grant_invalid");

@@ -162,6 +162,18 @@ it("只装客户端的登记没有技能归属，遇到手动复制的同名文�
   expect(skillState(home, old)).toBe("conflict");
   expect(await change(old, undefined)).toBeUndefined();
 });
+it("接话指引分清授权状态的待答编号和历史中的原问题", () => {
+  const { row } = temp();
+  const lines = officialSkill(row).toString().split("\n");
+  const entry = (name: string) => lines.find((line) => line.startsWith(`| ${name} |`)) ?? "";
+  for (const field of ["director_chat", "pending_turn_id", "conversation_revision", "basis_id"])
+    expect(entry("auth status")).toContain(field);
+  const history = entry("director history");
+  expect(history).not.toContain("pending_turn_id");
+  for (const field of ["turn_id", "expected_revision", "basis_id", "content"])
+    expect(history).toContain(`pending_turn.${field}`);
+  expect(entry("director reply")).toContain(row.entry.assistant);
+});
 it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中文原稿", () => {
   const { row } = temp();
   const id = uuid(),
