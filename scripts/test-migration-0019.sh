@@ -788,6 +788,23 @@ device_args="'00000000-0000-7000-8000-000000000531','SHA256:'||repeat('A',43),'�
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_device_state($device_args)")" "pending" "0045 只读核对"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_activate_device($device_args)")" "t" "0045 本人同意后激活"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_device_state($device_args)")" "connected" "0045 状态更新"
+echo "▶ #533 退出只收回原委托，身份发现和作者写入分属两个角色"
+psql_db "$TEST_DB" <<< "UPDATE cli_pair_sessions SET ended_at=clock_timestamp() WHERE bound_at IS NOT NULL"
+link_migrations 46 46
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+privileges="$(psql_db "$TEST_DB" -tAX -v app="$TEST_APP_ROLE" -v sys="$TEST_SYSTEM_ROLE" <<'SQL'
+SELECT has_function_privilege(:'app','cli_end_principal(uuid,uuid,text,text,uuid)','EXECUTE'),
+       has_function_privilege(:'sys','cli_end_principal(uuid,uuid,text,text,uuid)','EXECUTE'),
+       has_function_privilege(:'app','cli_end_pair(uuid,uuid,text,text,uuid,uuid)','EXECUTE'),
+       has_function_privilege(:'sys','cli_end_pair(uuid,uuid,text,text,uuid,uuid)','EXECUTE'),
+       has_table_privilege(:'app','cli_pair_sessions','UPDATE');
+SQL
+)"
+expect_equal "$privileges" "f|t|t|f|f" "0046 身份和结束操作权限"
+psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0046_cli_logout.down.sql"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_end_principal(uuid,uuid,text,text,uuid)') IS NULL AND to_regprocedure('cli_end_pair(uuid,uuid,text,text,uuid,uuid)') IS NULL")" "t" "0046 关闭两个退出入口"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessions WHERE ended_at IS NOT NULL")" "1" "0046 回退不恢复委托"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0046 不改已交原件"
 psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0045_cli_device_enrollment.down.sql"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_activate_device(uuid,text,text,text)') IS NULL AND to_regprocedure('cli_device_state(uuid,text,text,text)') IS NULL")" "t" "0045 回退关闭入口"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE display_name='临时设备'")" "1" "0045 保留新增设备"
@@ -795,4 +812,4 @@ expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessi
 psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0044_cli_transport.down.sql"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_connected_device(text,uuid)') IS NULL")" "t" "0044 回退关闭核对"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE disabled_at IS NOT NULL")" "1" "0044 回退不重启设备"
-echo "✓ 旧库升级、回退保护及 0020–0045 升级通过"
+echo "✓ 旧库升级、回退保护及 0020–0046 升级通过"

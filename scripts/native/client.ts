@@ -8,6 +8,7 @@ import { cliExecutorLabel } from "@narrative-maestro/shared";
 import { dirname } from "node:path";
 import { connectionFiles, sshProgram } from "./ssh.ts";
 import { installed, inspect } from "./files.ts";
+import { independent } from "./independent.ts";
 import { foreground } from "./foreground.ts";
 import { versionNumber, type Registration } from "./package.ts";
 
@@ -22,13 +23,8 @@ async function main(args: string[]): Promise<number> {
     return 0;
   }
   const diagnose = op === "doctor" && args.length === 1;
-  if (
-    !diagnose &&
-    !(op === "connect" && (args.length === 1 || (args.length === 2 && option === "--jsonl")))
-  ) {
-    console.error("请使用 --version、doctor 或 connect [--jsonl]。");
-    return 2;
-  }
+  const connected = op === "connect" && (args.length === 1 || (args.length === 2 && option === "--jsonl"));
+  const jsonl = args.at(-1) === "--jsonl";
   if (diagnose) {
     console.log(name);
     console.log("程序位置", process.execPath);
@@ -39,9 +35,11 @@ async function main(args: string[]): Promise<number> {
     current = installed(process.execPath);
     if (current.package.version !== version) throw new Error("登记版本不符");
   } catch {
+    if (jsonl && !connected) console.log(JSON.stringify({ error_code: "cli.grant_invalid" }));
     console.error("入口未配置或安装内容与登记不符，请核对本机安装。");
     return 2;
   }
+  if (!diagnose && !connected) return independent(current, jsonl ? args.slice(0, -1) : args, jsonl);
   const { entry } = current;
   if (diagnose) {
     console.log("已登记入口", cliExecutorLabel(entry.assistant));
@@ -69,6 +67,6 @@ async function main(args: string[]): Promise<number> {
 try {
   process.exitCode = await main(process.argv.slice(2));
 } catch {
-  console.error("前台运行中断，请在网页核对原操作。");
+  console.error("运行中断，请在网页核对原操作。");
   process.exitCode = 1;
 }

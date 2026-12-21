@@ -169,6 +169,35 @@ linux("预登记只能在同一公钥和连接按序核对激活，确认与重�
     await close();
   }
 });
+
+linux("独立结束只允许原设备和原入口回查同一回执，停用设备后立即拒绝", async () => {
+  const { open, close, q, registered, record } = await testSite();
+  try {
+    const a = await f.author();
+    const once = async (frame: object) => {
+      const c = open();
+      const response = await c.send(frame);
+      await c.closed;
+      return response;
+    };
+    const done = q.frame("auth.logout", { operation_id: createUuidV7() });
+    const invalid = { error_code: "cli.grant_invalid" };
+    expect(await once(q.begin)).toHaveProperty("data");
+    expect(await once(done)).toMatchObject(invalid);
+    expect((await f.web(a, a.grants, q.grant, grantKey())).status).toBe(201);
+    record.entries = [{ entryId: createUuidV7(), assistant: q.registration.assistant }];
+    expect(await once(done)).toMatchObject(invalid);
+    record.entries = registered.entries;
+    expect(await once(q.frame("status"))).toHaveProperty("data");
+    expect(await once(done)).toMatchObject({ data: { ended: true } });
+    expect(await once(done)).toMatchObject({ data: { ended: true } });
+    expect(await once(q.frame("context"))).toMatchObject(invalid);
+    await f.admin`UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=${registered.deviceId}`;
+    expect(await once(done)).toMatchObject(invalid);
+  } finally {
+    await close();
+  }
+});
 linux("专用传输账号不能直接发送管理员状态请求，也不能借已登记的公钥请求管理", async () => {
   const { open, close } = await testSite();
   try {

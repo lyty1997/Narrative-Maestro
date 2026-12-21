@@ -4,6 +4,7 @@
  * 文件摘要：预览后独占更新登记，新目录通过自检才切换，清理时按清单保留用户改动。
  */
 
+import { clearRetired } from "./delegation.ts";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -121,7 +122,7 @@ function selfCheck(row: Registration): void {
 }
 
 // 独占创建成功后写入仍可能因配额失败。只撤销原文件、且内容仍是本次写入的前缀。
-function stageFile(path: string, bytes: Buffer, mode: number): void {
+export function stageFile(path: string, bytes: Buffer, mode: number): void {
   const fd = openSync(path, "wx", mode);
   const initial = fstatSync(fd);
   try {
@@ -200,6 +201,13 @@ export function apply(job: Plan, source: string): void {
     if (!unchanged(job)) throw new Error("登记已变化");
     if (next) install(job, next, source);
     else if (prior) unlinkSync(join(root, receipt));
+    if (prior && JSON.stringify(prior.entry) !== JSON.stringify(next?.entry)) {
+      try {
+        clearRetired(prior, true);
+      } catch {
+        console.error("原委托的系统凭据清理未核实。请在网页收回原授权，并检查系统安全存储。");
+      }
+    }
     if (prior && prior.path !== next?.path) removeVersion(prior);
   } finally {
     if (sameFile(info, inspect(lock))) unlinkSync(lock);

@@ -57,6 +57,7 @@ const cliService: NonNullable<AppDeps["cliService"]> = {
     begin: () => Promise.reject(new Error("旧 CLI 不应登记新申请")),
     preview: () => Promise.reject(new Error("旧 CLI 不应预览新申请"))
   },
+  endSession: () => Promise.reject(new Error("旧 CLI 不应结束新版委托")),
   sessionStatus: () => Promise.reject(new Error("旧 CLI 不应读取委托")),
   activity: () => Promise.reject(new Error("旧 CLI 不应调用网页计时")),
   history: {

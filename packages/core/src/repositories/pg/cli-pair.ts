@@ -14,7 +14,13 @@ import {
 } from "@narrative-maestro/shared";
 import type { TenantContext } from "../../context.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
-import type { CliIdentityReader, CliSessionProof, CliPrincipal, CliPreviewRecord } from "../cli-pair.ts";
+import type {
+  CliEndPrincipal,
+  CliIdentityReader,
+  CliSessionProof,
+  CliPrincipal,
+  CliPreviewRecord
+} from "../cli-pair.ts";
 import { enrollment } from "../../services/cli-device.ts";
 import { pairConflict } from "./cli-common.ts";
 
@@ -22,6 +28,23 @@ const instant = z.union([z.date(), z.string()]).pipe(z.coerce.date());
 
 export class PgCliIdentityReader implements CliIdentityReader {
   constructor(private readonly tx: DbTransaction) {}
+  async resolveEnd(source: CliSessionProof, operationId: string): Promise<CliEndPrincipal | null> {
+    const { channel } = source;
+    const [row] = await this.tx.execute(sql`SELECT * FROM public.cli_end_principal(
+        ${source.sessionId}::uuid, ${channel?.deviceId ?? null}::uuid, ${source.pairCode}, ${source.proofDigest}, ${operationId}::uuid)`);
+    if (
+      !row ||
+      (channel &&
+        !channel.entries.some((e) => e.entryId === row["entry_id"] && e.assistant === row["assistant"]))
+    )
+      return null;
+    return {
+      actor: { tenantId: UuidSchema.parse(row["tenant_id"]), userId: UuidSchema.parse(row["user_id"]) },
+      entryId: UuidSchema.parse(row["entry_id"]),
+      grantId: UuidSchema.parse(row["grant_id"]),
+      projectId: UuidSchema.nullable().parse(row["project_id"])
+    };
+  }
   async pendingDevices(devices: readonly SshDevice[]): Promise<string[] | null> {
     // 在同一快照区分已连接、可首次核对、配置与设备冲突。旧预设不得自动登记。
     const ids = devices.map((device) => {

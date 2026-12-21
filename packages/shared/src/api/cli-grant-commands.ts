@@ -34,6 +34,7 @@ export const CliGrantActivityResultSchema = z.strictObject({ updated: z.boolean(
 
 // v2 帧外层已有 session_id，设备身份由受信通道认定。
 export const CliGrantEndPayloadSchema = z.strictObject({ operation_id: CliOperationIdSchema });
+export const CliGrantEndResultSchema = z.strictObject({ ended: z.literal(true) });
 // 拒绝非零填充位，确保同一组字节只对应一种无填充 base64url 表示。
 export const CliBase64UrlSchema = z
   .base64url()

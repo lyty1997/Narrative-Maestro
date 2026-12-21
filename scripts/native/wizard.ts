@@ -16,6 +16,7 @@ import {
 } from "@narrative-maestro/shared";
 import { transfer } from "../../packages/core/src/services/cli-device.ts";
 import { meta } from "../maestro/results.ts";
+import { alternatives, remember } from "./targets.ts";
 import { apply, plan } from "./install.ts";
 import { keygenProgram, matchAnswer, newRequest, privateDirectory, storedRequest } from "./device-request.ts";
 import { offer, publicInput, type Ask } from "./public-files.ts";
@@ -100,6 +101,7 @@ async function activate(row: Registration, match: Match, signal: AbortSignal): P
     )
       throw new Error("设备文件变化");
     signal.throwIfAborted();
+    remember(final);
     apply(plan(dirname(dirname(row.path)), row.package, row, { ...row.entry, target }), dirname(row.path));
   } catch (e) {
     if (
@@ -128,7 +130,9 @@ export async function addComputer(row: Registration, ask: Ask, signal: AbortSign
         row.entry.target.kind === "local" ? "本机" : row.entry.target.name,
         "将保留到新连接测试成功。"
       );
-    const choice = await ask("1 生成连接申请    2 导入连接信息并测试    3 再次导出原申请");
+    const choice = await ask(
+      "1 生成连接申请    2 导入连接信息并测试    3 再次导出原申请    4 重新选择已核对的写作机"
+    );
     if (choice === "1" || choice === "3") {
       let request;
       if (choice === "1") {
@@ -163,15 +167,32 @@ export async function addComputer(row: Registration, ask: Ask, signal: AbortSign
       );
       return 0;
     }
-    if (choice !== "2") {
+    if (choice !== "2" && choice !== "4") {
       console.log("已取消。");
       return 0;
     }
     issue = "无法核对答复。请确认是这台电脑和原助手的申请、主机身份及完整文件。";
-    const selected = matchAnswer(
-      row,
-      publicInput(await ask("请粘贴写作机提供的连接信息，或输入答复文件的绝对路径。"))
-    );
+    let bytes: Buffer;
+    if (choice === "4") {
+      const options = alternatives(row);
+      if (!options.length) {
+        console.log("没有其他已核对的写作机。可用原答复重新导入。");
+        return 0;
+      }
+      for (const [index, target] of options.entries())
+        console.log(index + 1, target.name, target.host, "端口", target.port);
+      const number = await ask("请选择要重新测试的写作机编号，按回车取消。");
+      if (!number) {
+        console.log("已取消。");
+        return 0;
+      }
+      const chosen = /^[1-9]\d*$/u.test(number) ? options[Number(number) - 1] : undefined;
+      if (!chosen) throw new Error("无效编号");
+      bytes = chosen.answer;
+    } else {
+      bytes = publicInput(await ask("请粘贴写作机提供的连接信息，或输入答复文件的绝对路径。"));
+    }
+    const selected = matchAnswer(row, bytes);
     console.log(
       "申请电脑",
       selected.request.data.device_name,

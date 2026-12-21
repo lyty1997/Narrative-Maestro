@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：同一前台确认授权后，按原作品、材料和章核对后续结果，禁止换书或从书目升权。
+ * 文件摘要：同一委托确认授权后，按原作品、材料和章核对后续结果，禁止换书或从书目升权。
  */
 
 import type { CliSessionStatus, CliMaterial } from "@narrative-maestro/shared";
@@ -9,7 +9,7 @@ import type { Result } from "../maestro/results.ts";
 
 export type Approved = Extract<CliSessionStatus, { scope: string }>;
 const material = (m: CliMaterial) => [m.kind, m.id, m.revision];
-function identity(status: Approved) {
+export function identity(status: Approved) {
   return JSON.stringify([
     status.binding.device_name,
     status.scope,

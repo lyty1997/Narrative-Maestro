@@ -45,6 +45,7 @@ import {
   cursorTime,
   before
 } from "./cli-common.ts";
+import type { CliEndPrincipal, CliSessionProof } from "../cli-pair.ts";
 import { PgCliCatalogRepository } from "./cli-catalog.ts";
 
 const Target = z.strictObject({
@@ -154,6 +155,12 @@ export class PgCliRepository implements CliRepository {
           isNull(projects.deletedAt)
         )
       );
+  }
+  async endPair(source: CliSessionProof, grant: CliEndPrincipal): Promise<boolean> {
+    const [row] = await this.tx.execute(sql`SELECT public.cli_end_pair(
+      ${source.sessionId}::uuid, ${source.channel?.deviceId ?? null}::uuid, ${source.pairCode}, ${source.proofDigest},
+      ${grant.projectId}::uuid, ${grant.grantId}::uuid) AS ended`);
+    return row?.["ended"] === true;
   }
   async lockSource(projectId: string | null, grantId: string): Promise<boolean> {
     const kind = projectId === null ? "catalog" : "project";

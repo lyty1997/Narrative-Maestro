@@ -103,6 +103,31 @@ PowerShell 以 `& 'C:\Users\作者\写作 工具\v1.0.0\narrative-maestro.exe' d
 - 工具使用 `connect --jsonl`，通过标准输入逐行发送 UTF-8 对象。`director.reply` 必须按本轮填写 `executor`，仅 Codex 主助手可使用 `codex_subagent`。`submit` 省略执行方时由程序补上主助手。其他改签、指定主机、声明设备或传入凭据均被拒绝。只把获准的本轮问题与必要材料交给子代理，主助手保管原进程和操作号。
 - 先输入 `status` 核对授权，写入结果未知时只用 `receipt` 加原操作号查回。原进程已退出或断线时由本人在网页核对，不要用新配对重交。命令或配置错误退出 2，连接或协议失败退出 1。退出进程不会替你收回网页授权。
 
+#### 每次只做一件事
+
+从已安装的程序启动分次命令。每次命令结束后都可关闭窗口。Windows 使用[本机凭据管理器](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)，Linux 使用当前桌面的 [Secret Service](https://gnome.pages.gitlab.gnome.org/libsecret/) 和系统 Python 的 GI 绑定，需要已经解锁的默认密钥环。系统存储不可用时，请明确选择 `connect` 在同一前台完成。程序不会把凭据改存到文本文件。
+
+1. 在本人终端运行 `remote list` 离线查看已核对的目标。添加或重新选择写作机用 `remote add`，核对两端身份后重新测试。更换入口或写作机后，原委托不能继续使用。
+2. 用 `auth login` 取得配对码和本次委托编号。只在写作机网页核对本次配对码。运行 `auth status`，按提示输入本次委托编号，核对授权范围和截止时间。若先查书，运行 `project list` 并输入书目委托编号。选书后用新码单独授权，记下**新的**委托编号。
+3. 用 `context` 或 `director history` 配合单书委托编号读稿、查看问答。每次都要指定原委托。查询和交稿不会延长授权。
+4. 写入后如未收到结果，用 `receipt` 按原委托和原操作号查询。不要改号、换授权或重投，原委托失效请到网页核对。用 `auth logout` 输入委托编号，结束这次协作。失联只确认本机退出，请在写作机网页核对或收回分享。其他授权和设备设置保留。
+
+**工具调用。** 固定程序绝对路径，命令末尾加 `--jsonl`。将一个 UTF-8 单行 JSON 对象写入标准输入并关闭输入，读取一行结果。成功退出 0，命令或输入不符退出 2，连接或业务失败退出 1。以下示例中的占位文字需替换为本次实际值。不要把正文、问题、配对码、凭据写到参数、环境变量、脚本或日志中。
+
+| 启动参数 | 标准输入 |
+|---|---|
+| `remote list --jsonl` | `{"op":"remote.list"}` |
+| `auth login --jsonl` | `{"op":"pair.begin"}` |
+| `auth status --jsonl` | `{"op":"status","session_id":"本次委托编号"}` |
+| `project search --jsonl` | `{"op":"project.search","session_id":"书目委托编号","q":"书名片段"}` |
+| `project show --jsonl` | `{"op":"project.show","session_id":"书目委托编号","project_id":"选中的作品编号"}` |
+| `context --jsonl` | `{"op":"context","session_id":"单书委托编号"}` |
+| `submit draft --jsonl` | `{"op":"submit","session_id":"单书委托编号","basis_id":"原材料依据","operation_id":"本次新建的 UUIDv7","kind":"draft","text":"原文"}` |
+| `receipt --jsonl` | `{"op":"receipt","session_id":"单书委托编号","operation_id":"原操作号"}` |
+| `auth logout --jsonl` | `{"op":"auth.logout","session_id":"本次委托编号","operation_id":"本次新建的 UUIDv7"}` |
+
+`project list`、`director history`、`director chat`、`director reply`、`submit discussion` 与 `submit review_note` 用同样的委托编号，动作和其余字段见[命令契约](docs/backend/api/m1-api-contract.md#单书交接和委托绑定)。每次写入前分别固定操作号、当前材料依据和原问题。不得把上次使用的书当作默认目标。
+
 **构建和复验。** 在源码目录用锁定依赖和 [Node.js 26.15.1 的官方 x64 发行包](https://nodejs.org/dist/v26.15.1/)构建，保留其 LICENSE。将下方 `node` 替换为该发行包内的实际路径。使用[单可执行程序](https://nodejs.org/api/single-executable-applications.html)封装依赖，安装程序内置清单摘要。构建运行时与仓库日常开发环境分开。
 
 ```text
@@ -111,7 +136,7 @@ node scripts/native/build.ts <全新输出目录的绝对路径> 1.0.0
 node scripts/native-check/run.ts
 ```
 
-构建目录中包含版本归档和 `SHA256SUMS`。通过受信渠道单独核对校验值。复验命令另建两个版本的临时包，在无仓库和工具链的用户目录测试原生程序，结束后回收。
+构建目录中包含版本归档和 `SHA256SUMS`。通过受信渠道单独核对校验值。复验命令另建两个版本的临时包，在无仓库和工具链的用户目录测试原生程序，结束后回收。Linux 在具备 D-Bus、GNOME 密钥环、gdbus 和 libsecret GI 的测试机上设置 `NM_TEST_NATIVE_KEYRING=1` 可复验隔离密钥环和异常退出。Windows 凭据测试只在一次性 GitHub 托管运行器执行。
 
 ### 在 Linux 写作机上准备连接
 

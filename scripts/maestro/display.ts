@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：两种前台共享中文显示，保留历史原件署名并转义终端控制符。
+ * 文件摘要：前台与分次命令共享中文显示，保留历史原件署名并转义终端控制符。
  */
 
 import { cliExecutorLabel, type CliProject, type CliOriginal } from "@narrative-maestro/shared";
@@ -74,7 +74,13 @@ function bookLine(item: CliProject): string {
   return `《${safe(item.title).replace(/\s/gu, " ")}》 · ${new Date(item.updated_at).toLocaleString("zh-CN")} 更新 · 作品编号 ${item.project_id}`;
 }
 const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
-export function explain(result: Result, action?: Command["op"]): string {
+export function explain(
+  result: Result,
+  action?: Command["op"],
+  mode: "foreground" | "independent" = "foreground"
+): string {
+  const single = mode === "independent";
+  const status = single ? "auth status" : "status";
   if ("state" in result && result.state === "pending")
     return "等待作者在网页确认，有效期至 " + result.pending_until;
   if ("messages" in result) {
@@ -89,18 +95,23 @@ export function explain(result: Result, action?: Command["op"]): string {
     });
     if (!output.length) output.push("这次尚未共享已完成的问答。");
     if (result.pending_turn) output.push("等外部助手回答\n" + safe(result.pending_turn.content));
-    if (result.next_cursor) output.push("用 director history earlier 查看较早的问答。");
+    if (result.next_cursor)
+      output.push(
+        single
+          ? "可用 director history 分次查询，把上一页返回的游标放入标准输入。"
+          : "用 director history earlier 查看较早的问答。"
+      );
     return output.join("\n\n");
   }
   if ("operation" in result) {
     if (result.operation === "cli.director.chat")
-      return `已登记提问「${safe(result.content)}」。${action === "receipt" ? "请输入 status 核对当前进度。" : "等外部助手回答。"}操作号 ${result.operation_id}。`;
+      return `已登记提问「${safe(result.content)}」。${action === "receipt" ? "请用 " + status + " 核对当前进度。" : "等外部助手回答。"}操作号 ${result.operation_id}。`;
     return `${cliExecutorLabel(result.executor)} 的回答已保存到 Director 对话。操作号 ${result.operation_id}。`;
   }
   if ("items" in result)
     return result.items.length ? result.items.map(bookLine).join("\n") : "获准的书目中没有找到匹配的作品。";
   if ("scope" in result && result.scope === "catalog")
-    return `已获准查找书名，有效至 ${new Date(result.expires_at).toLocaleString("zh-CN")}。请使用 project list 或 project search 加书名。读稿需要重新配对。`;
+    return `已获准查找书名，有效至 ${new Date(result.expires_at).toLocaleString("zh-CN")}。请使用 project list 或 project search${single ? "，书名从标准输入提供" : " 加书名"}。读稿需要重新配对。`;
   if ("project_id" in result && !("scope" in result) && !("contribution_id" in result))
     return bookLine(result);
   if ("contribution_id" in result) {
@@ -136,9 +147,9 @@ export function explain(result: Result, action?: Command["op"]): string {
     ].join("\n");
   }
   if (result.error_code === "director.turn_in_progress")
-    return "还有一轮对话在进行，请输入 status 核对进度。";
+    return "还有一轮对话在进行，请用 " + status + " 核对进度。";
   if (result.error_code === "director.turn_superseded")
-    return "对话已有更新，请先看看新消息，再用 status 核对当前进度。";
+    return "对话已有更新，请先看看新消息，再用 " + status + " 核对当前进度。";
   if (result.error_code === "director.message_id_conflict") return "这条消息已使用，请先核对原问题。";
   if (result.error_code === "project.invalid_transition") return "只有在灵感或大纲阶段才能发起这段讨论。";
   if (result.error_code === "cli.grant_invalid")
@@ -155,7 +166,9 @@ export function explain(result: Result, action?: Command["op"]): string {
     result.error_code === "request.idempotency_in_progress" ||
     result.error_code === "system.dependency_unavailable"
   )
-    return "暂时无法确认结果，请输入 receipt 加上原操作号核对，不要重复交回。";
+    return single
+      ? "暂时无法确认结果。若已有未确认的交稿或问答，请用 receipt 查回，原委托编号和原操作号从标准输入提供。请勿重投。"
+      : "暂时无法确认结果，请输入 receipt 加上原操作号核对，不要重复交回。";
   if (result.error_code === "cli.resource_not_found")
     return action === "receipt"
       ? "本次授权下还没有这条回执。请核对操作号，稍后再查，不要重复交稿。"
@@ -167,6 +180,8 @@ export function explain(result: Result, action?: Command["op"]): string {
     (action === "director.chat" || action === "director.reply")
   )
     return "请核对问题或回答，内容不能为空。作者问题最多 4,000 字。";
+  if (single && result.error_code === "request.validation_failed")
+    return "请核对标准输入中的一条命令。查看授权请用 auth status。";
   if (result.error_code === "request.validation_failed")
     return "请输入 status 查看授权，context 读取原文，submit 后加候选稿、讨论建议或审阅意见交稿，receipt 后加操作号核对，exit 退出。正文须有内容且不超过 50 万个字符。";
   return "无法核实本机授权，请检查服务是否已开启。";

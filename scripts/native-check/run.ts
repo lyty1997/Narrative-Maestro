@@ -26,6 +26,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileHash, readRegistration } from "../native/files.ts";
 import { client, notice, receipt, setup, installPath, manifest } from "../native/package.ts";
 import { runChild, system, win, type Shell } from "./process.ts";
+import { independentTrials } from "./independent.ts";
 import { loopback } from "./pair.ts";
 import { writing } from "./writing.ts";
 import { failures, rejectChanges } from "./failures.ts";
@@ -203,6 +204,16 @@ async function check(): Promise<void> {
       await rejectChanges(selected, cwd, server.run);
       if (selected.entry.assistant === "codex") await failures(selected, cwd, server.run);
     }
+    await independentTrials(current(second), cwd, server, async (env) => {
+      const before = current(second);
+      await runChild({
+        cwd,
+        exe: join(b, setup),
+        env,
+        input: ["2", root, "1", String(server.port), "YES", ""].join("\r\n")
+      });
+      assert.notEqual(before.entry.assistant, current(second).entry.assistant);
+    });
     const changed = join(dirname(upgraded.path), notice);
     appendFileSync(changed, "\n个人注释");
     await program(b, ["3", root, "YES"]);

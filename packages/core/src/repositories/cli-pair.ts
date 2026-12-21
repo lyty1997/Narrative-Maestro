@@ -29,9 +29,16 @@ export interface CliPreviewRecord {
   readonly pendingUntil: Date;
 }
 
+export interface CliEndPrincipal {
+  readonly actor: TenantContext;
+  readonly entryId: string;
+  readonly grantId: string;
+  readonly projectId: string | null;
+}
 export interface CliIdentityReader {
   pendingDevices(devices: readonly SshDevice[]): Promise<string[] | null>;
   activateDevice(device: SshDevice): Promise<boolean>;
+  resolveEnd(source: CliSessionProof, operationId: string): Promise<CliEndPrincipal | null>;
   connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null>;
   resolve(pairCode: string): Promise<TenantContext | null>;
   begin(source: CliSessionProof, input: CliBeginPayload): Promise<Date | null>;

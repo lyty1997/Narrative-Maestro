@@ -39,7 +39,7 @@ import {
 import type { GitContentStore } from "./git-content-store.ts";
 import { readReceived, readGrant } from "./cli-contribution.ts";
 import { computeRequestHash } from "./request-hash.ts";
-import { cliGrantActivityCommand, type CliActivityTarget } from "./cli-grant-command.ts";
+import { cliGrantEndCommand, cliGrantActivityCommand, type CliActivityTarget } from "./cli-grant-command.ts";
 
 import { createPairService } from "./cli-pair.ts";
 import type { CliSessionProof, CliCredential } from "../repositories/cli-pair.ts";
@@ -62,6 +62,7 @@ export type CliStatusRecord = CliAccessRecord & {
 export interface CliService {
   readonly director: CliDirectorService;
   readonly pairing: ReturnType<typeof createPairService>;
+  endSession(source: CliSessionProof, operationId: string): Promise<IdempotentOutcome<{ ended: true }>>;
   sessionStatus(source: CliSessionProof): Promise<CliStatusRecord | { pendingUntil: Date }>;
   readonly history: CliHistoryService;
   readonly catalog: CliCatalogService;
@@ -225,6 +226,39 @@ export function createCliService(deps: CliServiceDeps): CliService {
     },
     async status(pairCode) {
       return status(await cliActor(deps, pairCode), pairCode);
+    },
+    async endSession(proof, operationId) {
+      const source = structuredClone(proof);
+      const resolve = () =>
+        deps.withSystemTransaction((tx) => tx.cliIdentity.resolveEnd(source, operationId));
+      const grant = await resolve();
+      if (!grant) throw new DomainError("cli.grant_invalid");
+      const command = cliGrantEndCommand(
+        {
+          deviceId: source.channel?.deviceId ?? null,
+          entryId: grant.entryId,
+          sessionId: source.sessionId,
+          grantId: grant.grantId
+        },
+        operationId
+      );
+      const outcome = await deps.withIdempotentUnitOfWork<{ ended: true }>(
+        grant.actor,
+        {
+          ...command,
+          successStatus: 200,
+          resourceType: grant.projectId === null ? "cli_catalog_grant" : "cli_grant",
+          resourceIdOf: () => grant.grantId,
+          toSnapshot: () => ({ ended: true })
+        },
+        async (tx) => {
+          if (!(await tx.cli.endPair(source, grant))) throw new DomainError("cli.grant_invalid");
+          return { ended: true };
+        }
+      );
+      // 重放也要核实原证明、设备和回执时限。其他查询不允许进入此例外。
+      if ((await resolve())?.grantId !== grant.grantId) throw new DomainError("cli.grant_invalid");
+      return outcome;
     },
     async sessionStatus(source) {
       const current = await deps.withSystemTransaction((tx) => tx.cliIdentity.inspect(source));

@@ -15,6 +15,7 @@ import {
 import {
   CliCommandSchema,
   CliBeginPayloadSchema,
+  CliGrantEndPayloadSchema,
   CliPairCodeSchema,
   CliSessionStatusSchema,
   type CliCommand
@@ -185,6 +186,14 @@ export async function handleCliFrame(
     const begin = CliBeginPayloadSchema.safeParse(payload);
     if (!begin.success) invalid();
     return ok(c, await service.pairing.begin(source, begin.data), 201);
+  }
+  if (op === "auth.logout") {
+    const end = CliGrantEndPayloadSchema.safeParse(payload);
+    if (!end.success) invalid();
+    const result = await service.endSession(source, end.data.operation_id);
+    return result.replayed
+      ? replayResponse(c, result.responseBody, result.responseStatus)
+      : ok(c, result.result);
   }
   const input = CliCommandSchema.safeParse({ op, ...payload });
   if (!input.success || input.data.op === "exit") invalid();

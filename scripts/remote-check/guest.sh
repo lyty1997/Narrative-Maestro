@@ -138,7 +138,7 @@ done
 if pgrep -u nm-writer; then exit 1; else test "$?" = 1; fi
 echo NM-ISOLATED >&3
 phase=author
-guest 2>&1 | tee /opt/api.log | grep --line-buffered -xE 'NM-(READY|ENROLLED|REVOKED|COMMITTED|LINK-DOWN|REAPED [0-9]+|RECEIVED-ONCE|ACCOUNT|FAILED (process|disconnect|carrier))' |
+guest 2>&1 | tee /opt/api.log | grep --line-buffered -xE 'NM-(READY|ENROLLED|ENDED|REVOKED|COMMITTED|LINK-DOWN|REAPED [0-9]+|RECEIVED-ONCE|ACCOUNT|FAILED (process|disconnect|carrier))' |
   while IFS= read -r marker; do
     if [[ "$marker" == NM-READY && -f /mnt/prepare.sh ]]; then
       verify_prepared_service

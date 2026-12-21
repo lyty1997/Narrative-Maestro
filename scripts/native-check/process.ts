@@ -35,6 +35,8 @@ export interface Run {
   status?: number;
   env?: NodeJS.ProcessEnv;
   afterFirstLine?: () => Promise<void>;
+  terminate?: AbortSignal;
+  onExited?: (pid: number, diagnostic: Buffer) => void;
 }
 function command(run: Run): { file: string; args: string[]; input: string } {
   const { exe: file, args = [], input = "" } = run;
@@ -81,7 +83,7 @@ export async function runChild(run: Run): Promise<string> {
   });
   const output: Buffer[] = [];
   let size = 0;
-  const state = { failed: false };
+  const state = { failed: false, terminated: false };
   child.stdout.on("data", (chunk: Buffer) => {
     size += chunk.length;
     if (size > 8 * 1024 * 1024) {
@@ -106,6 +108,10 @@ export async function runChild(run: Run): Promise<string> {
     });
     child.once("close", resolve);
   });
+  const terminate = () => {
+    state.terminated = child.kill("SIGKILL");
+  };
+  run.terminate?.addEventListener("abort", terminate, { once: true });
   const ready = run.afterFirstLine;
   if (ready) {
     // 收到公开配对结果后再让另一个进程改变入口。等待旧进程退出时保留发生顺序。
@@ -128,6 +134,11 @@ export async function runChild(run: Run): Promise<string> {
   }
   child.stdin.end(input);
   const actual = await status;
+  run.terminate?.removeEventListener("abort", terminate);
+  if (run.terminate) {
+    if (!state.terminated || size || state.failed || actual === 0) throw new Error("进程中断反例未命中");
+    return "";
+  }
   if (state.failed || actual !== (run.status ?? 0) || (run.args?.[0] === "--version" && size === 0)) {
     const stage = [
       "安装包校验失败",
@@ -136,6 +147,10 @@ export async function runChild(run: Run): Promise<string> {
       "独占写入与自检失败",
       "入口未配置或安装内容与登记不符",
       "程序正在使用或权限不足",
+      "本机系统安全存储不可用",
+      "未能核实本机记录",
+      "原委托已失效",
+      "写入结果未知",
       "文件缺失",
       "新程序自检超时",
       "CommandNotFoundException",
@@ -156,5 +171,6 @@ export async function runChild(run: Run): Promise<string> {
         stage.join(" ")
     );
   }
+  if (run.onExited && child.pid) run.onExited(child.pid, diagnostic);
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(output));
 }

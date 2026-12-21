@@ -8,6 +8,7 @@ import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { prepareSeat, verifyHost, refusedChannels, session } from "./client.ts";
 import { check } from "./scenario.ts";
+import { separate } from "./separate.ts";
 import { application, acceptAnswer } from "./enroll.ts";
 import { bundleSea, seaConfig } from "../native/sea.ts";
 import { withGuest, reservePort, type Lab } from "./machine.ts";
@@ -39,6 +40,7 @@ export async function remote(lab: Lab, distribution: string, writer?: string): P
     refusedChannels(seat, target);
     console.log("专用账号拒绝转发、附加命令与文件子系统");
     const enrolled = await acceptAnswer(seat, distribution, lab.cwd, request, target);
+    await separate(enrolled);
     await session(enrolled, false);
     console.log("配对、授权取材、交回、查回与撤权通过");
     await session(enrolled, true);

@@ -110,6 +110,17 @@ export async function acceptAnswer(
       row.entry.target.host_key === host_key,
     "新设备保存"
   );
+  const listed = await runChild({
+    cwd: folder,
+    exe: row.path,
+    args: ["remote", "list", "--jsonl"],
+    input: '{"op":"remote.list"}\n'
+  });
+  check(
+    listed.trimEnd() ===
+      JSON.stringify({ items: [{ name: writerName, assistant: row.entry.assistant, current: true }] }),
+    "离线仅列已核对的写作机"
+  );
   const diagnosis = await runChild({ cwd: folder, exe: row.path, args: ["doctor"] });
   check(
     diagnosis.includes(writerName) &&

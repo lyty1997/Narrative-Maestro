@@ -120,6 +120,7 @@ async function exercise(): Promise<void> {
     await f.admin`INSERT INTO cli_devices(id,display_name,ssh_key_fingerprint) VALUES(${d.deviceId},${deviceName},${d.fingerprint})`;
     const operations: string[] = [];
     let grant: Awaited<ReturnType<typeof confirm>> | undefined;
+    let ended = 0;
     const service = f.cliService;
     // 仅验收用作者。看到服务确认的待配对状态后，从本机预览并通过已登录的网页接口授权。
     bridge = await openCliTransport({
@@ -154,6 +155,19 @@ async function exercise(): Promise<void> {
           grant = await confirm(f, a, source.pairCode, source.sessionId);
         }
         return value;
+      },
+      async endSession(source, id) {
+        check(grant && !ended, "独立退出");
+        const result = await service.endSession(source, id);
+        const [state] =
+          await f.admin`SELECT p.ended_at IS NOT NULL AS ended,g.revoked_at IS NOT NULL AS revoked
+        FROM cli_grants g JOIN cli_pair_sessions p ON p.id=g.pair_session_id
+        WHERE g.id=${grant.grant_id} AND p.id=${source.sessionId} AND p.mode='independent'`;
+        check(state?.["ended"] && state["revoked"], "退出结果");
+        grant = undefined;
+        ended++;
+        console.log("NM-ENDED");
+        return result;
       },
       async receipt(source, id) {
         const result = await service.receipt(source, id);
@@ -206,7 +220,7 @@ async function exercise(): Promise<void> {
       FROM chapters WHERE id=${a.chapter}`;
     check(
       row?.["count"] === 2 &&
-        row["sessions"] === 2 &&
+        row["sessions"] === 2 + ended &&
         row["text"] === original &&
         row["usage"] === 0 &&
         row["buckets"] === 0,

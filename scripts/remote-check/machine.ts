@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { CLI_SHUTDOWN_MS, SshPublicKeySchema } from "@narrative-maestro/shared";
+import { testVaultAvailable } from "../native-check/keyring.ts";
 import { check } from "./scenario.ts";
 
 export interface Lab {
@@ -127,7 +128,7 @@ export async function withGuest(
     const stage =
       output
         .match(
-          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|ENROLLED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|REVOKED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
+          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|ENROLLED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|ENDED|REVOKED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
         )
         ?.at(-1) ?? "启动";
     if (last !== stage) {
@@ -179,6 +180,7 @@ export async function withGuest(
     const output = progress();
     const required = [
       ...(lab.prepared ? ["PREPARED", "VERIFIED", "ENROLLED", "CHECK stopped"] : []),
+      ...(lab.prepared && testVaultAvailable() ? ["ENDED"] : []),
       "RUNTIME",
       "GATE",
       "MIGRATED",

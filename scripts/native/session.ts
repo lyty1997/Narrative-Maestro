@@ -10,7 +10,9 @@ import {
   CLI_FRAME_BYTES,
   cliExecutorMatches,
   CliBeginPayloadSchema,
-  CliPairPendingSchema
+  CliPairPendingSchema,
+  CliGrantEndResultSchema,
+  type CliReceipt
 } from "@narrative-maestro/shared";
 import { checkReceipt, expectedReceipt, type ExpectedReceipt } from "../maestro/receipts.ts";
 import { checkScope, type Approved } from "./scope.ts";
@@ -31,7 +33,7 @@ const limit = CLI_FRAME_BYTES;
 
 async function request<T>(
   session: Session,
-  op: "pair.begin" | Action["op"],
+  op: "pair.begin" | "auth.logout" | Action["op"],
   payload: unknown,
   success: 200 | 201,
   schema: z.ZodType<T>
@@ -54,7 +56,7 @@ async function request<T>(
   return result;
 }
 
-export async function begin(session: Session) {
+export async function begin(session: Session, mode: "foreground" | "independent" = "foreground") {
   const { entry } = session.registration;
   const pair_code = createHash("sha256")
     .update("nm-pair-v2", "ascii")
@@ -63,7 +65,7 @@ export async function begin(session: Session) {
   const payload = CliBeginPayloadSchema.parse({
     assistant: entry.assistant,
     entry_id: entry.entry_id,
-    mode: "foreground",
+    mode,
     pair_code
   });
   const response = await request(
@@ -82,6 +84,34 @@ export async function begin(session: Session) {
   )
     throw new Error("配对确认无效");
   return pair;
+}
+
+export async function logout(session: Session, operation_id: string) {
+  const response = await request(
+    session,
+    "auth.logout",
+    { operation_id },
+    200,
+    z.strictObject({ data: CliGrantEndResultSchema, meta })
+  );
+  return "error_code" in response ? response : response.data;
+}
+
+export async function runAction(session: Session, command: Action): Promise<Result> {
+  const { op, ...payload } = command;
+  const write = op === "submit" || op === "director.chat" || op === "director.reply";
+  return readResult(command, 2, (schema) => request(session, op, payload, write ? 201 : 200, schema));
+}
+
+export function verifyExecutor(session: Session, result: CliReceipt): void {
+  const { assistant } = session.registration.entry;
+  if (
+    "contribution_id" in result
+      ? !cliExecutorMatches(assistant, "submit", result.executor)
+      : result.operation === "cli.director.reply" &&
+        !cliExecutorMatches(assistant, "director.reply", result.executor)
+  )
+    throw new Error("原操作署名不符");
 }
 
 export class CommandDeclined extends Error {}
@@ -104,11 +134,9 @@ export function actions(session: Session, pendingUntil: string) {
       return { error_code: "request.validation_failed" };
     if (active?.scope === "project" && "basis_id" in command && command.basis_id !== active.basis_id)
       return { error_code: "cli.basis_changed" };
-    const { op, ...payload } = command;
+    const { op } = command;
     const write = op === "submit" || op === "director.chat" || op === "director.reply";
-    const result = await readResult(command, 2, (schema) =>
-      request(session, op, payload, write ? 201 : 200, schema)
-    );
+    const result = await runAction(session, command);
     if ("error_code" in result) {
       if (result.error_code === "request.validation_failed")
         throw new CommandDeclined("写作机不接受新版命令");
@@ -136,13 +164,7 @@ export function actions(session: Session, pendingUntil: string) {
       active = result;
     } else if ("operation_id" in result) {
       if (uncertain) checkReceipt(uncertain, result);
-      if (
-        "contribution_id" in result
-          ? !cliExecutorMatches(assistant, "submit", result.executor)
-          : result.operation === "cli.director.reply" &&
-            !cliExecutorMatches(assistant, "director.reply", result.executor)
-      )
-        throw new Error("原操作署名不符");
+      verifyExecutor(session, result);
       const checksum = digest(JSON.stringify(result));
       const original = received.get(result.operation_id);
       if (original && original !== checksum) throw new Error("原回执已更改");

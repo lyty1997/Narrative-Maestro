@@ -32,7 +32,8 @@ export function writingConnection(
     if (!current || (foreground !== undefined && foreground !== session_id))
       throw new AppError("cli.grant_invalid");
     // 新通道上的首个业务请求只允许独立委托。前台必须在同一条连接上先登记再使用。
-    const recovering = foreground === undefined && op !== "pair.begin";
+    // 退出有专属的原证明与短时回执核对，不能通过普通委托的未结束检查查回。
+    const recovering = foreground === undefined && op !== "pair.begin" && op !== "auth.logout";
     const id = await service.pairing.connectedDevice(current.fingerprint, recovering ? session_id : null);
     if (
       id !== current.deviceId ||

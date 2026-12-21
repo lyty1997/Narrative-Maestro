@@ -26,6 +26,12 @@ const frame = z.strictObject({
   proof: CliPairCodeSchema,
   payload: z.record(z.string(), z.unknown())
 });
+export type Probe = (
+  row: z.infer<typeof frame>,
+  reply: (status: number, data: unknown) => void,
+  disconnect: () => void
+) => void;
+
 interface Binding {
   session_id: string;
   mode: "foreground";
@@ -69,15 +75,22 @@ export async function loopback() {
   let rejected = false;
   let delay: (() => Promise<void>) | undefined;
   let trial: Trial | undefined;
+  let probe: Probe | undefined;
   const server = createServer((req, res) => {
     void parse(req)
       .then(async (row) => {
-        if (!entry) throw new Error("未登记");
         const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
         const reply = (status: number, data: unknown, page?: unknown) => {
           res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
           res.end(JSON.stringify({ data, meta, page }));
         };
+        if (probe) {
+          probe(row, reply, () => {
+            res.destroy();
+          });
+          return;
+        }
+        if (!entry) throw new Error("未登记");
         if (row.op === "pair.begin") {
           const begin = CliBeginPayloadSchema.parse(row.payload);
           const calculated = createHash("sha256")
@@ -169,6 +182,15 @@ export async function loopback() {
   return {
     port,
     count: () => calls,
+    async separate(handle: Probe, verify: () => Promise<void>) {
+      probe = handle;
+      try {
+        await verify();
+        assert.ok(!rejected);
+      } finally {
+        probe = undefined;
+      }
+    },
     run: async ({ row, cwd, input, human, status = 0, handle }: Scenario) => {
       entry = row.entry;
       current = undefined;
