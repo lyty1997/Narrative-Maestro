@@ -676,11 +676,13 @@ M1 规则：
   “相同即复用”短路**之前**校验当前章节文件的 `lastCommitSha`（首发为 null）仍等于 expected base，并把读后到
   PUT 间的 blob 竞争翻译为 `chapter.git_ref_conflict`；不得因提交瞬间重新读到了新 blob 就覆盖。崩溃恢复不再次
   调此写端口，而走下述 trailer 读证据路径。
-- Writer 在 terminal usage 已提交、commit 级内容安全通过并再次确认租约所有权后，须先用独立 PG 短事务追加
+- Writer 在 terminal usage 已提交、commit 级内容安全通过并再次确认租约所有权后，须先用独立 PG 短事务按目录共享锁、原章写锁顺序核实
+  [原章和安排的归属](../api/m1-api-contract.md)。已冲突的本次尝试在写检查点前停止。通过后在该事务中追加
   `writer.output_prepared { task_id, chapter_id, base_git_ref, content_hash, final_call_id, usage_event_ids[], total_chunks }`，随后在真正
   调 Git 写端口前同时重检任务取消信号与 Valkey 当前 owner。Git 返回后、最终 PG 事务前再次执行相同复核；失去执行权
   时保留 Git 恢复证据并落 `failed_retryable`，不得推进 Chapter。该事件是不含正文的外部副作用前检查点，不是业务成功事件，也不允许推进 Chapter
   或幂等状态；这是 §7.2“业务写 + 成功事件 + markSucceeded 同事务”之外的显式 intent-checkpoint 事务。
+  最终事务按相同顺序核实归属，等锁结束和交回成功结果前再次检查本地失权信号。不得在事务内等待 Git 或 Valkey。
 - `processing`：同 key + 同 hash retry 固定返回 `request.idempotency_in_progress`；只有不同 key 的新操作争用同章活租约时才返回 final `chapter.streaming_locked`。`failed_retryable` 的同 key reclaim 若在旧 attempt 失败已公开、租约清理尚未完成的窗口撞锁，必须继续落 retryable，不得把同一行改写为 `failed_final` 423。
 - `succeeded`：`response_status=200`，幂等快照保存 `response_mode='writer_sse_terminal'` 及
   `task_id / chapter_id / git_ref / chapter_revision / event_id / usage_event_ids`。replay 返回短 SSE，只发送
@@ -913,6 +915,7 @@ processing/retryable/final/replay 语义。
 - 历史 `rule.create` 的 record 解析器曾丢弃 `writing_constraints / hook_design` 的顶层 `__proto__`。按迁移先于应用的升级顺序，已在本库 `0011_outlines` 记账前结算的成功或最终失败可以按旧表示重放原快照。其余记录保留完整 hash 比较；嵌套键、其他字段和未结算写入不使用该兼容路径。
 - `createRule` 使用 `operationType="rule.create"`、201 成功语义和 Rule wire snapshot；先校验 active Project，再按与 Chapter 相同规则解析真实 Volume。`insertRule` 的 `(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL` 唯一冲突翻译为 final `rule.chapter_conflict`；Rule 与 `rules.created`、幂等成功快照同事务。
 - `listRules` 先验证 active Project，再调用 cursor Repository；GET 不产事件。
+- 章节按稳定 ID 查询本章安排，先查确认关系，只有两端未关联才匹配原位置。读取、确认、重放和取材均排除已删除卷。章节侧栏 PATCH 携带 `chapterId` 时先取作品目录共享锁，核实活动原章和安排身份，与确认关系的目录写锁串行。安排本身仍由 revision 比较并更新。
 - `patchRule` 直接走 `withTenantTransaction`，不经过幂等 UoW。读取 active Rule 后，Project 与 active Volume
   两次独立父资源读取可并发发起；Project 不存在/已软删，或 Volume 不存在（含软删）时统一返回
   `rule.not_found`。`rules_volume_owner_fk (tenant_id, project_id, volume_id)` 已在结构上保证 Rule 与 Volume
@@ -948,6 +951,7 @@ create/delete 与 update 共享 RLS、active owning Project 和复合 parent FK 
   expected draft revision 顺序校验；无草稿且 revision 匹配返回 `{discarded:false}` no-op，真实草稿则调用
   `discardDraftIfCurrent` 并在同一事务追加一条 `chapter.draft_discarded`。事件或成功快照失败必须回滚清理。
 - 客户端不提交 `draftSessionId`；事件从锁内 current 取原 session。discard 不扫内容安全、不改主 revision/status/git ref。
+- 撤销采纳恢复无工作稿时，命令额外携带 `expectedRevision` 与可空的 `expectedBaseGitRef`，在同一章锁内按保存顺序复核，成功才清稿。普通丢弃不受此附加条件影响。
 
 ### 8.3 ChapterService.publish
 

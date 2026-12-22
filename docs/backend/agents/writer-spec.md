@@ -296,6 +296,9 @@ M1 Writer 仍须遵守所有正文 commit 的 L3 内容安全门禁：terminal u
 由 Gitea base guard 与 PG revision CAS 拒绝。若 Gitea 已写而 PG 结果不明，只能用持久化 task identity、commit
 trailer、正文 hash 与 usage 证据恢复，不得重新调用模型后按“文本相似”猜测复用。
 
+正式生成期间以作者新确认的归属为准。按[接口 §7.5](../api/m1-api-contract.md#75-chapters--draft--versions)在准备检查点和最终事务内核对原章、原安排。
+冲突则暂停旧任务，Git 已写时保留对账证据。只改安排内容仍按任务开始时的依据送审。
+
 首次进入 `DRAFTING.streaming` 的事务同时追加 `chapter.status_changed` v2，携带该 task 实际消费的完整
 `review_basis`（含 Rule identity、revision、细纲、写作约束、钩子和有序 intent IDs）。该事件不含章节正文或 prompt。
 同 key reclaim 无论恢复已提交正文还是重新调用 provider，都必须使用该 task 唯一且可验证的快照；最终生成事务以同一

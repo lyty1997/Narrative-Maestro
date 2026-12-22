@@ -33,6 +33,7 @@ import type {
 import {
   ChapterCreateRequestSchema,
   ChapterCatalogSchema,
+  ChapterCatalogWithVolumesSchema,
   ChapterListFiltersSchema,
   OutlineCreateRequestSchema,
   ProjectCreateRequestSchema,
@@ -48,6 +49,7 @@ import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { ok, okDeepJson, okList, replayResponse } from "../lib/response.ts";
 import {
+  includeField,
   parsePageQuery,
   parsePositiveDecimalInteger,
   requireUuidParam,
@@ -75,11 +77,20 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
 
   routes.get("/:projectId/catalog", async (c) => {
     const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const includeVolumes = includeField(c, "include_volumes");
     const catalog = await deps.chapterService.getCatalog(c.get("tenantContext"), projectId);
+    const schema = includeVolumes ? ChapterCatalogWithVolumesSchema : ChapterCatalogSchema;
     return ok(
       c,
-      ChapterCatalogSchema.parse({
+      schema.parse({
         catalog_revision: catalog.revision,
+        ...(includeVolumes && {
+          volumes: catalog.volumes.map(({ id, number, title }) => ({
+            volume_id: id,
+            volume_number: number,
+            title
+          }))
+        }),
         story_order_revision: catalog.storyOrderRevision,
         numbering: catalog.numbering,
         chapters: catalog.chapters.map((chapter) => ({

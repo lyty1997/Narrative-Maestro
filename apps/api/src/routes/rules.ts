@@ -30,6 +30,7 @@ export function createRuleRoutes(deps: Readonly<RuleRouteDeps>): Hono<AppEnv> {
     const body = await parseJsonBody(c, RulePatchRequestSchema);
     const command: PatchRuleCommand = {
       ruleId,
+      ...(body.chapter_id !== undefined ? { chapterId: body.chapter_id.toLowerCase() } : {}),
       revision: body.revision,
       ...(body.detailed_outline !== undefined ? { detailedOutline: body.detailed_outline } : {}),
       ...(body.writing_constraints !== undefined ? { writingConstraints: body.writing_constraints } : {}),

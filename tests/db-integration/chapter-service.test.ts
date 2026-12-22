@@ -19,6 +19,7 @@
  */
 import { Buffer } from "node:buffer";
 
+import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -32,6 +33,7 @@ import {
   createDbClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
+  createRuleService,
   ContentSafetyResultContractError,
   DomainError,
   loadDbPoolConfigFromEnv,
@@ -302,7 +304,8 @@ type ReviewVersionMode = "publish" | "revert";
 async function seedReviewVersionWrite(
   mode: ReviewVersionMode,
   noChange: boolean,
-  uppercase?: "chapter" | "rule" | "both"
+  uppercase?: "chapter" | "rule" | "both",
+  submitForReview = true
 ) {
   const ctx = await seedTenant();
   const projectId = await seedProject(ctx);
@@ -365,9 +368,9 @@ async function seedReviewVersionWrite(
           chapterRevision: before.revision,
           draftRevision: before.draftRevision,
           baseGitRef: before.gitRef,
-          submitForReview: true
+          submitForReview
         })
-      : revCmd({ chapterId, chapterRevision: before.revision, targetSha, submitForReview: true });
+      : revCmd({ chapterId, chapterRevision: before.revision, targetSha, submitForReview });
   if (uppercase === "chapter" || uppercase === "both") command.chapterId = chapterId.toUpperCase();
   if (uppercase === "rule" || uppercase === "both") command.reviewRuleId = ruleId.toUpperCase();
   const opts = mkOpts(mode === "publish" ? "chapter.publish" : "chapter.revert");
@@ -379,6 +382,86 @@ async function seedReviewVersionWrite(
 }
 
 describe("#252 publish / revert 审核事实与跨存储恢复", () => {
+  it.each(
+    (["publish", "revert"] as const).flatMap((mode) =>
+      [false, true].flatMap((noChange) => [false, true].map((patchFirst) => ({ mode, noChange, patchFirst })))
+    )
+  )(
+    "$mode 关闭重审与侧栏保存竞争，复用=$noChange，侧栏先锁=$patchFirst",
+    async ({ mode, noChange, patchFirst }) => {
+      const fixture = await seedReviewVersionWrite(mode, noChange, undefined, false);
+      const { ctx, chapterId, ruleId, before } = fixture;
+      const versions = () =>
+        withTenantTransaction(ctx, (db) => db.chapterVersions.listVersions(chapterId, { limit: 10 }));
+      const original = await versions();
+      const puts = fakeGit.putCount();
+      let pending: Promise<unknown> | undefined;
+      // 先行者刚拿到安排共享锁时启动另一个真实服务。等 PostgreSQL 确认对方阻塞后才继续，
+      // 旧锁序会让双方各持有对方写入所需的行锁，不依赖两次请求恰好同时到达。
+      const transactions = createPgTransactions({
+        client,
+        buildSystemDb,
+        buildTenantDb(tx) {
+          const db = buildTenantDb(tx);
+          const lock = db.rules.lockRuleForReviewBasis.bind(db.rules);
+          db.rules.lockRuleForReviewBasis = async (id) => {
+            const rule = await lock(id);
+            if (pending || id !== ruleId) return rule;
+            pending = (patchFirst ? write() : patch()).catch((error: unknown) => error);
+            await vi.waitUntil(
+              async () => {
+                const [row] = await tx.execute<{ waiting: boolean }>(sql`
+                  SELECT EXISTS(SELECT FROM pg_locks
+                    WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting`);
+                return row?.waiting;
+              },
+              { interval: 10, timeout: 5000 }
+            );
+            return rule;
+          };
+          return db;
+        }
+      });
+      const uow = createIdempotentUnitOfWork(transactions);
+      const chapters = createTestChapterService(
+        fakeGit.port,
+        testConflictCurrent,
+        uow.withIdempotentUnitOfWork,
+        transactions.withTenantTransaction
+      );
+      const rules = createRuleService({ ...transactions, ...uow, toRuleSnapshot: (row) => row });
+      const write = () => fixture.execute(chapters);
+      const patch = () =>
+        rules.patchRule(ctx, mkReq(), { chapterId, ruleId, revision: 1, detailedOutline: "侧栏改写" });
+      let first;
+      try {
+        first = await (patchFirst ? patch() : write());
+      } finally {
+        await pending;
+      }
+      if (!pending) throw new Error("未观察到竞争事务");
+      const [saved, written] = patchFirst ? [first, await pending] : [await pending, first];
+      expect(saved).toMatchObject({ id: ruleId, revision: 2, detailedOutline: "侧栏改写" });
+      expect(await withTenantTransaction(ctx, (db) => db.rules.findRuleById(ruleId))).toEqual(saved);
+      const after = await mustReadChapter(ctx, chapterId);
+      const registered = await versions();
+      expect(fakeGit.putCount()).toBe(puts + (noChange ? 0 : 1));
+      expect(await chapterEventKinds(ctx, chapterId)).not.toContain("review.auto_requested");
+      if (patchFirst) {
+        expect(written).toMatchObject({ code: "review.intent_requires_review" });
+        expect(after).toEqual(before);
+        expect(registered).toEqual(original);
+        expect(await write()).toMatchObject({ replayed: true, responseStatus: 422 });
+      } else {
+        expect(written).toMatchObject({ replayed: false, result: { chapter: after } });
+        expect(after.draftContentTemp).toBeNull();
+        expect(registered.items).toHaveLength(original.items.length + (noChange ? 0 : 1));
+        expect(registered.items[0]?.gitRef).toBe(after.gitRef);
+        expect(await write()).toMatchObject({ replayed: true, responseStatus: 201 });
+      }
+    }
+  );
+
   it.each(["publish", "revert"] as const)("#329 %s 写 Git 后项目变为不可见，最终事务不提交", async (mode) => {
     const fixture = await seedReviewVersionWrite(mode, false);
     const { ctx, chapterId, projectId, before } = fixture;

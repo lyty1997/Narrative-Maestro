@@ -39,6 +39,7 @@ export const RuleCreateWireSchema = RuleCreateRequestSchema.extend({
 
 export const RulePatchRequestSchema = z
   .object({
+    chapter_id: UuidSchema.optional(),
     revision: RevisionSchema,
     detailed_outline: PostgresTextSchema.max(20_000).optional(),
     writing_constraints: WritingConstraintsSchema.optional(),
@@ -58,6 +59,19 @@ export const RuleResourceSchema = z.object({
   revision: RevisionSchema
 });
 export type RuleResource = z.infer<typeof RuleResourceSchema>;
+
+const ChapterPlanIdentity = { project_id: UuidSchema, chapter_id: UuidSchema };
+export const ChapterPlanSchema = z
+  .union([
+    z.strictObject({
+      ...ChapterPlanIdentity,
+      match: z.enum(["confirmed", "position"]),
+      rule: RuleResourceSchema.strict()
+    }),
+    z.strictObject({ ...ChapterPlanIdentity, match: z.null(), rule: z.null() })
+  ])
+  .refine((plan) => !plan.rule || plan.rule.project_id.toLowerCase() === plan.project_id.toLowerCase());
+export type ChapterPlan = z.infer<typeof ChapterPlanSchema>;
 
 // GET /projects/{project_id}/rules 的可选业务过滤；cursor / limit 由通用分页 helper 处理。
 export const RuleListFiltersSchema = z

@@ -35,9 +35,28 @@ export async function selectChapterRule(
   lock = false
 ): Promise<SelectedRule | null> {
   const rule = lock ? await tx.rules.lockRuleForReviewBasis(ruleId) : await tx.rules.findRuleById(ruleId);
+  return checkAssignment(tx, chapter, rule);
+}
+
+async function checkAssignment(tx: TenantDb, chapter: Readonly<ChapterRecord>, rule: RuleRecord | null) {
   if (rule?.projectId !== chapter.projectId || rule.tenantId !== chapter.tenantId) return null;
   const status = await linkStatus(tx, chapter, rule.id);
   if (status === "conflict") return null;
   if (status === "confirmed") return { ...rule, confirmedChapterId: chapter.id };
   return matchesChapter(rule, chapter) ? rule : null;
+}
+
+// 与显式选用同一判据。按原章读到关联后即停止位置查找，包括原安排已经不可见的情况。
+export async function readChapterPlan(
+  tx: TenantDb,
+  chapter: Readonly<ChapterRecord>
+): Promise<SelectedRule | null> {
+  const link = await tx.writings.linkedPlan(chapter.projectId, chapter.id);
+  if (link) return selectChapterRule(tx, chapter, link.id);
+  const page = await tx.rules.listRules(chapter.projectId, {
+    chapterNumber: chapter.chapterNumber,
+    volumeId: chapter.volumeId,
+    limit: 1
+  });
+  return checkAssignment(tx, chapter, page.items[0] ?? null);
 }

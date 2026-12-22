@@ -181,7 +181,7 @@ snapshot 与状态迁移任一失败
 | `agent.task_started` | v1 `{ task_id, agent_type, task_kind }`；v2 按 task kind 增 Reviewer/side snapshot；M1 auto-review 的 chapter_review 新写 v3，见下文 |
 | `agent.task_progress` | `{ task_id, percent, stage }` |
 | `agent.task_completed` | `{ task_id, duration_ms }` |
-| `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }` |
+| `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }`。正式生成已取得 Git SHA 后因安排归属冲突暂停时，`git_ref` 列记录该 SHA，供关联任务与检查点对账，不代表正式版本。 |
 | `agent.task_abandoned` | `{ task_id, reason }` |
 
 `chapter_review` 历史 v2 冻结 chapter/recent refs；M1 auto-review 新写 `kind_version=3`：

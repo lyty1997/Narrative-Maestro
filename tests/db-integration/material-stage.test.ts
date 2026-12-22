@@ -5,6 +5,7 @@
  */
 
 import * as recorder from "../../packages/core/src/repositories/pg/material-stage.ts";
+import { createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openAuthorFixture, type AuthorFixture } from "./author-fixture.ts";
 import { materialBook, listing, kinds, originalText, type Kind } from "./material-book.ts";
@@ -26,6 +27,60 @@ async function stages(x: Awaited<ReturnType<typeof materialBook>>, kind: Kind) {
   return data.filter((p) => ["day_start", "day_end", "checkpoint"].includes(p.operation)).reverse();
 }
 describe("作者的编辑日", () => {
+  it.each([
+    ["章节版本", 2, null],
+    ["文件引用", 1, "b".repeat(40)],
+    ["从未知改为有据", 1, null]
+  ] as const)("同文明确换用新依据（%s）也更新收尾，换会话重存不重复记稿", async (_, revision, ref) => {
+    const x = await materialBook(f);
+    expect((await x.write("manuscript", 1, originalText)).status).toBe(200);
+    const id = x.ids.manuscript;
+    await f.sql`UPDATE chapters SET revision=${revision},git_ref=${ref},
+      draft_base_chapter_revision=${revision === 1 && ref === null ? null : 1} WHERE id=${id}`;
+    const save = (draft_revision: number, adopt: boolean) =>
+      f.request(
+        x.w,
+        x.chapterPath + "/draft",
+        {
+          chapter_revision: revision,
+          draft_revision,
+          base_git_ref: ref,
+          draft_session_id: uuid(),
+          draft_content_temp: originalText,
+          client_updated_at: now.toISOString(),
+          ...(adopt ? { adopt_current_base: true } : {})
+        },
+        undefined,
+        "PATCH"
+      );
+    at("10T15:41:00");
+    expect(await save(2, false)).toMatchObject({
+      status: 409,
+      body: { error_code: "chapter.draft_base_conflict" }
+    });
+    expect((await save(2, true)).status).toBe(200);
+    const rows = await stages(x, "manuscript");
+    const latest = rows.at(-1);
+    expect(latest).toMatchObject({ operation: "day_end", created_at: now.toISOString() });
+    if (!latest) throw new Error("缺少新收尾");
+    expect(await x.get("manuscript", "/" + latest.id)).toMatchObject({
+      status: 200,
+      body: {
+        data: {
+          original: {
+            content: originalText,
+            draft_revision: 3,
+            draft_base_git_ref: ref,
+            draft_base_chapter_revision: revision
+          }
+        }
+      }
+    });
+    at("10T15:58:00");
+    expect((await save(3, false)).status).toBe(200);
+    expect(await stages(x, "manuscript")).toEqual(rows);
+  });
+
   it("正文回到相同文字却已失去原有来源证据，两份分别保留", async () => {
     const x = await materialBook(f);
     const span = { start: 0, end: 1, source: "writer", sourceId: x.session, sourceStart: 0 };

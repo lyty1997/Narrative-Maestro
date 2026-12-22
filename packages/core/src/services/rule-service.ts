@@ -29,9 +29,20 @@ import type { RuleRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import type { RuleListQuery, RuleRecordPage, RuleRevisionPatch } from "../repositories/rule-repository.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
+import { selectChapterRule } from "./chapter-plan.ts";
 import { jsonValuesEqual } from "./json-semantics.ts";
 import { planCopy } from "./material-snapshot.ts";
 import { computeRequestHash } from "./request-hash.ts";
+
+// 章节侧栏与确认关联遵守同一锁序。目录共享锁一直持有到 PATCH 结算，避免确认插入两次读取之间。
+async function ruleForPatch(tx: TenantDb, command: PatchRuleCommand): Promise<RuleRecord | null> {
+  const current = await tx.rules.findRuleById(command.ruleId);
+  if (!current || command.chapterId === undefined) return current;
+  if ((await tx.materials.lockCatalog(current.projectId, "share")) === null) return null;
+  const chapter = await tx.chapters.lockChapterForDraftWrite(command.chapterId);
+  if (chapter?.projectId !== current.projectId) return null;
+  return selectChapterRule(tx, chapter, command.ruleId, true);
+}
 
 export interface RuleService {
   createRule(
@@ -269,7 +280,7 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
 
     patchRule(ctx, requestContext, command) {
       return deps.withTenantTransaction(ctx, async (tx) => {
-        const current = await tx.rules.findRuleById(command.ruleId);
+        const current = await ruleForPatch(tx, command);
         if (current === null) {
           throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
         }

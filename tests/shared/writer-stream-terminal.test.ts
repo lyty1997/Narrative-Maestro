@@ -8,6 +8,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   findWriterTerminalUsageViolation,
+  LlmStreamErrorCodeSchema,
+  WriterErrorPayloadSchema,
   type WriterDonePayload,
   type WriterObservedUsageEvidence
 } from "@narrative-maestro/shared";
@@ -26,6 +28,19 @@ function usage(
 function succeededTerminal(usageEventIds: readonly string[]): WriterDonePayload {
   return { completion_status: "succeeded", usage_event_ids: [...usageEventIds] };
 }
+
+it("正式生成的归属冲突只回显请求的安排，不重试，不归给模型", () => {
+  const error = { error_code: "rule.not_found", params: { rule_id: USAGE_ID_1 }, retryable: false };
+  expect(WriterErrorPayloadSchema.parse(error)).toEqual(error);
+  expect(LlmStreamErrorCodeSchema.safeParse(error.error_code).success).toBe(false);
+  for (const invalid of [
+    { ...error, retryable: true },
+    { ...error, params: {} },
+    { ...error, params: { rule_id: "缺失" } },
+    { ...error, params: { ...error.params, chapter_id: USAGE_ID_2 } }
+  ])
+    expect(WriterErrorPayloadSchema.safeParse(invalid).success).toBe(false);
+});
 
 describe("findWriterTerminalUsageViolation", () => {
   it.each(["failed", "partial_failed"] as const)(

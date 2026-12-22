@@ -725,6 +725,7 @@ type WriterOrchestrationStreamErrorCode =
   | "writer.lease_lost"             // owner token 已失效；停止一切不可逆写入
   | "chapter.revision_conflict"     // 流结束后的章节 CAS 失败
   | "chapter.git_ref_conflict"      // Gitea 文件已偏离任务开始时的 expected base
+  | "rule.not_found"               // 生成期间作者确认了与原章或原安排冲突的关联
   | "content_safety.generated_blocked" // Writer 完整输出未通过 commit 前 L3 扫描（SSE 专用）
   | "gitea.unavailable"             // 正文 commit 阶段失败
   | "system.dependency_unavailable" // streaming 期间协调依赖断开
@@ -1486,6 +1487,8 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 **Errors**：`rule.not_found`、`rule.revision_conflict`、`outline.not_found`。
 
+从章节编辑器保存创作意图时必须附 `chapter_id`。它只断言本次操作的原章，不修改关联。服务端在同一事务先锁作品目录，与确认关联互斥，按 §10.3 的本章安排判据核对归属，再比安排版本和更新。章节不可见、归属不符或已变更均返回 `404 rule.not_found`，不泄露其他章的安排。直接在安排页编辑仍可省略该字段。
+
 `chapter_number` / `volume_id` 不可由 PATCH 改动。service 先校验 `rule_id + expected revision`，revision 过期返回 409
 `rule.revision_conflict`，`params={ rule_id, expected_revision, actual_revision }` 且 `current` 为完整 `RuleResource`。
 提供 `hook_design` 时，即使与当前值相同，也要校验作者意图引用的大纲节点仍属于同租户、同项目且未软删，否则返回
@@ -1648,6 +1651,8 @@ PATCH 随后依次比较以下条件，第一项失败即返回对应 409，保�
 **Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`、通用幂等错误。
 stale revision 即使当前已无草稿也返回 409 + `DraftConflictCurrent`，不能把另一 publish/discard 的结果猜成本操作成功。
 
+仅当撤销采纳、恢复原来的无工作稿状态时，另带采纳前的 `chapter_revision` 和 `base_git_ref`（可为 null）。两项成对提供，缺一为 `400 request.validation_failed`，纳入请求摘要。仍在同一章锁内，先核对草稿版本，再按保存的顺序核对章节版本、文件引用和现存工作稿的原始依据。冲突沿用 `409 chapter.revision_conflict`、`chapter.git_ref_conflict`、`chapter.draft_base_conflict`，不清稿。普通丢弃仅带草稿版本，语义不变。
+
 **Side effects**：真实清理与 `chapter.draft_discarded`、幂等成功快照同一 PostgreSQL 事务提交；EventStore 失败时清理
 一并回滚。无草稿 no-op 不写事件。丢弃不做内容安全扫描，因为内容不会进入已发布正文线。
 
@@ -1672,7 +1677,7 @@ stale revision 即使当前已无草稿也返回 409 + `DraftConflictCurrent`，
 ```
 
 Writer M1 要求 `rule_id` 与正整数 `rule_revision` **同时必填且非 null**，使 request hash 绑定实际 prompt 使用的
-Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` / `volume_id` 四元组、未软删且 revision
+Rule 快照。Rule 必须符合 §10.3 本章安排归属、仍可见且 revision
 一致，否则分别返回 `rule.not_found` / `rule.revision_conflict`；`detailed_outline` 为空返回
 `project.minimum_structure_missing`。不得悄悄改用别的 Rule，也不在本切片做“省略后自动解析”——否则同 key reclaim
 可能在 Rule 被 PATCH 后解析到另一版本，使同一幂等请求生成不同正文。
@@ -1715,10 +1720,17 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   成功。Writer 新 commit body 固定携 `NM-Task-Id` 与 `NM-Content-SHA256` trailer；若正文与当前文件完全相同，
   Git 端口可复用旧 SHA，此时不得伪造同正文 commit，当前 task 的持久证据由上述检查点承担。随后在最终章节 /
   EventStore / 幂等事务内
-  `DRAFTING(done) → REVIEWING`，写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated`，最后才发送
-  冻结本 Writer task 起点 Rule/author-intent snapshot 的 `review.auto_requested(cause=chapter.generated)`，最后才发送
+  `DRAFTING(done) → REVIEWING`，写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated`，并追加
+  携带本 Writer task 起点 Rule/author-intent 快照的 `review.auto_requested(cause=chapter.generated)`，事务提交后才发送
   `done.succeeded`。request 写失败整体回滚最终 PG 事务，不能出现 REVIEWING 却无 durable 审核意图；expected base 不符返回
   `chapter.git_ref_conflict`，绝不能用提交时刚读到的新 blob 覆盖对端。
+- 作者确认的关联优先。保存进度通知完成后，在准备检查点的短事务内先核对原章和原安排两端。
+  已经确认给别处时，不写本次准备检查点、不调 Git。能确认没有待核写入的暂停任务允许作者继续手改，见 §10.1。
+  最终 PG 事务（含严格恢复）也须先按目录共享锁、原章写锁的顺序复核，持锁到事务结束。两端仍未关联或确认的正是这一对时
+  沿用任务起点的审核依据，普通改文不替换该依据。任一端已确认给别处时，停止剩余写入，不登记版本、不送审，
+  暂停为 `DRAFTING.paused`，返回 `rule.not_found`（`params` 仅含请求的 `rule_id`、`retryable=false`）和 `done.failed`。
+  已明确拒绝的旧任务按 `failed_final` 重放。若 Git 已返回成功，在 `agent.task_failed` 的 `git_ref` 列记录返回的 SHA，
+  保留准备检查点、用量和 Git 证据供 #37 对账，不回滚外部文件，核对前阻止相冲突的写入。最终事务结果未知时仍执行下述恢复流程。
 - L3 扫描命中时不得调用 Gitea；章节收敛为 `DRAFTING.paused`，同一失败事务写
   `llm.stream_completed(completion_status=succeeded)`、脱敏 `content_safety.blocked` 与 `agent.task_failed`，SSE 返回
   `content_safety.generated_blocked + done.failed`。该结果对同 key 是 `failed_final`；用户调整结构后以新 key 发起新任务。
@@ -2230,6 +2242,7 @@ interface HookDesign extends Record<string, unknown> {
 
 interface RulePatchRequest {
   revision: number;
+  chapter_id?: UUIDv7; // 章节侧栏保存时断言归属
   detailed_outline?: string;
   writing_constraints?: Record<string, unknown>;
   hook_design?: HookDesign;
@@ -2337,9 +2350,9 @@ interface DraftResource {
   has_unpublished_draft: boolean;
 }
 
-interface DraftDiscardRequest {
-  draft_revision: number;
-}
+type DraftDiscardRequest =
+  | { draft_revision: number }
+  | { draft_revision: number; chapter_revision: number; base_git_ref: string | null };
 
 interface DraftDiscardResponse {
   chapter_id: UUIDv7;
@@ -2671,6 +2684,10 @@ M1 API 相关任务完成时必须满足：
 
 **读取目录（#424）。** `GET P/catalog` 返回同一快照的 `catalog_revision`、`story_order_revision`、`numbering`（全书连续 `continuous` 或卷内重排 `per_volume`）和有序 `chapters`。每项含 `chapter_id`、`title`、`volume_id`、`display_number`、`effective_order`、`in_main_order`、`in_story`。显示号和有效顺序从 1 起算，两项归类独立。空作品返回空数组。仅改变编号策略不会推进剧情顺序版本。§7.5 的 `chapter_number` 继续表示不可复用的内部章号。
 
+作者选择外部助手材料时可用 `GET P/catalog?include_volumes=true`。同一快照附按卷号排序的 `volumes`，每项只含 `volume_id, volume_number, title`，含未建章的活动卷。省略该选项保持原响应。卷名仅用于本人辨认，不扩展助手获得的材料。
+
+**读取本章安排。** `GET C/plan` 按本人原章读取，200 返回 `{project_id, chapter_id, match, rule}`，禁止缓存。已确认关联用 `match="confirmed"`，只在章与安排两端均未关联时允许按同卷、同内部章号匹配，用 `match="position"`。匹配时 `rule` 是原有完整 `RuleResource`，保留安排自身的位置。没有可见匹配时两项均为 null，已有关系不可因安排或其卷失效而退回位置猜测。原章不可见返回 `404 chapter.not_found`。读取不创建关系。写作、发布、回退、章节侧栏共用这一判据。
+
 **作者确认独立计划与原章的关联（#427）。** `POST P/materials/chapter_plan/{rule_id}/confirmations` 带计划的 `revision`、作者选定的 `chapter_id` 和 `chapter_revision`，使用 `material.confirm`。按作品、原章、计划核对可见性与准确版本。身份失配为相应资源 404，版本过期用既有章或安排版本冲突。已有明确归属再以不同操作重绑返回 `rule.chapter_conflict`。这次选择只确认关联，不改正文、批准状态或其他材料。
 
 返回 201 和该次历史条目。按 `GET P/materials/chapter_plan/{rule_id}/versions` 查列表，按其下 `/{version_id}` 读原件。条目记录身份、原章、双方版本、当时目录版本、操作、来源、发生时间和可恢复性。确认原件含当时位置和完整安排，原计划后续编辑不改变旧证据。旧建章断言和单次送审或写作的显式选用不产生这项关联，也不能越过已有明确归属。
@@ -2800,6 +2817,21 @@ M1 API 相关任务完成时必须满足：
 - #523 为 `submit`、`POST X/contributions` 增加可选 `executor`。新版入口发送，原号回执、网页列表及详情按原记录返回。旧请求省略时沿用原摘要和原响应形状，禁止从当前连接推断。显式声明时将该值纳入摘要，缺省与显式值有别。署名随原件保留，后续采纳不产生新的执行方。
 - #524 主入口声明固定。仅 Codex 入口可在隔离与交接证明核实后，由主助手标明本轮 Director 回答来自 codex_subagent。隔离失败不得代签。贡献仍由入口署名。其余越过配置的声明在客户端和写作机均拒绝。新绑定缺声明不得按旧客户端处理。配置或用法错退出 2，传输或协议失败退出 1，禁止换人、改签、移除字段或换目标重投。
 - 已知字段的非法值或缺少必填字段用 `400 request.validation_failed`。先验原授权，同号换署名用 `409 request.idempotency_conflict`，撤权后用 `401 cli.grant_invalid`。原操作结果未知只按原号核对。先升级[数据约束](../data/data-model.md)及所有读端，再启用写入。新值不兼容旧严格读端时提示升级，不删改历史。无新增业务错误码。
+
+#### 客户端工具适配提案
+
+MCP 适配另议，本轮 M1 增补可独立验收。若以后采纳，[发现与连接](../services/agent-tools-spec.md#35-发现与连接提案)拟为明确选择的客户端提供本地 MCP 标准输入输出适配。此适配无新增 HTTP 端点、通用代理、登录方式和业务错误码。
+
+| 工具名 | 输入与结果 |
+|---|---|
+| `maestro_pair`、`maestro_status`、`maestro_close` | 无参数。分别建立前台会话并返回公开配对码、读本次授权、释放进程。已打开时重复配对沿用同一进程和码。换书或从书目进单书须明确关闭再配对。 |
+| `maestro_project_list`、`maestro_project_search`、`maestro_project_show` | 依次映射 `project.list`、`project.search`、`project.show`，查询条件和分页沿用 §10.7。 |
+| `maestro_context`、`maestro_director_history` | 分别映射无参 `context` 与可分页 `director.history`。只返回网页已授权范围。 |
+| `maestro_director_chat`、`maestro_director_reply`、`maestro_submit`、`maestro_receipt` | 沿用上述逐行命令的输入与回执，工具名确定动作。回复执行方由已配置的客户端入口声明，不作为模型可选参数。写入分配唯一操作号，丢失回执后须按原号查回。 |
+
+适配层不得接受 URL、任意命令、目录、凭据、租户或用户参数。配对密钥始终由前台 CLI 持有。客户端在派发写入前保留原操作号、单书依据、目标及原问题身份，禁止把过期意图重新绑定到最新稿。未配对、连接失败或版本不兼容时报告本地工具失败，不伪造业务结果。服务端错误保留原错误码。未知结果保留操作号，断线或重复请求不能自行创建新操作。失去配对只能由本人在网页核对。
+
+如提供适配，回复与交稿均沿用[多 Agent 署名增量](#多-agent-署名增量)。
 
 ## 关联文档
 

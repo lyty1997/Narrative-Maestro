@@ -140,8 +140,11 @@ export async function saveLockedDraft(
       draftContentTemp: command.draftContentTemp,
       draftSessionId: command.draftSessionId
     });
+    // 同一章锁内，正式版和材料身份不变。与阶段稿清单一致，只有同步计数和会话变化可忽略。
     if (
       current.draftContentTemp !== command.draftContentTemp ||
+      current.draftBaseChapterRevision !== saved.draftBaseChapterRevision ||
+      current.draftBaseGitRef !== saved.draftBaseGitRef ||
       !jsonValuesEqual(before.sourceRanges, after.sourceRanges)
     ) {
       await tx.materials.recordEdit(ctx, before, after);
@@ -205,7 +208,9 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
           const { chapterId, expectedDraftRevision } = command;
           const before = await lockEditableChapter(tx, ctx, chapterId);
           // 即使已经为空，其他命令产生的新版本也不能冒充本次成功。
-          if (before.draftRevision !== expectedDraftRevision) {
+          if (command.originalBase) {
+            await checkDraftBasis(deps, tx, ctx, before, { expectedDraftRevision, ...command.originalBase });
+          } else if (before.draftRevision !== expectedDraftRevision) {
             throw draftConflict(deps, before, expectedDraftRevision);
           }
           if (before.draftContentTemp === null) {

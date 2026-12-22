@@ -70,7 +70,7 @@ async function visible(tx: TenantDb, target: MaterialTarget) {
     return { kind, row } as const;
   }
   const row = await tx.rules.lockRuleForReviewBasis(id);
-  if (row?.projectId !== projectId || !(await tx.volumes.findActiveById(row.volumeId))) throw missing(target);
+  if (row?.projectId !== projectId) throw missing(target);
   return { kind, row } as const;
 }
 async function exactCopy(

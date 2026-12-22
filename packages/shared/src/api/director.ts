@@ -70,6 +70,9 @@ const writingContent = {
   outline: direction.optional(),
   chapter_plan: direction.optional()
 };
+// 仅正式生成会因作者另行确认安排而暂停，候选稿不执行正式送审。
+export const WritingFailureCodeSchema = WriterStreamErrorCodeSchema.exclude(["rule.not_found"]);
+export type WritingFailureCode = z.infer<typeof WritingFailureCodeSchema>;
 export const WritingResourceSchema = z
   .union([
     z.strictObject({
@@ -81,7 +84,7 @@ export const WritingResourceSchema = z
       ...writingIdentity,
       status: z.literal("failed"),
       usage_mode: z.literal("none"),
-      error_code: WriterStreamErrorCodeSchema
+      error_code: WritingFailureCodeSchema
     }),
     z.strictObject({
       ...writingIdentity,

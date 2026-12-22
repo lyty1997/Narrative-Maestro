@@ -5,12 +5,12 @@
  */
 
 /** RuleRepository 的 PG 实现：active 可见性、稳定 keyset、唯一冲突和 revision CAS 均在本层收口。 */
-import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { z } from "zod";
 
 import type { ProjectId, RuleId } from "../../context.ts";
-import { rules } from "../../db/schema.ts";
+import { rules, volumes } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { RuleRecord } from "../../domain/records.ts";
 import type {
@@ -37,8 +37,19 @@ const RuleCursorSchema = z
 export class PgRuleRepository implements RuleRepository {
   constructor(private readonly tx: DbTransaction) {}
 
+  // 安排与目标章可以分属不同卷。共享锁读取必须同时锁住安排所在卷，避免等锁后采用已撤下的安排。
+  private visibleRules() {
+    return this.tx
+      .select(getTableColumns(rules))
+      .from(rules)
+      .innerJoin(
+        volumes,
+        and(eq(volumes.id, rules.volumeId), isNull(volumes.deletedAt), isNull(rules.deletedAt))
+      );
+  }
+
   async listRules(projectId: ProjectId, input: RuleListQuery): Promise<RuleRecordPage> {
-    const conds: SQL[] = [eq(rules.projectId, projectId), isNull(rules.deletedAt)];
+    const conds: SQL[] = [eq(rules.projectId, projectId)];
     if (input.chapterNumber !== undefined) {
       conds.push(eq(rules.chapterNumber, input.chapterNumber));
     }
@@ -49,9 +60,7 @@ export class PgRuleRepository implements RuleRepository {
       const cursor = decodeAndParseCursor(input.cursor, RuleCursorSchema);
       conds.push(sql`(${rules.chapterNumber}, ${rules.id}) > (${cursor.chapter_number}, ${cursor.id}::uuid)`);
     }
-    const rows = await this.tx
-      .select()
-      .from(rules)
+    const rows = await this.visibleRules()
       .where(and(...conds))
       .orderBy(asc(rules.chapterNumber), asc(rules.id))
       .limit(input.limit + 1);
@@ -66,21 +75,12 @@ export class PgRuleRepository implements RuleRepository {
   }
 
   async findRuleById(ruleId: RuleId): Promise<RuleRecord | null> {
-    const rows = await this.tx
-      .select()
-      .from(rules)
-      .where(and(eq(rules.id, ruleId), isNull(rules.deletedAt)))
-      .limit(1);
+    const rows = await this.visibleRules().where(eq(rules.id, ruleId)).limit(1);
     return rows[0] ?? null;
   }
 
   async lockRuleForReviewBasis(ruleId: RuleId): Promise<RuleRecord | null> {
-    const rows = await this.tx
-      .select()
-      .from(rules)
-      .where(and(eq(rules.id, ruleId), isNull(rules.deletedAt)))
-      .limit(1)
-      .for("share");
+    const rows = await this.visibleRules().where(eq(rules.id, ruleId)).limit(1).for("share");
     return rows[0] ?? null;
   }
 

@@ -6,8 +6,9 @@
 
 import { freezeReviewBasis } from "../../packages/core/src/services/frozen-review-basis.ts";
 import { openAuthorFixture } from "./author-fixture.ts";
-import { materialBook } from "./material-book.ts";
-import { RulePatchRequestSchema } from "@narrative-maestro/shared";
+import { idOf, materialBook, originalText } from "./material-book.ts";
+import { RulePatchRequestSchema, WriterSseChunkSchema } from "@narrative-maestro/shared";
+import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
@@ -2137,7 +2138,11 @@ describe("WriterGenerationService（真 PG）", () => {
   it("output_prepared 后 Git 调用前 owner 已过期时，以实时 owner 检查阻止外部写", async () => {
     const seed = await seedWriter();
     const gitBarrier = createTestBarrier();
-    const lease = createFakeLease();
+    const lease = createFakeLease({
+      beforeOwnerCheck: async () => {
+        if ((await readEventKinds(seed)).includes("writer.output_prepared")) await gitBarrier.wait();
+      }
+    });
     const harness = createHarness(seed, { lease });
     const events: WriterGenerationEvent[] = [];
     const started = await harness.service.startGeneration(
@@ -2148,9 +2153,6 @@ describe("WriterGenerationService（真 PG）", () => {
       {
         onEvent: (event) => {
           events.push(event);
-          if (event.type !== "progress" || event.stage !== "committing_git") return;
-          lease.setOwner(false);
-          return gitBarrier.wait();
         }
       }
     );
@@ -2158,6 +2160,7 @@ describe("WriterGenerationService（真 PG）", () => {
     started.acknowledge();
     await gitBarrier.entered;
     expect(harness.git.commitCalls).toBe(0);
+    lease.setOwner(false);
     gitBarrier.release();
     await started.completion;
 
@@ -3054,8 +3057,19 @@ describe("WriterGenerationService（真 PG）", () => {
   });
 });
 
-describe("旧整章生成和手稿共用章锁", () => {
-  async function setup(status = "BACKLOG", failure?: FakeGatewayOptions["failure"]) {
+describe("整章生成与作者编辑、确认的并发裁决", () => {
+  const waitForBlockedBackend = (hold: postgres.TransactionSql, first = 0) =>
+    vi.waitFor(
+      async () => {
+        const [r] = await hold<{ pid: number }[]>`select pid from pg_locks where not granted
+        and (pg_backend_pid()=any(pg_blocking_pids(pid)) or ${first}=any(pg_blocking_pids(pid))) and pid<>${first}`;
+        if (!r) throw new Error("业务事务还未排队");
+        return r.pid;
+      },
+      { interval: 10, timeout: 1200 }
+    );
+
+  async function setup(status = "BACKLOG", failure?: FakeGatewayOptions["failure"], git = createFakeGit()) {
     const editor = await openAuthorFixture();
     const x = await materialBook(editor);
     const seed = {
@@ -3072,17 +3086,32 @@ describe("旧整章生成和手稿共用章锁", () => {
       afterUsage: () => usage.wait(),
       ...(failure ? { failure } : {})
     });
-    const h = createHarness(seed, { gateway });
+    const h = createHarness(seed, { gateway, git });
     const api = await openAuthorFixture(undefined, h.service);
     const key = commandContext().idempotencyKey;
-    const generate = (revision = 1, requestKey = key) =>
+    const generate = (revision = 1, requestKey = key, selectedRule = ruleId) =>
       api.request(
         x.w,
         x.chapterPath + "/generate",
-        { chapter_revision: revision, rule_id: ruleId, rule_revision: 1 },
+        { chapter_revision: revision, rule_id: selectedRule, rule_revision: 1 },
         requestKey
       );
     const save = (text: string) => x.write("manuscript", 1, text);
+    const savePaused = () =>
+      editor.request(
+        x.w,
+        x.chapterPath + "/draft",
+        {
+          draft_revision: 1,
+          chapter_revision: 3,
+          base_git_ref: null,
+          draft_content_temp: "改由我写",
+          draft_session_id: x.session,
+          client_updated_at: new Date().toISOString()
+        },
+        undefined,
+        "PATCH"
+      );
     const counts = async () => ({
       calls: gateway.calls,
       writes: h.git.commitCalls,
@@ -3101,6 +3130,7 @@ describe("旧整章生成和手稿共用章锁", () => {
       h,
       generate,
       save,
+      savePaused,
       usage,
       counts,
       close: async () => {
@@ -3112,6 +3142,292 @@ describe("旧整章生成和手稿共用章锁", () => {
   }
   const denied = { status: 409, body: { error_code: "chapter.invalid_transition" } };
   const idle = { calls: 0, writes: 0, writer_events: 0, usage: 0, versions: 0, reviews: 0 };
+  async function verifyAssignmentConflict(
+    a: Awaited<ReturnType<typeof setup>>,
+    response: Awaited<ReturnType<typeof a.generate>>,
+    beforeGit: boolean
+  ) {
+    const { git } = a.h;
+    const { w } = a.x;
+    expect(response.status).toBe(200);
+    const live = WriterSseChunkSchema.array().parse(response.body);
+    const usage = live.find((chunk) => chunk.type === "usage");
+    if (!usage) throw new Error("没有模型用量");
+    const {
+      task_id,
+      payload: { call_id, usage_event_id }
+    } = usage;
+    const failed = [
+      {
+        type: "error",
+        task_id,
+        payload: { error_code: "rule.not_found", params: { rule_id: a.seed.ruleId }, retryable: false }
+      },
+      {
+        type: "done",
+        task_id,
+        payload: {
+          completion_status: "failed",
+          chapter_id: a.seed.chapterId,
+          usage_event_ids: [usage_event_id]
+        }
+      }
+    ];
+    expect(live.slice(-2)).toMatchObject(failed);
+    expect(await a.generate()).toMatchObject({
+      status: 200,
+      body: [{ type: "progress", task_id }, ...failed]
+    });
+    expect(await a.counts()).toMatchObject({
+      calls: 1,
+      usage: 1,
+      writes: beforeGit ? 0 : 1,
+      versions: 0,
+      reviews: 0
+    });
+    const paused = await readChapter(a.seed);
+    expect(paused).toMatchObject({
+      status: "DRAFTING",
+      draftSubstate: "paused",
+      revision: 3,
+      gitRef: null,
+      currentVersionId: null
+    });
+    if (!paused) throw new Error("原章不可见");
+    const content = live
+      .filter((chunk) => chunk.type === "content")
+      .map((chunk) => chunk.payload.text)
+      .join("");
+    expect(content).not.toBe("");
+    const file = await git.getFile(w.project, paused.filePath, "main");
+    if (beforeGit) expect(file).toBeNull();
+    else {
+      const commit = git.commitInputs[0];
+      if (!file || !commit) throw new Error("已写入的 Git 证据丢失");
+      expect(file.content).toBe(content);
+      expect(commit).toMatchObject({
+        gitRepoPath: w.project,
+        filePath: paused.filePath,
+        expectedBaseGitRef: null
+      });
+      expect(parseWriterCommitTrailers(commit.message)).toEqual({
+        taskId: task_id,
+        contentHash: sha256Hex(file.content)
+      });
+    }
+    expect(await readEventPayloads(a.seed, "writer.output_prepared")).toMatchObject(
+      beforeGit
+        ? []
+        : [
+            {
+              task_id,
+              chapter_id: a.seed.chapterId,
+              base_git_ref: null,
+              content_hash: sha256Hex(content),
+              final_call_id: call_id,
+              usage_event_ids: [usage_event_id]
+            }
+          ]
+    );
+    const failures = await a.editor.sql`select git_ref, payload from event_store
+      where project_id=${w.project} and kind='agent.task_failed'`;
+    expect(failures).toMatchObject([
+      {
+        git_ref: file?.lastCommitSha ?? null,
+        payload: { task_id, error_code: "rule.not_found", retryable: false }
+      }
+    ]);
+    expect(await readEventKinds(a.seed)).not.toContain("chapter.generated");
+    expect([a.h.lease.acquireCalls, a.h.lease.releaseCalls]).toEqual([1, 1]);
+    return paused;
+  }
+
+  const phases = [
+    { phase: "模型返回前", beforeGit: true, queue: false },
+    { phase: "确认与准备事务同时排队", beforeGit: true, queue: true },
+    { phase: "Git 写入后", beforeGit: false, queue: false },
+    { phase: "确认与最终事务同时排队", beforeGit: false, queue: true }
+  ];
+  it.each(
+    phases.flatMap((phase) => ["安排确认给别章", "原章确认其他安排"].map((change) => ({ ...phase, change })))
+  )("生成期间关联竞争：$phase，$change", async ({ beforeGit, queue, change }) => {
+    const committed = createTestBarrier();
+    const git = createFakeGit({ afterCommit: () => committed.wait() });
+    const a = await setup("BACKLOG", undefined, git);
+    const { w } = a.x;
+    const otherChapter = change === "安排确认给别章";
+    let run: ReturnType<typeof a.generate> | undefined;
+    let confirmation: ReturnType<typeof a.editor.request> | undefined;
+    try {
+      const other = otherChapter
+        ? await a.editor.request(
+            w,
+            w.p + "/chapters",
+            { chapter_number: 2, title: "次章", volume_id: w.volume },
+            "chapter.create:" + createUuidV7()
+          )
+        : await a.editor.request(
+            w,
+            w.p + "/rules",
+            { volume_id: w.volume, chapter_number: 2, detailed_outline: "另一份安排" },
+            "rule.create:" + createUuidV7()
+          );
+      expect(other.status).toBe(201);
+      const chapterId = otherChapter ? idOf(other.body) : a.seed.chapterId;
+      const ruleId = otherChapter ? a.seed.ruleId : idOf(other.body);
+      const barrier = beforeGit ? a.usage : committed;
+      if (beforeGit) committed.release();
+      else a.usage.release();
+      run = a.generate();
+      await Promise.race([
+        barrier.entered,
+        run.then(() => {
+          throw Error("未到达生成屏障");
+        })
+      ]);
+      // 第二个窗口用独立 HTTP 会话入口提交确认。生成期间不应持有数据库锁等待模型或 Git。
+      const confirm = () =>
+        a.editor.request(
+          w,
+          w.p + "/materials/chapter_plan/" + ruleId + "/confirmations",
+          { revision: 1, chapter_id: chapterId, chapter_revision: otherChapter ? 1 : 2 },
+          "material.confirm:" + createUuidV7()
+        );
+      if (queue) {
+        await a.editor.sql.begin(async (hold) => {
+          await hold`select id from projects where id=${w.project} for update`;
+          confirmation = confirm();
+          const first = await waitForBlockedBackend(hold);
+          barrier.release();
+          expect(await waitForBlockedBackend(hold, first)).not.toBe(first);
+        });
+      } else {
+        confirmation = confirm();
+        await confirmation;
+        expect(await readChapter(a.seed)).toMatchObject({ revision: 2, draftSubstate: "streaming" });
+        barrier.release();
+      }
+      expect(await confirmation).toMatchObject({
+        status: 201,
+        body: { data: { chapter_id: chapterId, material_id: ruleId } }
+      });
+      const paused = await verifyAssignmentConflict(a, await run, beforeGit);
+      if (beforeGit) {
+        expect((await a.savePaused()).status).toBe(200);
+        expect(await readChapter(a.seed)).toMatchObject({ draftContentTemp: "改由我写", draftRevision: 2 });
+      } else {
+        expect(await a.savePaused()).toMatchObject({
+          status: 422,
+          body: { error_code: "chapter.edit_not_allowed" }
+        });
+        if (!otherChapter) {
+          expect(await a.generate(3, commandContext().idempotencyKey, ruleId)).toMatchObject({
+            status: 409,
+            body: { error_code: "chapter.git_ref_conflict" }
+          });
+        }
+        expect(await readChapter(a.seed)).toEqual(paused);
+      }
+      expect(await a.counts()).toMatchObject({
+        calls: 1,
+        writes: beforeGit ? 0 : 1,
+        usage: 1,
+        versions: 0,
+        reviews: 0
+      });
+    } finally {
+      a.usage.release();
+      committed.release();
+      await Promise.allSettled([run, confirmation]);
+      await a.close();
+    }
+  });
+  it("最终事务等目录锁期间失去租约，保留 Git 证据且只能由同键恢复", async () => {
+    const committed = createTestBarrier();
+    let execution: AbortSignal | undefined;
+    const git = createFakeGit({
+      beforeCommit: (_n, signal) => {
+        execution = signal;
+        return Promise.resolve();
+      },
+      afterCommit: () => committed.wait()
+    });
+    const a = await setup("BACKLOG", undefined, git);
+    a.usage.release();
+    const run = a.generate();
+    try {
+      await Promise.race([
+        committed.entered,
+        run.then(() => {
+          throw Error("未到达 Git 屏障");
+        })
+      ]);
+      await a.editor.sql.begin(async (hold) => {
+        await hold`select id from projects where id=${a.seed.projectId} for update`;
+        committed.release();
+        await waitForBlockedBackend(hold);
+        a.h.lease.resolveRenewal({ kind: "owner_lost" });
+        await vi.waitUntil(() => execution?.aborted, { interval: 10, timeout: 1000 });
+      });
+      const live = WriterSseChunkSchema.array().parse((await run).body);
+      expect(live.slice(-2)).toMatchObject([
+        { type: "error", payload: { error_code: "writer.lease_lost", retryable: true } },
+        { type: "done", payload: { completion_status: "failed" } }
+      ]);
+      expect(await readChapter(a.seed)).toMatchObject({
+        status: "DRAFTING",
+        draftSubstate: "paused",
+        gitRef: null
+      });
+      expect(await a.counts()).toMatchObject({ calls: 1, writes: 1, usage: 1, versions: 0, reviews: 0 });
+      const replay = WriterSseChunkSchema.array().parse((await a.generate()).body);
+      expect(replay.at(-1)).toMatchObject({
+        task_id: live.at(-1)?.task_id,
+        payload: { completion_status: "succeeded" }
+      });
+      expect(await readChapter(a.seed)).toMatchObject({ status: "REVIEWING" });
+      expect(await a.counts()).toMatchObject({ calls: 1, writes: 1, usage: 1, versions: 1, reviews: 1 });
+    } finally {
+      committed.release();
+      await Promise.allSettled([run]);
+      await a.close();
+    }
+  });
+
+  it("生成期间确认同一对章和安排后改文，仍按任务开始时的安排送审", async () => {
+    const a = await setup();
+    const { w } = a.x;
+    const run = a.generate();
+    try {
+      await Promise.race([
+        a.usage.entered,
+        run.then(() => {
+          throw Error("未到达模型屏障");
+        })
+      ]);
+      const confirmed = await a.editor.request(
+        w,
+        w.p + "/materials/chapter_plan/" + a.seed.ruleId + "/confirmations",
+        { revision: 1, chapter_id: a.seed.chapterId, chapter_revision: 2 },
+        "material.confirm:" + createUuidV7()
+      );
+      expect(confirmed.status).toBe(201);
+      expect((await a.x.write("chapter_plan", 1, "新安排")).status).toBe(200);
+      a.usage.release();
+      expect((await run).status).toBe(200);
+      expect(await readChapter(a.seed)).toMatchObject({ status: "REVIEWING" });
+      expect(await a.counts()).toMatchObject({ calls: 1, usage: 1, writes: 1, versions: 1, reviews: 1 });
+      expect(await readEventPayloads(a.seed, "review.auto_requested")).toMatchObject([
+        {
+          review_basis: { rule_id: a.seed.ruleId, rule_revision: 1, detailed_outline: originalText }
+        }
+      ]);
+    } finally {
+      a.usage.release();
+      await Promise.allSettled([run]);
+      await a.close();
+    }
+  });
   it.each([
     ["BACKLOG", ""],
     ["BACKLOG", "留下的初稿"],
@@ -3147,20 +3463,7 @@ describe("旧整章生成和手稿共用章锁", () => {
       });
       const before = await a.counts();
       expect(before).toMatchObject({ calls: 1, writes: 0, versions: 0, reviews: 0 });
-      const r = await a.editor.request(
-        a.x.w,
-        a.x.chapterPath + "/draft",
-        {
-          draft_revision: 1,
-          chapter_revision: 3,
-          base_git_ref: null,
-          draft_content_temp: "改由我写",
-          draft_session_id: a.x.session,
-          client_updated_at: new Date().toISOString()
-        },
-        undefined,
-        "PATCH"
-      );
+      const r = await a.savePaused();
       expect(r.status).toBe(200);
       expect(await a.generate(3, commandContext().idempotencyKey)).toMatchObject(denied);
       const [terminal] = await readEventPayloads(a.seed, "agent.task_failed");
@@ -3196,18 +3499,12 @@ describe("旧整章生成和手稿共用章锁", () => {
       await a.editor.sql.begin(async (hold) => {
         // 仲裁连接先持行锁。两个 HTTP 请求各自在业务事务里真实等待后才放行。
         await hold`select id from chapters where id=${a.seed.chapterId} for update`;
-        const waiting = async (pid?: number) => {
-          const [r] = await hold<{ pid: number }[]>`select pid from pg_locks where not granted
-          and (pg_backend_pid()=any(pg_blocking_pids(pid)) or ${pid ?? 0} = any(pg_blocking_pids(pid))) and pid<>${pid ?? 0}`;
-          expect(r).toBeDefined();
-          return r?.pid;
-        };
         if (first) run = a.generate();
         else write = a.save(text);
-        const one = await vi.waitFor(() => waiting(), { interval: 10, timeout: 1200 });
+        const one = await waitForBlockedBackend(hold);
         if (first) write = a.save(text);
         else run = a.generate();
-        const two = await vi.waitFor(() => waiting(one), { interval: 10, timeout: 1200 });
+        const two = await waitForBlockedBackend(hold, one);
         expect(one).not.toBe(two);
       });
       if (!run || !write) throw Error("缺少竞争请求");

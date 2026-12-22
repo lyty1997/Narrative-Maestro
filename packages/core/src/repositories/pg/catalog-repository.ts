@@ -20,6 +20,7 @@ export class PgCatalogRepository implements CatalogRepository {
         revision: projects.catalogRevision,
         storyOrderRevision: projects.storyOrderRevision,
         numbering: projects.chapterNumbering,
+        volume: { id: volumes.id, number: volumes.volumeNumber, title: volumes.title },
         chapter: {
           id: chapters.id,
           title: chapters.title,
@@ -65,14 +66,17 @@ export class PgCatalogRepository implements CatalogRepository {
     if (!head) return null;
     const { revision, storyOrderRevision, numbering } = head;
     const items: ChapterCatalog["chapters"][number][] = [];
-    let previous: string | undefined,
-      displayNumber = 0;
-    for (const { chapter } of rows) {
+    const sections: ChapterCatalog["volumes"][number][] = [];
+    let displayNumber = 0;
+    for (const { volume, chapter } of rows) {
+      // 先记录卷，空卷也可有尚未关联原章的安排。
+      if (volume && sections.at(-1)?.id !== volume.id) {
+        sections.push(volume);
+        if (numbering === "per_volume") displayNumber = 0;
+      }
       if (!chapter) continue;
-      if (numbering === "per_volume" && previous !== chapter.volumeId) displayNumber = 0;
-      previous = chapter.volumeId;
       items.push({ ...chapter, displayNumber: ++displayNumber, effectiveOrder: items.length + 1 });
     }
-    return { revision, storyOrderRevision, numbering, chapters: items };
+    return { revision, storyOrderRevision, numbering, volumes: sections, chapters: items };
   }
 }

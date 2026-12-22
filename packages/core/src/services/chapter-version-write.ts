@@ -301,15 +301,15 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
   };
   // ── tx2：业务原子写（§4.2 / §6.1）。effect = 钩子产出 ──
   return async (tx, effect) => {
-    // 外部写期间不能持有 PG 锁。版本登记、清稿或送审前先锁住仍可见的归属项目。
+    // 与侧栏保存、确认关联同序。先锁章再核对安排，否则侧栏升级 Rule 锁时会和版本写章互等。
     await requireOwningProject(tx, effect.projectId, chapterId, "share");
+    const locked = await tx.chapters.lockChapterForDraftWrite(chapterId);
+    if (locked?.projectId !== effect.projectId)
+      throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
     if (!submitForReview) {
-      const chapter = await requireVisibleChapter(tx, chapterId);
-      // 与 Writer 一致，先锁 Rule 再锁章节，避免 Rule PATCH 越过最终提交边界。
-      await requireReviewedCurrentRule(tx, chapter, true);
+      await requireReviewedCurrentRule(tx, locked, true);
     } else if (effect.reviewBasis !== null) {
-      const chapter = await requireVisibleChapter(tx, chapterId);
-      if ((await linkStatus(tx, chapter, effect.reviewBasis.rule_id)) === "conflict")
+      if ((await linkStatus(tx, locked, effect.reviewBasis.rule_id)) === "conflict")
         throw new DomainError("rule.not_found", { params: { rule_id: effect.reviewBasis.rule_id } });
     }
     // step0 无变化短路（D10 / review #1）：reused 且版本行已存在 → 不新增版本/事件，按操作语义收口后返回既有版本。

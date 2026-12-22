@@ -24,6 +24,36 @@ function create(who: AuthorBook, n: number, volume = who.volume) {
   );
 }
 describe("原章和目录", () => {
+  it("按需列出活动卷，空卷也有独立卷名和卷号，普通目录不增加字段", async () => {
+    const who = await f.author();
+    const { tenantId, project, volume } = who;
+    const second = createUuidV7();
+    const url = who.p + "/catalog";
+    await f.sql`UPDATE volumes SET title='故乡' WHERE id=${volume}`;
+    await f.sql`INSERT INTO volumes(id,tenant_id,project_id,volume_number,title,chapter_range,deleted_at) VALUES
+      (${second},${tenantId},${project},5,'归途','[1,12)',null),
+      (${createUuidV7()},${tenantId},${project},3,'不可见','[1,12)',now())`;
+    expect((await create(who, 1)).status).toBe(201);
+    expect((await create(who, 2)).status).toBe(201);
+    const plain = await f.request(who, url);
+    expect(plain.body).not.toHaveProperty("data.volumes");
+    expect((await f.request(who, url + "?include_volumes=false")).body).not.toHaveProperty("data.volumes");
+    const detailed = await f.request(who, url + "?include_volumes=true");
+    expect(detailed).toMatchObject({ status: 200, cache: "no-store" });
+    const data = z.object({ data: z.record(z.string(), z.unknown()) });
+    expect(data.parse(detailed.body).data).toEqual({
+      ...data.parse(plain.body).data,
+      volumes: [
+        { volume_id: volume, volume_number: 1, title: "故乡" },
+        { volume_id: second, volume_number: 5, title: "归途" }
+      ]
+    });
+    for (const flag of ["1", "true&include_volumes=false"]) {
+      expect((await f.request(who, url + "?include_volumes=" + flag)).status).toBe(400);
+    }
+    expect((await f.request(await f.author(), url + "?include_volumes=true")).status).toBe(404);
+  });
+
   it("目录区分空作品、跨作者、未登录和错误标识", async () => {
     const who = await f.author(),
       other = await f.author(),

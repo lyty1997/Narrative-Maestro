@@ -195,6 +195,16 @@ export const ChapterCatalogSchema = z.strictObject({
 });
 export type ChapterCatalogResource = z.infer<typeof ChapterCatalogSchema>;
 
+const CatalogVolumeSchema = z.strictObject({
+  volume_id: UuidSchema,
+  volume_number: RevisionSchema,
+  title: PostgresTextSchema
+});
+export type CatalogVolume = z.infer<typeof CatalogVolumeSchema>;
+export const ChapterCatalogWithVolumesSchema = ChapterCatalogSchema.extend({
+  volumes: z.array(CatalogVolumeSchema)
+});
+
 export const ChapterCreateRequestSchema = z
   .object({
     chapter_number: z.number().int().min(1).max(100_000),
@@ -278,7 +288,10 @@ export const DraftResourceSchema = z.discriminatedUnion("has_unpublished_draft",
 export type DraftResource = z.infer<typeof DraftResourceSchema>;
 
 // 会话由服务端从锁内草稿取得。真实清理和 no-op 都必须明确确认无草稿。
-export const DraftDiscardRequestSchema = z.strictObject({ draft_revision: RevisionSchema });
+export const DraftDiscardRequestSchema = z.union([
+  z.strictObject({ draft_revision: RevisionSchema }),
+  DraftPatchRequestSchema.pick({ draft_revision: true, chapter_revision: true, base_git_ref: true })
+]);
 export type DraftDiscardRequest = z.infer<typeof DraftDiscardRequestSchema>;
 export const DraftDiscardResponseSchema = z.strictObject({
   ...draftIdentity,

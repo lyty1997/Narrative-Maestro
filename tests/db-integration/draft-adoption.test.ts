@@ -198,6 +198,72 @@ it("清空并同步过的空稿仍是作者的稿，采纳前回读不能误判�
   expect(await read(b)).toMatchObject({ draftContentTemp: "门开了。", draftRevision: 3, draftSources: null });
 });
 
+it("续写仅按选段取材时仍在章末插入，不允许替换取材处", async () => {
+  const text = "门🔑后\r\n";
+  const selection = point(1, 2);
+  const b = await queuedBook(f, async (book) => {
+    expect((await book.edit(text)).status).toBe(200);
+    return book.input("continue", "接着写", 2, { scope: "selection", selection });
+  });
+  await f.run(b.job, { content: "雪🦊影" });
+  const input = command(b, text, { target: selection });
+  expect(await apply(b, input)).toMatchObject(stale);
+  expect(await apply(b, { ...input, action: "insert", target: point(5, 5) })).toMatchObject({ status: 201 });
+  expect((await read(b))?.draftContentTemp).toBe(text + "🦊");
+});
+
+it.each([true, false])("撤销采纳在章锁内核验原正式版。确认期间回退 %s", async (reverted) => {
+  const ref = "c".repeat(40);
+  const text = "旧稿";
+  const b = await queuedBook(f, async (book) => {
+    const v = await registerBookVersion(f, book, text, ref);
+    return book.input("continue", "续写", 1, { chapter_revision: v.revision, base_git_ref: ref });
+  });
+  await f.run(b.job, { content: "山外雪" });
+  const input = command(b, text, {
+    chapter_revision: 2,
+    draft_revision: 1,
+    base_git_ref: ref,
+    target: point(2, 2),
+    action: "insert"
+  });
+  expect((await apply(b, input)).status).toBe(201);
+  const before = await changes(b);
+  const undo = (body: unknown, k = "chapter.draft.discard:" + uuid()) =>
+    f.request(b.w, b.c + "/draft/discard", body, k);
+  const basis = { draft_revision: 2, chapter_revision: 2, base_git_ref: ref };
+  expect((await undo({ draft_revision: 2, chapter_revision: 2 })).status).toBe(400);
+  expect((await undo({ draft_revision: 2, base_git_ref: ref })).status).toBe(400);
+  if (reverted) {
+    const next = await registerBookVersion(f, b, "另一正式版", "d".repeat(40));
+    for (const [body, error_code] of [
+      [{ ...basis, draft_revision: 1 }, "chapter.draft_revision_conflict"],
+      [basis, "chapter.revision_conflict"],
+      [{ ...basis, chapter_revision: next.revision }, "chapter.git_ref_conflict"],
+      [{ ...basis, chapter_revision: next.revision, base_git_ref: next.ref }, "chapter.draft_base_conflict"]
+    ] as const) {
+      expect(await undo(body)).toMatchObject({ status: 409, body: { error_code } });
+    }
+    expect(await read(b)).toMatchObject({ draftContentTemp: "旧稿外", draftRevision: 2, gitRef: next.ref });
+    expect(await changes(b)).toEqual(before);
+    // 普通丢弃仍允许作者明确放弃基于旧正式版的工作稿。
+    expect((await undo({ draft_revision: 2 })).status).toBe(200);
+    return;
+  }
+  const k = "chapter.draft.discard:" + uuid();
+  const discarded = { status: 200, body: { data: { draft_revision: 3, discarded: true } } };
+  expect(await undo(basis, k)).toMatchObject(discarded);
+  expect(await read(b)).toMatchObject({ draftContentTemp: null, draftRevision: 3, gitRef: ref });
+  const after = await changes(b);
+  expect(after.list).toEqual(before.list);
+  expect(await undo(basis, k)).toMatchObject(discarded);
+  expect(await undo({ ...basis, base_git_ref: null }, k)).toMatchObject({
+    status: 409,
+    body: { error_code: "request.idempotency_conflict" }
+  });
+  expect(await changes(b)).toEqual(after);
+});
+
 it("续写在已登记正式版末尾插入选定部分，不写回文件，也不接管正式版或批准", async () => {
   const text = "门🔑后\r\n";
   const b = await queuedBook(f, async (book) => {

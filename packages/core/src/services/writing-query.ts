@@ -5,7 +5,7 @@
  */
 
 import { z } from "zod";
-import { WriterStreamErrorCodeSchema, type WriterStreamErrorCode } from "@narrative-maestro/shared";
+import { WritingFailureCodeSchema, type WritingFailureCode } from "@narrative-maestro/shared";
 import type { TenantContext } from "../context.ts";
 import type { TenantDb } from "../db/transaction.ts";
 import type { WritingTask } from "../repositories/writing-attempts.ts";
@@ -22,7 +22,7 @@ type WritingIdentity = Pick<WritingTask, "id" | "chapterId" | "action" | "basis"
 export type WritingView = WritingIdentity &
   (
     | { readonly usageMode: "none"; readonly status: "queued" | "running" | "outcome_unknown" | "superseded" }
-    | { readonly usageMode: "none"; readonly status: "failed"; readonly errorCode: WriterStreamErrorCode }
+    | { readonly usageMode: "none"; readonly status: "failed"; readonly errorCode: WritingFailureCode }
     | ({ readonly text: string; readonly plan: WritingPlan } & (
         | { readonly usageMode: "apply"; readonly status: "ready" }
         | { readonly usageMode: "compare"; readonly status: "superseded" }
@@ -94,14 +94,14 @@ export async function readWriting(
     throw new DomainError("director.writing_not_found");
   const { id, chapterId, action, basis, status, resultText, question, projectId } = task;
   const base = { id, chapterId, action, basis };
-  const failed = (errorCode: WriterStreamErrorCode): WritingView => ({
+  const failed = (errorCode: WritingFailureCode): WritingView => ({
     ...base,
     status: "failed",
     usageMode: "none",
     errorCode
   });
   if (status === "failed")
-    return failed(WriterStreamErrorCodeSchema.safeParse(task.failureCode).data ?? "system.unknown");
+    return failed(WritingFailureCodeSchema.safeParse(task.failureCode).data ?? "system.unknown");
   if (status !== "ready" && status !== "superseded") return { ...base, status, usageMode: "none" };
   const stale = { ...base, status: "superseded", usageMode: "none" } as const;
   if (status === "superseded" && resultText === null) return stale;

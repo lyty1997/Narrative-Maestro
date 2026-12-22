@@ -1099,6 +1099,7 @@ interface EventEnvelope<K extends EventKind, P = unknown> {
 LLM provider 的上游 SSE 只由 Gateway 消费；Gateway 用 transport-neutral observer 把实时 delta 交给
 Writer / API，HTTP 层再分配从 1 开始的 wire `sequence`。客户端断开只 detach 下游订阅，后台继续生成、
 计量和落盘。M1 不把正文 chunk 写入 EventStore，也不提供 chunk 重放；刷新读取章节最终状态。
+正式生成期间作者确认的章节安排优先，冲突时暂停旧任务，Git 已写时保留对账证据，见[生成接口 §7.5](backend/api/m1-api-contract.md#75-chapters--draft--versions)。
 
 浏览器侧同样分层：typed client 完成 POST SSE 握手与非 2xx `ApiError`；纯 parser 只把 byte stream 变成 typed chunk；纯 Writer
 reducer 才处理 sequence / usage / terminal / partial preview；feature hook 最后消费 reducer effect 做 refetch 与页面收敛。parser

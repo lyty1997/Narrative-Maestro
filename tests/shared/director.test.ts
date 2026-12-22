@@ -89,6 +89,7 @@ describe("Director wire schemas", () => {
       { ...pending, chapter_plan: "提前展示" },
       { ...pending, status: "failed" },
       { ...pending, status: "failed", error_code: "未审核的原始错误正文" },
+      { ...pending, status: "failed", error_code: "rule.not_found" },
       { ...ready, text: " " },
       { ...ready, text: "🔑".repeat(500001) },
       { ...ready, writer_task_id: IDS.task },

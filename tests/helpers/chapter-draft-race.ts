@@ -42,8 +42,8 @@ type Cleanup = "discard" | "publish" | "no-change";
 type Step = Cleanup | "save" | "revert";
 type Probe = (tx: DbTransaction, take: () => Promise<ChapterRecord | null>) => Promise<ChapterRecord | null>;
 
-// 探针只观察目标语句。保存与丢弃必须走同一行锁，发布必须真正到达各自的最后一次条件更新。
-function serviceFor(fixture: Fixture, probe?: { step: Step; run: Probe }) {
+// 先写版本的一方在最终条件更新后才放行。等锁和外部故障注入均观察各入口的首次章节行锁。
+function serviceFor(fixture: Fixture, probe?: { step: Step | "lock"; run: Probe }) {
   const { withTenantTransaction } = createPgTransactions({
     client: fixture.client,
     buildSystemDb,
@@ -99,7 +99,7 @@ async function race(fixture: Fixture, first: Action, second: Action) {
   let targetReturned = false;
   let pending: Promise<unknown> | undefined;
   const waiter = serviceFor(fixture, {
-    step: second.step,
+    step: "lock",
     run: async (tx, take) => {
       const [backend] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
       if (!backend) throw new Error("无法取得等待者连接");
@@ -642,7 +642,7 @@ async function verifyPublishOrigin(
     stage === "before"
       ? undefined
       : {
-          step,
+          step: "lock" as const,
           run: async (_tx: DbTransaction, take: () => Promise<ChapterRecord | null>) => {
             await injected();
             return take();

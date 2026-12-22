@@ -44,7 +44,7 @@ import type {
 import { ConflictDomainError, DomainError, IdempotencyFailureSnapshotError } from "../errors.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import { makeChapterConflictError, chapterRevisionConflict } from "./chapter-conflict.ts";
-import { selectChapterRule } from "./chapter-plan.ts";
+import { linkStatus, selectChapterRule } from "./chapter-plan.ts";
 import { buildCommitAuthor } from "./chapter-service-support.ts";
 import type {
   ChapterStreamLease,
@@ -471,7 +471,8 @@ class WriterTerminalOperationError extends IdempotencyFailureSnapshotError {
   constructor(
     readonly terminal: Extract<WriterTerminalOutcome, { completionStatus: "failed" | "cancelled" }>,
     responseBody: unknown,
-    cause?: unknown
+    cause?: unknown,
+    readonly unregisteredGitRef?: string
   ) {
     super(true, 200, responseBody, terminal.error?.errorCode ?? "llm.cancelled", cause);
     this.name = "WriterTerminalOperationError";
@@ -856,6 +857,16 @@ function invalidWriterStart(chapter: Readonly<ChapterRecord>): DomainError {
   });
 }
 
+// 与确认安排、编辑手稿共用目录 → 原章的锁序。仅在短事务内使用，不跨模型或 Git 调用。
+async function lockWriterChapter(tx: TenantDb, projectId: ProjectId, chapterId: ChapterId) {
+  if ((await tx.materials.lockCatalog(projectId, "share")) === null)
+    throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+  const current = await tx.chapters.lockChapterForDraftWrite(chapterId);
+  if (current?.projectId !== projectId)
+    throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+  return current;
+}
+
 export function createWriterGenerationService(
   deps: Readonly<WriterGenerationServiceDeps>
 ): WriterGenerationService {
@@ -1155,6 +1166,33 @@ export function createWriterGenerationService(
     };
   };
 
+  // 确认关联不会推进章节 revision。持有目录共享锁核对两端，只判断归属，不用后改的文本替换冻结依据。
+  const requireWriterAssignment = async (
+    tx: TenantDb,
+    command: Readonly<GenerateChapterCommand>,
+    output: Pick<WriterGenerationEffect, "projectId" | "taskId" | "usageEventIds"> & { readonly sha?: string }
+  ): Promise<ChapterRecord> => {
+    const current = await lockWriterChapter(tx, output.projectId, command.chapterId);
+    if ((await linkStatus(tx, current, command.ruleId)) === "conflict") {
+      const terminal = terminalFailure({
+        taskId: output.taskId,
+        chapterId: command.chapterId,
+        usageEventIds: output.usageEventIds,
+        errorCode: "rule.not_found",
+        params: { rule_id: command.ruleId },
+        retryable: false
+      });
+      // 归属已确定冲突，旧任务不可再送审。Git 已返回时只将 SHA 留在失败审计中供对账。
+      throw new WriterTerminalOperationError(
+        terminal,
+        deps.toTerminalSnapshot(terminal),
+        undefined,
+        output.sha
+      );
+    }
+    return current;
+  };
+
   const persistOutputPrepared = async (
     ctx: TenantContext,
     requestContext: RequestContext,
@@ -1170,6 +1208,12 @@ export function createWriterGenerationService(
     deps.withTenantTransaction(
       ctx,
       async (tx) => {
+        // 已准备的输出会阻止手写。已知归属冲突时不留下可能外写的标记。
+        await requireWriterAssignment(tx, command, {
+          projectId,
+          taskId,
+          usageEventIds: expectedUsageEventIds
+        });
         const usageRows = assertWriterUsageEvidence(
           await tx.usage.listTaskUsage(taskId, command.chapterId),
           ctx,
@@ -1232,11 +1276,7 @@ export function createWriterGenerationService(
       async (tx) => {
         // 上下文准备不持锁。回到短事务时按目录、原章、本章安排顺序锁定，
         // 与 PATCH 共用行锁并重读工作稿，不能依赖准备时的章节版本。
-        if ((await tx.materials.lockCatalog(resources.project.id, "share")) === null)
-          throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-        let current = await tx.chapters.lockChapterForDraftWrite(command.chapterId);
-        if (current?.projectId !== resources.project.id)
-          throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
+        let current = await lockWriterChapter(tx, resources.project.id, command.chapterId);
         if (current.draftContentTemp !== null) throw invalidWriterStart(current);
         const rule = await selectChapterRule(tx, current, command.ruleId, true);
         if (rule === null) {
@@ -1408,7 +1448,8 @@ export function createWriterGenerationService(
     state: Readonly<FailureRuntimeState>,
     terminal: Extract<WriterTerminalOutcome, { completionStatus: "failed" | "cancelled" }>,
     llmCompletion: Readonly<WriterLlmCompletionEvidence> | null,
-    llmFailure: Readonly<WriterLlmFailureEvidence> | null
+    llmFailure: Readonly<WriterLlmFailureEvidence> | null,
+    unregisteredGitRef?: string
   ): Promise<void> => {
     const current = await tx.chapters.findChapterById(state.chapterId);
     if (current === null) throw new DomainError("chapter.not_found");
@@ -1522,6 +1563,7 @@ export function createWriterGenerationService(
       tenantId: ctx.tenantId,
       projectId: state.projectId,
       kind: "agent.task_failed",
+      ...(unregisteredGitRef === undefined ? {} : { gitRef: unregisteredGitRef }),
       actorType: "writer",
       actorId: ctx.userId,
       entityRef: { kind: "chapter", id: state.chapterId },
@@ -1542,10 +1584,12 @@ export function createWriterGenerationService(
     requestContext: RequestContext,
     command: Readonly<GenerateChapterCommand>,
     effect: Readonly<WriterGenerationEffect>,
+    assertActive: () => void,
     onRequest: (requestId: UUIDv7) => void
   ): Promise<Extract<WriterTerminalOutcome, { completionStatus: "succeeded" }>> => {
-    const current = await tx.chapters.findChapterById(command.chapterId);
-    if (current === null) throw new DomainError("chapter.not_found");
+    const current = await requireWriterAssignment(tx, command, effect);
+    // 等目录或章节锁期间续租可能失败。事务内只检查本地失权信号，不持锁访问 Valkey。
+    assertActive();
     const done = await tx.chapters.transitionChapterState({
       chapterId: command.chapterId,
       fromStatus: "DRAFTING",
@@ -1691,6 +1735,7 @@ export function createWriterGenerationService(
       basis: effect.reviewBasis,
       cause: generated
     });
+    assertActive();
     onRequest(autoRequest.eventId);
 
     return {
@@ -1873,7 +1918,8 @@ export function createWriterGenerationService(
           runtime.failureState,
           error.terminal,
           runtime.llmCompletion,
-          runtime.llmFailure
+          runtime.llmFailure,
+          error.unregisteredGitRef
         );
       };
 
@@ -2352,8 +2398,12 @@ export function createWriterGenerationService(
                   );
                 }
 
+                await emit({
+                  type: "progress",
+                  taskId: persistedOperation.task_id,
+                  stage: "committing_git"
+                });
                 await assertExecutionAuthority("streaming", taskUsageEventIds);
-
                 const contentHash = sha256Hex(gatewayResult.content);
                 const outputEvidence = await persistOutputPrepared(
                   effectCtx,
@@ -2367,13 +2417,7 @@ export function createWriterGenerationService(
                   taskUsageEventIds,
                   gatewayContentChunks
                 );
-                await emit({
-                  type: "progress",
-                  taskId: persistedOperation.task_id,
-                  stage: "committing_git"
-                });
-                // output_prepared 与 progress observer 都含 await；真正调用 Git 前必须重新读 owner token，
-                // 不能把内容安全后的检查当作仍然新鲜的写许可。
+                // 等待章节锁、核对归属和落检查点都可能耗时。Git 调用前必须重新读 owner token。
                 await assertExecutionAuthority("streaming", taskUsageEventIds);
                 let commit;
                 try {
@@ -2459,12 +2503,22 @@ export function createWriterGenerationService(
             },
             async (tx, effect) => {
               try {
-                if (taskAbort.signal.aborted) {
-                  throwExecutionAuthorityFailure("post_git", effect.usageEventIds, taskAbort.signal.reason);
-                }
-                return await finalizeWriter(tx, ctx, requestContext, command, effect, (requestId) => {
-                  wakeRequestId = requestId;
-                });
+                const assertActive = () => {
+                  if (taskAbort.signal.aborted)
+                    throwExecutionAuthorityFailure("post_git", effect.usageEventIds, taskAbort.signal.reason);
+                };
+                assertActive();
+                return await finalizeWriter(
+                  tx,
+                  ctx,
+                  requestContext,
+                  command,
+                  effect,
+                  assertActive,
+                  (requestId) => {
+                    wakeRequestId = requestId;
+                  }
+                );
               } catch (error) {
                 if (error instanceof ConflictDomainError) {
                   const errorCode: WriterStreamErrorCode =

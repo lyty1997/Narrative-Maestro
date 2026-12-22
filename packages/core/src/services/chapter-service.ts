@@ -29,6 +29,7 @@ import type { CreateChapterReviewDecisionCommand } from "../domain/commands.ts";
 import type { LastDraftAdoption } from "../repositories/material-repository.ts";
 import type { CurrentChapterApproval } from "../repositories/chapter-version-repository.ts";
 import type { ChapterCatalog } from "../repositories/catalog-repository.ts";
+import { readChapterPlan, type SelectedRule } from "./chapter-plan.ts";
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import type { ReviewReportRecord } from "../domain/review-report.ts";
 import { DomainError } from "../errors.ts";
@@ -107,6 +108,14 @@ export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadM
     includeAdoptions?: boolean
   ): Promise<ChapterWorkbench>;
   getCatalog(ctx: TenantContext, projectId: ProjectId): Promise<ChapterCatalog>;
+  getChapterPlan(
+    ctx: TenantContext,
+    chapterId: ChapterId
+  ): Promise<{
+    projectId: ProjectId;
+    chapterId: ChapterId;
+    rule: SelectedRule | null;
+  }>;
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
   getDraft(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDraft>;
   // API 详情读取：在同一 tenant transaction 返回章节与最近未删除审核报告。
@@ -236,6 +245,18 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
 
     getChapter,
     getWorkbench,
+    getChapterPlan(ctx, chapterId) {
+      return deps.withTenantTransaction(
+        ctx,
+        async (tx) => {
+          const chapter = await requireVisibleChapter(tx, chapterId);
+          await requireOwningProject(tx, chapter.projectId, chapterId);
+          const rule = await readChapterPlan(tx, chapter);
+          return { projectId: chapter.projectId, chapterId: chapter.id, rule };
+        },
+        { readSnapshot: true }
+      );
+    },
     getCatalog(ctx, projectId) {
       return deps.withTenantTransaction(ctx, async (tx) => {
         const catalog = await tx.catalog.read(projectId);

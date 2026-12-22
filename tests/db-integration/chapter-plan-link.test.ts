@@ -5,7 +5,8 @@
  */
 
 import { prepareChapterReviewContext } from "../../packages/core/src/services/chapter-review-basis.ts";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { PgRuleRepository } from "../../packages/core/src/repositories/pg/rule-repository.ts";
 import { z } from "zod";
 import { createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { openAuthorFixture, type AuthorBook, type AuthorFixture } from "./author-fixture.ts";
@@ -47,8 +48,169 @@ async function chapter(who: AuthorBook, n = 1, volume = who.volume): Promise<str
 const url = (w: AuthorBook, id: string): string => w.p + "/materials/chapter_plan/" + id;
 const input = (id: string) => ({ revision: 1, chapter_id: id, chapter_revision: 1 });
 const key = (): string => "material.confirm:" + uuid();
+const readPlan = (w: AuthorBook, chapterId: string) =>
+  f.request(w, "/api/v1/chapters/" + chapterId + "/plan");
+const patchIntent = (w: AuthorBook, rule: string, chapterId: string, revision = 1) =>
+  f.request(
+    w,
+    "/api/v1/rules/" + rule,
+    {
+      chapter_id: chapterId,
+      revision,
+      hook_design: {
+        ending_hook: "暗号",
+        author_intents: [{ id: w.volume, kind: "suspense", summary: "只留脚印" }]
+      }
+    },
+    undefined,
+    "PATCH"
+  );
 
 describe("作者确认的本章安排", () => {
+  it("按原章读取时两端都未关联才用旧位置，作者确认后只归目标章所有", async () => {
+    const w = await f.author(),
+      other = await f.author();
+    const a = idOf((await plan(w)).body);
+    const old = await chapter(w);
+    const target = await chapter(w, 18);
+    const response = (id: string, match: "confirmed" | "position" | null) => ({
+      status: 200,
+      cache: "no-store",
+      body: {
+        data: {
+          project_id: w.project,
+          chapter_id: id,
+          match,
+          rule: match ? { id: a, chapter_number: 1, volume_id: w.volume, detailed_outline: planText } : null
+        }
+      }
+    });
+    expect(await readPlan(w, old)).toMatchObject(response(old, "position"));
+    expect(await readPlan(w, target)).toMatchObject(response(target, null));
+    expect(await f.tx(w, (tx) => tx.materials.links(w.project, a, old))).toHaveLength(0);
+    expect((await f.request(w, url(w, a) + "/confirmations", input(target), key())).status).toBe(201);
+    expect(await readPlan(w, old)).toMatchObject(response(old, null));
+    expect(await readPlan(w, target)).toMatchObject(response(target, "confirmed"));
+    const inaccessible = { status: 404, body: { error_code: "chapter.not_found" } };
+    expect(await readPlan(other, target)).toMatchObject(inaccessible);
+    expect(await readPlan(w, uuid())).toMatchObject(inaccessible);
+    expect((await readPlan({ ...w, cookie: "" }, target)).status).toBe(401);
+    await f.sql`UPDATE chapters SET deleted_at=now() WHERE id=${target}`;
+    expect(await readPlan(w, target)).toMatchObject(inaccessible);
+    expect(await readPlan(w, old)).toMatchObject(response(old, null));
+  });
+
+  it("打开侧栏后另一窗口关联到别章，旧章即使猜到正确版本也不能改动，且不泄露安排", async () => {
+    const w = await f.author(),
+      foreign = await f.author();
+    const a = idOf((await plan(w)).body);
+    const old = await chapter(w);
+    const target = await chapter(w, 18);
+    expect((await f.request(w, url(w, a) + "/confirmations", input(target), key())).status).toBe(201);
+    for (const id of [old, await chapter(foreign), uuid()]) {
+      for (const revision of [2, 1]) {
+        const denied = await patchIntent(w, a, id, revision);
+        expect(denied).toMatchObject({ status: 404, body: { error_code: "rule.not_found" } });
+        expect(denied.body).not.toHaveProperty("current");
+      }
+    }
+    expect(await f.tx(w, (tx) => tx.rules.findRuleById(a))).toMatchObject({
+      revision: 1,
+      hookDesign: { author_intents: [{ summary: "留白" }] }
+    });
+    expect(await patchIntent(w, a, target)).toMatchObject({
+      status: 200,
+      body: { data: { id: a, revision: 2 } }
+    });
+    expect(await patchIntent(w, a, target)).toMatchObject({
+      status: 409,
+      body: { error_code: "rule.revision_conflict" }
+    });
+    expect(await readPlan(w, target)).toMatchObject({
+      body: { data: { rule: { hook_design: { author_intents: [{ summary: "只留脚印" }] } } } }
+    });
+  });
+
+  it("旧位置仍可保存，直到实际更新时目录锁一直阻止竞争关联", async () => {
+    const w = await f.author();
+    const a = idOf((await plan(w)).body),
+      id = await chapter(w);
+    const take = () => f.sql`SELECT id FROM projects WHERE id=${w.project} FOR UPDATE NOWAIT`;
+    let blocked = false;
+    const spy = vi.spyOn(PgRuleRepository.prototype, "updateRule").mockImplementationOnce(async function (
+      this: PgRuleRepository,
+      patch
+    ) {
+      await expect(take()).rejects.toMatchObject({ code: "55P03" });
+      blocked = true;
+      spy.mockRestore();
+      return this.updateRule(patch);
+    });
+    try {
+      expect((await patchIntent(w, a, id)).status).toBe(200);
+      expect(blocked).toBe(true);
+      expect(await take()).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("同号章已有跨卷关联，原安排所在卷失效后也不退回同号安排", async () => {
+    const w = await f.author();
+    const volume = uuid();
+    await f.sql`INSERT INTO volumes(tenant_id,project_id,id,volume_number,title,chapter_range)
+      VALUES(${w.tenantId},${w.project},${volume},2,'后卷','[1,100001)')`;
+    const own = idOf((await plan(w)).body),
+      other = idOf((await plan(w, volume)).body);
+    const id = await chapter(w);
+    expect((await f.request(w, url(w, other) + "/confirmations", input(id), key())).status).toBe(201);
+    expect(await readPlan(w, id)).toMatchObject({
+      body: { data: { match: "confirmed", rule: { id: other } } }
+    });
+    expect((await patchIntent(w, own, id)).status).toBe(404);
+    await f.sql`UPDATE volumes SET deleted_at=now() WHERE id=${volume}`;
+    expect(await readPlan(w, id)).toMatchObject({ status: 200, body: { data: { match: null, rule: null } } });
+    expect((await patchIntent(w, own, id)).status).toBe(404);
+    expect((await patchIntent(w, other, id)).status).toBe(404);
+  });
+
+  it("核对安排时同时保护它所在的活动卷，提交后才可撤卷", async () => {
+    const w = await f.author();
+    const id = idOf((await plan(w)).body);
+    const take = () => f.sql`SELECT id FROM volumes WHERE id=${w.volume} FOR UPDATE NOWAIT`;
+    await f.tx(w, async (tx) => {
+      expect(await tx.rules.lockRuleForReviewBasis(id)).toMatchObject({ id });
+      await expect(take()).rejects.toMatchObject({ code: "55P03" });
+    });
+    expect(await take()).toHaveLength(1);
+  });
+
+  it.each([false, true])("安排所属卷被删除后确认和查回均不可见，重放 %s", async (replay) => {
+    const w = await f.author();
+    const volume = uuid();
+    await f.sql`INSERT INTO volumes(tenant_id,project_id,id,volume_number,title,chapter_range)
+      VALUES(${w.tenantId},${w.project},${volume},2,'已撤下的卷','[1,100001)')`;
+    const id = await chapter(w, 18);
+    const hidden = idOf((await plan(w, volume)).body);
+    const active = idOf((await plan(w)).body);
+    const operation = key();
+    const confirm = () => f.request(w, url(w, hidden) + "/confirmations", input(id), operation);
+    if (replay) expect((await confirm()).status).toBe(201);
+    await f.sql`UPDATE volumes SET deleted_at=now() WHERE id=${volume}`;
+    const missing = { status: 404, body: { error_code: "rule.not_found" } };
+    expect(await f.request(w, url(w, hidden) + "/versions")).toMatchObject(missing);
+    expect(await confirm()).toMatchObject(missing);
+    expect((await f.request(w, w.p + "/rules?chapter_number=1")).body).toMatchObject({
+      data: [{ id: active }]
+    });
+    expect(await f.tx(w, (tx) => tx.rules.findRuleById(hidden))).toBeNull();
+    const links = await f.tx(w, (tx) => tx.materials.links(w.project, hidden, id));
+    expect(links).toHaveLength(replay ? 1 : 0);
+    if (!replay) {
+      expect((await f.request(w, url(w, active) + "/confirmations", input(id), key())).status).toBe(201);
+    }
+  });
+
   it("两卷同号分别建计划，单独确认一份，换卷和改写后按原身份读取旧依据", async () => {
     const who = await f.author(),
       v = uuid();

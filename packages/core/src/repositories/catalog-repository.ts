@@ -10,6 +10,7 @@ export interface ChapterCatalog {
   readonly revision: number;
   readonly storyOrderRevision: number;
   readonly numbering: "continuous" | "per_volume";
+  readonly volumes: readonly { id: VolumeId; number: number; title: string }[];
   readonly chapters: readonly {
     readonly id: ChapterId;
     readonly volumeId: VolumeId;

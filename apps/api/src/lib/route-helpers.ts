@@ -52,6 +52,17 @@ export function requireUuidParam(
   return value;
 }
 
+// 只允许显式、单次选择扩展读取。未提供开关时返回原响应。
+export function includeField(c: Context<AppEnv>, field: string): boolean {
+  const args = c.req.queries(field) ?? [];
+  if (args.length > 1 || args.some((value) => value !== "true" && value !== "false"))
+    throw new AppError("request.validation_failed", {
+      params: { field },
+      logMessage: field + " 应为单个布尔值"
+    });
+  return args[0] === "true";
+}
+
 // 解析后的分页查询：domain PageQuery + 原样回传给前端的 cursor（用于回填 wire PageMeta.cursor）。
 export interface ParsedPageQuery {
   readonly query: PageQuery;

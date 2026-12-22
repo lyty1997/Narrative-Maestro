@@ -91,6 +91,7 @@ export interface DeleteOutlineCommand {
 
 export interface PatchRuleCommand {
   ruleId: RuleId;
+  chapterId?: ChapterId;
   revision: number;
   detailedOutline?: string;
   writingConstraints?: Readonly<Record<string, unknown>>;
@@ -143,6 +144,8 @@ export interface SaveDraftCommand {
 export interface DiscardDraftCommand {
   chapterId: ChapterId;
   expectedDraftRevision: number;
+  // 撤销无工作稿的采纳才需恢复当时的正式版（也可能尚无版本）。
+  originalBase?: Pick<SaveDraftCommand, "expectedRevision" | "expectedBaseGitRef">;
 }
 
 /** Writer M1 生成命令；Rule 身份与显式 revision 都进入 request hash。 */

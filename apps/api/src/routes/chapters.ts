@@ -29,6 +29,7 @@ import type {
 } from "@narrative-maestro/core";
 import {
   ChapterDetailQuerySchema,
+  ChapterPlanSchema,
   ChapterGenerateRequestSchema,
   ChapterPublishWireSchema,
   ChapterRevertWireSchema,
@@ -45,7 +46,7 @@ import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
 import { createWriterSseChannel } from "../lib/writer-sse-channel.ts";
-import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
+import { includeField, parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import {
   chapterPublishResultToVersionResource,
   chapterDetailToResource,
@@ -60,6 +61,7 @@ import {
 } from "../lib/wire/chapter-mapper.ts";
 import { WriterSseMapper, encodeWriterSseChunk } from "../lib/wire/llm-stream-mapper.ts";
 import { reviewReportRecordToSummary } from "../lib/wire/reviewer-mapper.ts";
+import { ruleRecordToResource } from "../lib/wire/rule-mapper.ts";
 import type { BusinessRouteDeps } from "./projects.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -133,18 +135,29 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>, cliEnabled
     return ok(c, chapterDetailToResource(detail));
   });
 
+  routes.get("/:chapterId/plan", async (c) => {
+    const id = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const { projectId, chapterId, rule } = await deps.chapterService.getChapterPlan(
+      c.get("tenantContext"),
+      id
+    );
+    return ok(
+      c,
+      ChapterPlanSchema.parse({
+        project_id: projectId,
+        chapter_id: chapterId,
+        match: rule ? (rule.confirmedChapterId ? "confirmed" : "position") : null,
+        rule: rule ? ruleRecordToResource(rule) : null
+      })
+    );
+  });
+
   routes.get("/:chapterId/workbench", async (c) => {
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
-    const args = c.req.queries("include_adoptions") ?? [];
-    if (args.length > 1 || args.some((value) => value !== "true" && value !== "false"))
-      throw new AppError("request.validation_failed", {
-        params: { field: "include_adoptions" },
-        logMessage: "采纳记录开关应为单个布尔值"
-      });
     const current = await deps.chapterService.getWorkbench(
       c.get("tenantContext"),
       chapterId,
-      args[0] === "true"
+      includeField(c, "include_adoptions")
     );
     return ok(c, chapterWorkbenchToResource(current));
   });
@@ -210,7 +223,13 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>, cliEnabled
   routes.post("/:chapterId/draft/discard", async (c) => {
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const body = await parseJsonBody(c, DraftDiscardRequestSchema);
-    const command: DiscardDraftCommand = { chapterId, expectedDraftRevision: body.draft_revision };
+    const command: DiscardDraftCommand = {
+      chapterId,
+      expectedDraftRevision: body.draft_revision,
+      ...("chapter_revision" in body
+        ? { originalBase: { expectedRevision: body.chapter_revision, expectedBaseGitRef: body.base_git_ref } }
+        : {})
+    };
     const outcome = await deps.chapterService.discardDraft(
       c.get("tenantContext"),
       c.get("requestContext"),

@@ -204,8 +204,9 @@ replay 不依赖 current Rule。升级前已结算的 true 命令仍可按原 ke
 
 发布和回退首次执行在 Gitea 前先核实项目与章节可见性，再检查锁值和冻结基线。不可见返回 `chapter.not_found`，不附 `current`。
 false 无需快照，但必须在 Gitea 前比较 current Rule 与 latest
-ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。最终事务再次验证最新报告并对对应 Rule 持有共享行锁至提交，
-两种提交意图在最终事务都先锁定可见的归属项目，再依次取得所需的 Rule 锁和章节锁，覆盖普通写入、无变化短路与重试恢复。预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
+ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。最终事务再次验证最新报告并对对应 Rule 持有共享行锁至提交。
+两种提交意图在最终事务都遵守[接口 §10.2](../api/m1-api-contract.md#102-通用读写与身份)的锁序，先锁可见的归属项目，再锁目标章，最后核对安排归属并按需取得 Rule 共享锁。
+与侧栏保存、确认关联保持同序，覆盖普通写入、无变化短路与重试恢复。关闭重审且预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
 true 的冻结 snapshot 随 effect 进入 tx2，不在外部写后以 current Rule 替换。
 
 0. **无变化短路（D10 / #74 / #175 / #329）**。`reused=true` 且 `findByGitRef(chapterId, sha)` 命中已登记版本时，
