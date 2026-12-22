@@ -626,22 +626,28 @@ describe("Outline create form", () => {
       createElement(OutlineCreateFormView, { controller: owner, parents: [{ id: ROOT, title: "根" }] })
     );
     fireEvent.change(screen.getByLabelText("标题"), { target: { value: "子" } });
-    fireEvent.change(screen.getByLabelText("父节点"), { target: { value: ROOT } });
-    fireEvent.change(screen.getByLabelText("Metadata JSON"), { target: { value: "[]" } });
-    expect(screen.getByRole("button", { name: "创建节点" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("上级段落"), { target: { value: ROOT } });
+    expect(screen.queryByLabelText(/JSON/u)).toBeNull();
+    const state = owner.getSnapshot();
+    act(() => {
+      owner.setForm({ ...state.form, metadata: "[]" });
+    });
+    expect(screen.getByRole("button", { name: "添加段落" })).toBeDisabled();
     expect(screen.getByRole("alert")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Metadata JSON"), { target: { value: "{}" } });
-    expect(screen.getByRole("button", { name: "创建节点" })).toBeEnabled();
+    act(() => {
+      owner.setForm(state.form);
+    });
+    expect(screen.getByRole("button", { name: "添加段落" })).toBeEnabled();
     view.rerender(createElement(OutlineCreateFormView, { controller: owner, parents: [] }));
-    expect(screen.getByRole("alert")).toHaveTextContent("父节点已不在当前树中");
-    expect(screen.getByRole("button", { name: "创建节点" })).toBeDisabled();
-    fireEvent.submit(screen.getByRole("form", { name: "创建大纲节点" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("上级段落已不在大纲中");
+    expect(screen.getByRole("button", { name: "添加段落" })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("form", { name: "创建大纲段落" }));
     await act(async () => {
       await Promise.resolve();
     });
     expect(execute).not.toHaveBeenCalled();
     await waitFor(() => {
-      expect(screen.getByLabelText("父节点")).toHaveValue(ROOT);
+      expect(screen.getByLabelText("上级段落")).toHaveValue(ROOT);
     });
   });
 });

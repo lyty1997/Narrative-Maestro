@@ -4,6 +4,8 @@
  * 文件摘要：生成 Rule 编辑草稿与按字段完整替换的 revision PATCH。
  */
 import {
+  AuthorIntentListSchema,
+  type AuthorIntent,
   RulePatchRequestSchema,
   RuleResourceSchema,
   normalizeHookDesignForPatch,
@@ -22,6 +24,11 @@ export interface RulePatchForm {
 
 export class RulePatchInputError extends Error {
   override readonly name = "RulePatchInputError";
+}
+
+// 只验证结构。展示、复制与编辑都需要保留原文，包括校验器会去掉的前后空白。
+export function isAuthorIntentList(value: unknown): value is AuthorIntent[] {
+  return AuthorIntentListSchema.safeParse(value).success;
 }
 
 export function snapshotRule(value: unknown): RuleResource {
@@ -46,7 +53,7 @@ export function rulePatchBodyFromForm(
 ): RulePatchRequest {
   let hook: Record<string, unknown> | undefined;
   if (form.hook_design !== original.hook_design) {
-    hook = parseFormJsonObject(form.hook_design, "钩子设计", RulePatchInputError);
+    hook = parseFormJsonObject(form.hook_design, "结尾安排", RulePatchInputError);
     // 仅补回未编辑的作者意图，显式列表（包括 []）优先。完整目标仍须通过大小和内容校验。
     if (!Object.hasOwn(hook, "author_intents") && Object.hasOwn(rule.hook_design, "author_intents"))
       hook["author_intents"] = rule.hook_design["author_intents"];
@@ -59,11 +66,11 @@ export function rulePatchBodyFromForm(
     ...(form.writing_constraints === original.writing_constraints
       ? {}
       : {
-          writing_constraints: parseFormJsonObject(form.writing_constraints, "写作约束", RulePatchInputError)
+          writing_constraints: parseFormJsonObject(form.writing_constraints, "写作要求", RulePatchInputError)
         }),
     ...(hook === undefined ? {} : { hook_design: hook })
   });
-  if (!parsed.success) throw new RulePatchInputError("Rule 更新字段未通过校验。");
+  if (!parsed.success) throw new RulePatchInputError("请检查本章细纲、结尾安排和创作意图。");
   const candidate = parsed.data;
   const hookDesign =
     candidate.hook_design === undefined

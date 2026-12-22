@@ -60,10 +60,10 @@ describe("#188 冻结意图与手工重做", () => {
         throw new Error("请求中断");
       });
       await click(saveIntent);
-      const dialog = await screen.findByRole("dialog", { name: "Rule 已发生版本冲突" });
+      const dialog = await screen.findByRole("dialog", { name: "这份安排有两个版本" });
       expect(dialog).toHaveTextContent(localText);
       expect(dialog).toHaveTextContent(alternate);
-      await click("复制本地值");
+      await click("复制我的修改");
       await waitFor(() => {
         expect(copy).toHaveBeenCalledWith(expect.stringContaining(localText));
       });
@@ -71,11 +71,11 @@ describe("#188 冻结意图与手工重做", () => {
       retained();
       expect(source()).toHaveValue("保留本页正文。");
       expect(summary()).toBeDisabled();
-      const first = button("查看 Rule 冲突");
+      const first = button("对比章节安排");
       fireEvent.click(old);
       fireEvent.submit(panel().getByRole("form"));
       fireEvent.click(first);
-      await click("加载服务端版本");
+      await click("打开最新版本");
       await waitFor(() => {
         expect(summary()).toHaveValue(alternate);
       });

@@ -216,40 +216,37 @@ afterEach(async () => {
 });
 
 describe("Outline workspace page", () => {
-  it.each(["目标匹配", "内容分叉", "节点消失"])(
-    "未知 PATCH 后重新读取：%s，只发一次写请求",
-    async (outcome) => {
-      const root = { ...resource(ROOT, "节点甲", null), children: [] };
-      const api = backend([root]);
-      const patch = vi.fn(() => Promise.reject(new TypeError("响应丢失")));
-      vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
-        init?.method === "PATCH" ? patch() : api.fetchMock(url, init)
-      );
-      mount();
-      fireEvent.click(await screen.findByRole("button", { name: "节点甲" }));
-      fireEvent.change(screen.getByLabelText("正文"), { target: { value: "我的修改" } });
-      fireEvent.click(screen.getByRole("button", { name: "保存" }));
-      const oldRetry = await screen.findByRole("button", { name: "确认后再次保存" });
-      const updated = { ...root, revision: 2, body: outcome === "目标匹配" ? "我的修改" : "其他作者" };
-      api.setNodes(outcome === "节点消失" ? [] : [updated]);
-      fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
-      if (outcome === "目标匹配") {
-        await waitFor(() => expect(screen.getByLabelText("正文")).toBeEnabled());
-        expect(screen.getByLabelText("正文")).toHaveValue("我的修改");
-      } else if (outcome === "内容分叉") {
-        const dialog = await screen.findByRole("dialog");
-        expect(within(dialog).getByText(/我的修改/u)).toBeInTheDocument();
-        expect(within(dialog).getByText(/其他作者/u)).toBeInTheDocument();
-      } else {
-        const retained = await screen.findByRole("region", { name: "不在当前树中的节点操作" });
-        expect(within(retained).getByText(/我的修改/u)).toBeInTheDocument();
-        expect(within(retained).queryByRole("button", { name: "重新读取结果" })).toBeNull();
-      }
-      expect(screen.queryByRole("button", { name: "确认后再次保存" })).toBeNull();
-      fireEvent.click(oldRetry);
-      expect(patch).toHaveBeenCalledTimes(1);
+  it.each(["目标匹配", "内容分叉", "节点消失"])("未知 PATCH 后刷新：%s，只发一次写请求", async (outcome) => {
+    const root = { ...resource(ROOT, "节点甲", null), children: [] };
+    const api = backend([root]);
+    const patch = vi.fn(() => Promise.reject(new TypeError("响应丢失")));
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+      init?.method === "PATCH" ? patch() : api.fetchMock(url, init)
+    );
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "节点甲" }));
+    fireEvent.change(screen.getByLabelText("正文"), { target: { value: "我的修改" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    const oldRetry = await screen.findByRole("button", { name: "确认后再次保存" });
+    const updated = { ...root, revision: 2, body: outcome === "目标匹配" ? "我的修改" : "其他作者" };
+    api.setNodes(outcome === "节点消失" ? [] : [updated]);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    if (outcome === "目标匹配") {
+      await waitFor(() => expect(screen.getByLabelText("正文")).toBeEnabled());
+      expect(screen.getByLabelText("正文")).toHaveValue("我的修改");
+    } else if (outcome === "内容分叉") {
+      const dialog = await screen.findByRole("dialog");
+      expect(within(dialog).getByText(/我的修改/u, { selector: "pre" })).toBeInTheDocument();
+      expect(within(dialog).getByText(/其他作者/u)).toBeInTheDocument();
+    } else {
+      const retained = await screen.findByRole("region", { name: "已不在大纲中的段落" });
+      expect(within(retained).getByText(/我的修改/u)).toBeInTheDocument();
+      expect(within(retained).queryByRole("button", { name: "查看操作结果" })).toBeNull();
     }
-  );
+    expect(screen.queryByRole("button", { name: "确认后再次保存" })).toBeNull();
+    fireEvent.click(oldRetry);
+    expect(patch).toHaveBeenCalledTimes(1);
+  });
 
   it("权威树移除未编辑节点后立即释放会话订阅", async () => {
     const api = backend([{ ...resource(ROOT, "将消失的节点", null), children: [] }]);
@@ -265,15 +262,15 @@ describe("Outline workspace page", () => {
       return release;
     });
     fireEvent.click(choose);
-    await screen.findByRole("form", { name: "编辑大纲节点" });
+    await screen.findByRole("form", { name: "编辑大纲段落" });
     expect(releases).toHaveLength(1);
     api.setNodes([]);
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
-    await screen.findByRole("button", { name: "创建首个节点" });
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await screen.findByRole("button", { name: "写第一段大纲" });
     await waitFor(() => {
       expect(releases[0]).toHaveBeenCalledOnce();
     });
-    expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "编辑大纲段落" })).toBeNull();
   });
 
   it.each(["保存", "确认删除"])("同一事件中切换节点后，旧表单不能%s，重新选中仍有草稿", async (action) => {
@@ -284,9 +281,9 @@ describe("Outline workspace page", () => {
     vi.stubGlobal("fetch", api.fetchMock);
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "节点甲" }));
-    const form = screen.getByRole("form", { name: "编辑大纲节点" });
+    const form = screen.getByRole("form", { name: "编辑大纲段落" });
     fireEvent.change(within(form).getByLabelText("正文"), { target: { value: "甲的草稿" } });
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     const oldAction = screen.getByRole("button", { name: action });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "节点乙" }));
@@ -314,15 +311,15 @@ describe("Outline workspace page", () => {
     });
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "原节点" }));
-    const form = screen.getByRole("form", { name: "编辑大纲节点" });
+    const form = screen.getByRole("form", { name: "编辑大纲段落" });
     fireEvent.change(within(form).getByLabelText("正文"), { target: { value: "可复制的本地正文" } });
     api.setNodes([]);
-    if (action === "确认删除") fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    if (action === "确认删除") fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     const submit = screen.getByRole("button", { name: action === "确认删除" ? action : "保存" });
     fireEvent.click(submit);
-    const retained = await screen.findByRole("region", { name: "不在当前树中的节点操作" });
+    const retained = await screen.findByRole("region", { name: "已不在大纲中的段落" });
     expect(within(retained).getByText(/可复制的本地正文/u)).toBeVisible();
-    expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "编辑大纲段落" })).toBeNull();
     fireEvent.click(submit);
     expect(writes).toHaveBeenCalledTimes(1);
   });
@@ -342,14 +339,14 @@ describe("Outline workspace page", () => {
       fireEvent.change(screen.getByLabelText("正文"), { target: { value: "需要取回的正文" } });
       api.setNodes([]);
       rejectRead = true;
-      if (action === "确认删除") fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+      if (action === "确认删除") fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
       fireEvent.click(screen.getByRole("button", { name: action }));
       await screen.findByText("大纲加载失败");
       expect(screen.getByText(/需要取回的正文/u)).toBeVisible();
       expect(screen.queryByRole("button", { name: action })).toBeNull();
       rejectRead = false;
-      fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
-      const retained = await screen.findByRole("region", { name: "不在当前树中的节点操作" });
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      const retained = await screen.findByRole("region", { name: "已不在大纲中的段落" });
       expect(within(retained).getByText(/需要取回的正文/u)).toBeVisible();
       expect(api.writes).toHaveLength(1);
     }
@@ -368,10 +365,10 @@ describe("Outline workspace page", () => {
     });
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "原父节点" }));
-    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
-    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.click(screen.getByRole("button", { name: "新建段落" }));
+    const form = screen.getByRole("form", { name: "创建大纲段落" });
     fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "子节点" } });
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(finishRead).toBeDefined();
@@ -388,7 +385,7 @@ describe("Outline workspace page", () => {
         await Promise.resolve();
       });
     }
-    await waitFor(() => expect(within(form).getByRole("button", { name: "创建节点" })).toBeDisabled());
+    await waitFor(() => expect(within(form).getByRole("button", { name: "添加段落" })).toBeDisabled());
   });
 
   it("删除响应丢失并读回叶子后离页，回到同一会话以冻结的身份和正文继续", async () => {
@@ -409,21 +406,21 @@ describe("Outline workspace page", () => {
     const first = mount();
     fireEvent.click(await screen.findByRole("button", { name: "待删除" }));
     fireEvent.change(screen.getByLabelText("正文"), { target: { value: "删除前的草稿" } });
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
-    await screen.findByRole("button", { name: "继续确认删除" });
+    await screen.findByRole("button", { name: "查看删除结果" });
     first.view.unmount();
     const other = mount(OTHER, first.client);
-    await screen.findByRole("button", { name: "创建首个节点" });
+    await screen.findByRole("button", { name: "写第一段大纲" });
     expect(screen.queryByText(/删除前的草稿/u)).toBeNull();
     other.view.unmount();
     const otherLogin = mount();
     fireEvent.click(await screen.findByRole("button", { name: "待删除" }));
-    expect(screen.getByRole("button", { name: "删除节点" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "删除段落" })).toBeEnabled();
     otherLogin.view.unmount();
     mount(PROJECT, first.client);
     fireEvent.click(await screen.findByRole("button", { name: /待删除/u }));
-    const resume = await screen.findByRole("button", { name: "继续确认删除" });
+    const resume = await screen.findByRole("button", { name: "查看删除结果" });
     expect(screen.getByDisplayValue("删除前的草稿")).toBeDisabled();
     expect(attempts).toHaveLength(1);
     fireEvent.click(resume);
@@ -455,7 +452,7 @@ describe("Outline workspace page", () => {
     });
     const first = mount();
     fireEvent.click(await screen.findByRole("button", { name: "将被删除" }));
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     try {
       await waitFor(() => {
@@ -470,17 +467,17 @@ describe("Outline workspace page", () => {
       });
     }
     const second = mount(PROJECT, first.client);
-    fireEvent.click(await screen.findByRole("button", { name: "重新读取" }));
-    await screen.findByRole("button", { name: "创建首个节点" });
+    fireEvent.click(await screen.findByRole("button", { name: "刷新" }));
+    await screen.findByRole("button", { name: "写第一段大纲" });
     if (phase === "删除响应") {
-      fireEvent.click(await screen.findByRole("button", { name: "重新读取删除结果" }));
+      fireEvent.click(await screen.findByRole("button", { name: "查看删除结果" }));
     }
     const confirmation = await screen.findByRole("region", { name: "已确认的删除" });
-    expect(within(confirmation).getByText("节点删除已确认。")).toBeVisible();
+    expect(within(confirmation).getByText("段落已删除。")).toBeVisible();
     fireEvent.click(within(confirmation).getByRole("button", { name: "关闭" }));
     second.view.unmount();
     mount(PROJECT, first.client);
-    await screen.findByRole("button", { name: "创建首个节点" });
+    await screen.findByRole("button", { name: "写第一段大纲" });
     expect(screen.queryByRole("region", { name: "已确认的删除" })).toBeNull();
     expect(api.writes).toHaveLength(1);
   });
@@ -511,32 +508,32 @@ describe("Outline workspace page", () => {
         throw new TypeError("响应丢失");
       });
       const first = mount();
-      fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
-      const form = within(screen.getByRole("form", { name: "创建大纲节点" }));
+      fireEvent.click(await screen.findByRole("button", { name: "写第一段大纲" }));
+      const form = within(screen.getByRole("form", { name: "创建大纲段落" }));
       fireEvent.change(form.getByLabelText("标题"), { target: { value: "无显式排序" } });
-      fireEvent.click(form.getByRole("button", { name: "创建节点" }));
+      fireEvent.click(form.getByRole("button", { name: "添加段落" }));
       await waitFor(() => {
         expect(committed.size).toBe(1);
       });
-      if (phase === "响应已丢失") await screen.findByRole("button", { name: "继续确认" });
+      if (phase === "响应已丢失") await screen.findByRole("button", { name: "查看创建结果" });
       first.view.unmount();
       act(() => {
         finish?.();
       });
       const other = mount(OTHER, first.client);
-      await screen.findByRole("button", { name: "新建节点" });
-      expect(screen.queryByRole("button", { name: "继续确认" })).toBeNull();
+      await screen.findByRole("button", { name: "新建段落" });
+      expect(screen.queryByRole("button", { name: "查看创建结果" })).toBeNull();
       other.view.unmount();
       const freshSession = mount();
-      await screen.findByRole("button", { name: "新建节点" });
-      expect(screen.queryByRole("button", { name: "继续确认" })).toBeNull();
+      await screen.findByRole("button", { name: "新建段落" });
+      expect(screen.queryByRole("button", { name: "查看创建结果" })).toBeNull();
       freshSession.view.unmount();
       mount(PROJECT, first.client);
-      const resume = await screen.findByRole("button", { name: "继续确认" });
+      const resume = await screen.findByRole("button", { name: "查看创建结果" });
       expect(attempts).toHaveLength(1);
       expect(screen.getByDisplayValue("无显式排序")).toBeDisabled();
       fireEvent.click(resume);
-      await screen.findByRole("form", { name: "编辑大纲节点" });
+      await screen.findByRole("form", { name: "编辑大纲段落" });
       expect(attempts).toHaveLength(2);
       expect(attempts[1]).toEqual(attempts[0]);
       expect(attempts[0]?.key).toMatch(/^outline\.create:/u);
@@ -556,22 +553,22 @@ describe("Outline workspace page", () => {
     );
     const { view, client } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "父卷" }));
-    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
-    const form = within(screen.getByRole("form", { name: "创建大纲节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建段落" }));
+    const form = within(screen.getByRole("form", { name: "创建大纲段落" }));
     fireEvent.change(form.getByLabelText("标题"), { target: { value: "保留的子节点" } });
-    fireEvent.click(form.getByRole("button", { name: "创建节点" }));
-    await form.findByRole("button", { name: "继续确认" });
+    fireEvent.click(form.getByRole("button", { name: "添加段落" }));
+    await form.findByRole("button", { name: "查看创建结果" });
     view.unmount();
     mount(PROJECT, client);
-    fireEvent.click(await screen.findByRole("button", { name: "继续确认" }));
-    await screen.findByText(/大纲节点顺序发生冲突/u);
+    fireEvent.click(await screen.findByRole("button", { name: "查看创建结果" }));
+    await screen.findByText(/大纲顺序有变化/u);
     expect(screen.getByLabelText("标题")).toHaveValue("保留的子节点");
-    expect(screen.getByLabelText("父节点")).toHaveValue(ROOT);
+    expect(screen.getByLabelText("上级段落")).toHaveValue(ROOT);
     fireEvent.click(screen.getByRole("button", { name: "收起" }));
-    expect(screen.queryByRole("form", { name: "创建大纲节点" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
-    expect(screen.getByLabelText("父节点")).toHaveValue(ROOT);
-    expect(screen.getByText(/大纲节点顺序发生冲突/u)).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "创建大纲段落" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "新建段落" }));
+    expect(screen.getByLabelText("上级段落")).toHaveValue(ROOT);
+    expect(screen.getByText(/大纲顺序有变化/u)).toBeInTheDocument();
     expect(post).toHaveBeenCalledTimes(2);
   });
 
@@ -589,22 +586,22 @@ describe("Outline workspace page", () => {
       return api.fetchMock(url, init);
     });
     mount();
-    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
-    const form = within(screen.getByRole("form", { name: "创建大纲节点" }));
+    fireEvent.click(await screen.findByRole("button", { name: "写第一段大纲" }));
+    const form = within(screen.getByRole("form", { name: "创建大纲段落" }));
     fireEvent.change(form.getByLabelText("标题"), { target: { value: "保留的草稿" } });
-    fireEvent.change(form.getByLabelText("数字排序"), { target: { value: "0" } });
-    fireEvent.click(form.getByRole("button", { name: "创建节点" }));
+    fireEvent.change(form.getByLabelText("排列顺序"), { target: { value: "0" } });
+    fireEvent.click(form.getByRole("button", { name: "添加段落" }));
     await screen.findByText("大纲加载失败");
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await screen.findByRole("button", { name: "已占用" });
-    const create = screen.getByRole("button", { name: "创建节点" });
+    const create = screen.getByRole("button", { name: "添加段落" });
     await waitFor(() => {
       expect(create).toBeEnabled();
-      expect(screen.queryByText("权威树刷新失败，请重新读取大纲。")).toBeNull();
+      expect(screen.queryByText("暂时看不到更新后的大纲，请重新加载。")).toBeNull();
     });
     expect(screen.getByLabelText("标题")).toHaveValue("保留的草稿");
-    expect(screen.getByLabelText("数字排序")).toHaveValue("0");
-    expect(screen.getByText(/大纲节点顺序发生冲突/u)).toBeInTheDocument();
+    expect(screen.getByLabelText("排列顺序")).toHaveValue("0");
+    expect(screen.getByText(/大纲顺序有变化/u)).toBeInTheDocument();
     act(() => {
       fireEvent.click(create);
     });
@@ -631,22 +628,22 @@ describe("Outline workspace page", () => {
       return api.fetchMock(url, init);
     });
     const first = mount();
-    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
-    const form = within(screen.getByRole("form", { name: "创建大纲节点" }));
+    fireEvent.click(await screen.findByRole("button", { name: "写第一段大纲" }));
+    const form = within(screen.getByRole("form", { name: "创建大纲段落" }));
     fireEvent.change(form.getByLabelText("标题"), { target: { value: "已确认" } });
-    fireEvent.click(form.getByRole("button", { name: "创建节点" }));
+    fireEvent.click(form.getByRole("button", { name: "添加段落" }));
     await waitFor(() => {
       expect(held).toBeTruthy();
     });
     first.view.unmount();
     expect(held?.aborted).toBe(true);
     const second = mount(PROJECT, first.client);
-    fireEvent.click(await screen.findByRole("button", { name: "重新读取大纲" }));
-    await screen.findByRole("form", { name: "编辑大纲节点" });
+    fireEvent.click(await screen.findByRole("button", { name: "刷新大纲" }));
+    await screen.findByRole("form", { name: "编辑大纲段落" });
     second.view.unmount();
     mount(PROJECT, first.client);
     await screen.findByRole("button", { name: "已确认" });
-    expect(screen.queryByText("节点已创建，但权威树刷新失败。")).toBeNull();
+    expect(screen.queryByText("段落已添加，暂时看不到更新后的大纲。")).toBeNull();
     expect(api.writes).toHaveLength(1);
   });
 
@@ -660,17 +657,17 @@ describe("Outline workspace page", () => {
       vi.fn(() => reading)
     );
     mount();
-    expect(screen.getByText("正在读取大纲")).toBeInTheDocument();
+    expect(screen.getByText("正在加载大纲")).toBeInTheDocument();
     await act(async () => {
       resolveRead?.(envelope({ project_id: PROJECT, nodes: [] }));
       await Promise.resolve();
     });
-    expect(await screen.findByRole("button", { name: "创建首个节点" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "写第一段大纲" })).toBeInTheDocument();
   });
 
   it.each([
     ["会话失效", "auth.session_expired", 401, "登录状态已失效"],
-    ["项目缺失", "project.not_found", 404, "找不到该项目"],
+    ["项目缺失", "project.not_found", 404, "找不到这本书"],
     ["服务错误", "system.unknown", 500, "大纲加载失败"]
   ])("%s 时呈现对应页面状态", async (_label, code, status, title) => {
     vi.stubGlobal(
@@ -693,57 +690,57 @@ describe("Outline workspace page", () => {
         throw state.error instanceof Error ? state.error : new Error("大纲读取失败");
       expect(state?.status).toBe("success");
     });
-    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
-    let createForm = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.click(await screen.findByRole("button", { name: "写第一段大纲" }));
+    let createForm = screen.getByRole("form", { name: "创建大纲段落" });
     expect(within(createForm).getByLabelText("标题")).toHaveFocus();
     expect(within(createForm).getByLabelText("正文")).toBeVisible();
-    for (const label of ["数字排序", "节点类型", "Metadata JSON"]) {
+    expect(createForm).not.toHaveTextContent(/JSON|Metadata|node_type/u);
+    for (const label of ["排列顺序", "段落类型"]) {
       expect(within(createForm).getByLabelText(label)).not.toBeVisible();
     }
     fireEvent.change(within(createForm).getByLabelText("标题"), { target: { value: "第一幕" } });
-    fireEvent.click(within(createForm).getByRole("button", { name: "创建节点" }));
+    fireEvent.click(within(createForm).getByRole("button", { name: "添加段落" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "第一幕" })).toHaveAttribute("aria-pressed", "true")
     );
-    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
-    createForm = screen.getByRole("form", { name: "创建大纲节点" });
-    expect(within(createForm).getByLabelText("父节点")).toHaveValue(ROOT);
+    fireEvent.click(screen.getByRole("button", { name: "新建段落" }));
+    createForm = screen.getByRole("form", { name: "创建大纲段落" });
+    expect(within(createForm).getByLabelText("上级段落")).toHaveValue(ROOT);
     fireEvent.change(within(createForm).getByLabelText("标题"), { target: { value: "场景一" } });
-    fireEvent.click(within(createForm).getByRole("button", { name: "创建节点" }));
+    fireEvent.click(within(createForm).getByRole("button", { name: "添加段落" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "场景一" })).toHaveAttribute("aria-pressed", "true")
     );
-    const edit = screen.getByRole("form", { name: "编辑大纲节点" });
+    const edit = screen.getByRole("form", { name: "编辑大纲段落" });
     fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "场景二" } });
     fireEvent.change(within(edit).getByLabelText("正文"), { target: { value: "正文内容" } });
-    expect(within(edit).getByLabelText("Metadata JSON")).not.toBeVisible();
+    expect(within(edit).getByLabelText("排列顺序")).not.toBeVisible();
     fireEvent.click(within(edit).getByText("更多设置（可选）"));
-    expect(within(edit).getByLabelText("Metadata JSON")).toBeVisible();
-    fireEvent.change(within(edit).getByLabelText("数字排序"), { target: { value: "7" } });
-    fireEvent.change(within(edit).getByLabelText("Metadata JSON"), { target: { value: '{"tone":"明亮"}' } });
+    expect(within(edit).getByLabelText("排列顺序")).toBeVisible();
+    fireEvent.change(within(edit).getByLabelText("排列顺序"), { target: { value: "7" } });
+    expect(edit).not.toHaveTextContent(/Metadata|JSON/u);
     fireEvent.click(within(edit).getByRole("button", { name: "保存" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "场景二" })).toHaveAttribute("aria-pressed", "true")
     );
     await waitFor(() =>
       expect(
-        within(screen.getByRole("form", { name: "编辑大纲节点" })).getByRole("button", { name: "保存" })
+        within(screen.getByRole("form", { name: "编辑大纲段落" })).getByRole("button", { name: "保存" })
       ).toBeEnabled()
     );
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "场景二" })).toBeNull();
     });
     expect(screen.getByRole("button", { name: "第一幕" })).toBeInTheDocument();
-    expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "编辑大纲段落" })).toBeNull();
     const patchWrite = api.writes.find((item) => item.url === `/api/v1/outlines/${CHILD}`);
     expect(patchWrite?.body).toEqual({
       revision: 1,
       title: "场景二",
       body: "正文内容",
-      order_index: 7,
-      metadata: { tone: "明亮" }
+      order_index: 7
     });
     expect(patchWrite?.key).toBeNull();
     expect(api.writes.find((item) => item.url === `/api/v1/outlines/${CHILD}/delete`)?.body).toEqual({
@@ -761,21 +758,21 @@ describe("Outline workspace page", () => {
     vi.stubGlobal("fetch", api.fetchMock);
     const { client } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
-    const edit = await screen.findByRole("form", { name: "编辑大纲节点" });
+    const edit = await screen.findByRole("form", { name: "编辑大纲段落" });
     fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "未保存内容" } });
     fireEvent.click(screen.getByRole("button", { name: "场景一" }));
     fireEvent.click(screen.getByRole("button", { name: /第一幕/ }));
     expect(
-      within(await screen.findByRole("form", { name: "编辑大纲节点" })).getByLabelText("标题")
+      within(await screen.findByRole("form", { name: "编辑大纲段落" })).getByLabelText("标题")
     ).toHaveValue("未保存内容");
     await act(async () => {
       client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [] });
       await Promise.resolve();
     });
     await waitFor(() => {
-      expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+      expect(screen.queryByRole("form", { name: "编辑大纲段落" })).toBeNull();
     });
-    expect(screen.getByText(/该节点已不在当前树中/)).toBeInTheDocument();
+    expect(screen.getByText(/这段内容已不在大纲里/)).toBeInTheDocument();
     expect(screen.getByText(/未保存内容/)).toBeInTheDocument();
     expect(api.writes).toHaveLength(0);
   });
@@ -785,7 +782,7 @@ describe("Outline workspace page", () => {
     vi.stubGlobal("fetch", api.fetchMock);
     const { client, view } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
-    const edit = await screen.findByRole("form", { name: "编辑大纲节点" });
+    const edit = await screen.findByRole("form", { name: "编辑大纲段落" });
     fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "项目一草稿" } });
     view.rerender(
       createElement(
@@ -797,9 +794,9 @@ describe("Outline workspace page", () => {
         })
       )
     );
-    expect(await screen.findByRole("button", { name: "创建首个节点" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "写第一段大纲" })).toBeInTheDocument();
     expect(screen.queryByDisplayValue("项目一草稿")).toBeNull();
-    expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "编辑大纲段落" })).toBeNull();
     expect(api.writes).toHaveLength(0);
   });
 
@@ -821,10 +818,10 @@ describe("Outline workspace page", () => {
       })
     );
     const { client, view } = mount();
-    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
-    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.click(await screen.findByRole("button", { name: "写第一段大纲" }));
+    const form = screen.getByRole("form", { name: "创建大纲段落" });
     fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "迟到响应" } });
-    fireEvent.click(within(form).getByRole("button", { name: "创建节点" }));
+    fireEvent.click(within(form).getByRole("button", { name: "添加段落" }));
     await waitFor(() => {
       expect(submitted).toBe(1);
     });
@@ -838,7 +835,7 @@ describe("Outline workspace page", () => {
         })
       )
     );
-    expect(await screen.findByRole("button", { name: "创建首个节点" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "写第一段大纲" })).toBeInTheDocument();
     const oldReads = api.fetchMock.mock.calls.filter(
       ([url]) => url === `/api/v1/projects/${PROJECT}/outline`
     ).length;
@@ -873,10 +870,10 @@ describe("Outline workspace page", () => {
         )
       )
     );
-    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
-    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.click(await screen.findByRole("button", { name: "写第一段大纲" }));
+    const form = screen.getByRole("form", { name: "创建大纲段落" });
     fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "严格模式节点" } });
-    fireEvent.click(within(form).getByRole("button", { name: "创建节点" }));
+    fireEvent.click(within(form).getByRole("button", { name: "添加段落" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "严格模式节点" })).toHaveAttribute("aria-pressed", "true");
     });
@@ -888,9 +885,9 @@ describe("Outline workspace page", () => {
     vi.stubGlobal("fetch", api.fetchMock);
     const { client } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
-    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
-    const form = screen.getByRole("form", { name: "创建大纲节点" });
-    expect(within(form).getByLabelText("父节点")).toHaveValue(ROOT);
+    fireEvent.click(screen.getByRole("button", { name: "新建段落" }));
+    const form = screen.getByRole("form", { name: "创建大纲段落" });
+    expect(within(form).getByLabelText("上级段落")).toHaveValue(ROOT);
     fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "迟到子节点" } });
     await act(async () => {
       client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [] });
@@ -904,8 +901,8 @@ describe("Outline workspace page", () => {
     const api = backend();
     vi.stubGlobal("fetch", api.fetchMock);
     const { client } = mount();
-    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
-    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.click(await screen.findByRole("button", { name: "写第一段大纲" }));
+    const form = screen.getByRole("form", { name: "创建大纲段落" });
     fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "迟到根节点" } });
     await act(async () => {
       client.removeQueries({ queryKey: qk.outlineTree(PROJECT), exact: true });
@@ -933,11 +930,11 @@ describe("Outline workspace page", () => {
     );
     const { client } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
-    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
-    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.click(screen.getByRole("button", { name: "新建段落" }));
+    const form = screen.getByRole("form", { name: "创建大纲段落" });
     fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "待确认的子节点" } });
-    fireEvent.click(within(form).getByRole("button", { name: "创建节点" }));
-    const continueButton = await screen.findByRole("button", { name: "继续确认" });
+    fireEvent.click(within(form).getByRole("button", { name: "添加段落" }));
+    const continueButton = await screen.findByRole("button", { name: "查看创建结果" });
     act(() => {
       client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [] });
     });
@@ -954,17 +951,17 @@ describe("Outline workspace page", () => {
     vi.stubGlobal("fetch", api.fetchMock);
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "将被删除的父节点" }));
-    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
-    const form = within(screen.getByRole("form", { name: "创建大纲节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建段落" }));
+    const form = within(screen.getByRole("form", { name: "创建大纲段落" }));
     fireEvent.change(form.getByLabelText("标题"), { target: { value: "子节点草稿" } });
     api.setNodes([]);
-    fireEvent.click(form.getByRole("button", { name: "创建节点" }));
-    await form.findByText("选中的父节点已不在当前树中，请重新选择。");
+    fireEvent.click(form.getByRole("button", { name: "添加段落" }));
+    await form.findByText("选中的上级段落已不在大纲中，请重新选择。");
     fireEvent.change(form.getByLabelText("标题"), { target: { value: "调整后的子节点" } });
-    expect(form.getByRole("button", { name: "创建节点" })).toBeDisabled();
+    expect(form.getByRole("button", { name: "添加段落" })).toBeDisabled();
     expect(api.writes).toHaveLength(1);
-    fireEvent.change(form.getByLabelText("父节点"), { target: { value: "" } });
-    fireEvent.click(form.getByRole("button", { name: "创建节点" }));
+    fireEvent.change(form.getByLabelText("上级段落"), { target: { value: "" } });
+    fireEvent.click(form.getByRole("button", { name: "添加段落" }));
     await waitFor(() => {
       expect(api.find(ROOT)?.title).toBe("调整后的子节点");
     });
@@ -979,7 +976,7 @@ describe("Outline workspace page", () => {
     vi.stubGlobal("fetch", api.fetchMock);
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
-    const edit = await screen.findByRole("form", { name: "编辑大纲节点" });
+    const edit = await screen.findByRole("form", { name: "编辑大纲段落" });
     fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "本地修改" } });
     const server = api.find(ROOT);
     if (!server) throw new Error("缺少测试节点");
@@ -993,12 +990,12 @@ describe("Outline workspace page", () => {
     fireEvent.click(screen.getByRole("button", { name: /第一幕/ }));
     fireEvent.click(await screen.findByRole("button", { name: "查看大纲冲突" }));
     const before = api.writes.length;
-    fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开最新版本" }));
     expect(api.writes).toHaveLength(before);
     fireEvent.click(screen.getByRole("button", { name: "场景一" }));
-    expect(screen.queryByText("有未完成操作")).toBeNull();
+    expect(screen.queryByText("有待确认的修改")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /第一幕/ }));
-    const loaded = await screen.findByRole("form", { name: "编辑大纲节点" });
+    const loaded = await screen.findByRole("form", { name: "编辑大纲段落" });
     expect(within(loaded).getByLabelText("标题")).toHaveValue("服务端修改");
     fireEvent.change(within(loaded).getByLabelText("标题"), { target: { value: "手工重做" } });
     fireEvent.click(within(loaded).getByRole("button", { name: "保存" }));
@@ -1017,23 +1014,23 @@ describe("Outline workspace page", () => {
     vi.stubGlobal("fetch", api.fetchMock);
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "场景一" }));
-    await screen.findByRole("form", { name: "编辑大纲节点" });
+    await screen.findByRole("form", { name: "编辑大纲段落" });
     const server = api.find(CHILD);
     if (!server) throw new Error("缺少测试节点");
     server.title = "服务端场景";
     server.revision = 2;
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     expect(await screen.findByRole("dialog")).toHaveTextContent("服务端场景");
     const first = api.writes.at(-1);
     expect(first?.body).toEqual({ revision: 1 });
     const count = api.writes.length;
-    fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开最新版本" }));
     expect(api.writes).toHaveLength(count);
     fireEvent.click(screen.getByRole("button", { name: "第一幕" }));
     fireEvent.click(screen.getByRole("button", { name: /场景一/ }));
     expect(screen.getByLabelText("标题")).toHaveValue("服务端场景");
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(api.writes.filter((item) => item.url.endsWith("/delete"))).toHaveLength(2);

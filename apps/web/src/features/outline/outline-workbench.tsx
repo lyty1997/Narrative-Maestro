@@ -133,10 +133,10 @@ function OutlineSelectionPane({
     session.syncNode(node);
   }, [node, session, state.patch]);
   return (
-    <section ref={panel} tabIndex={-1} aria-label="当前节点" className={styles["editor"]}>
+    <section ref={panel} tabIndex={-1} aria-label="当前段落" className={styles["editor"]}>
       <div className={styles["sectionHeading"]}>
         <div>
-          <p className={styles["eyebrow"]}>当前节点</p>
+          <p className={styles["eyebrow"]}>当前段落</p>
           <h2>{displayedNode.title}</h2>
         </div>
         <OutlineDeleteAction
@@ -146,12 +146,12 @@ function OutlineSelectionPane({
           disabled={state.deleteBlocked}
         />
       </div>
-      {state.error !== null ? <p role="alert">节点操作状态异常，请重新读取。</p> : null}
+      {state.error !== null ? <p role="alert">这段大纲暂时无法编辑，请重新加载。</p> : null}
       {state.authorityChanged ? (
         <div>
-          <p role="alert">服务端节点版本已更新，当前表单保留本地内容。</p>
+          <p role="alert">这段大纲已有新版本，你的修改仍留在本页。</p>
           <button type="button" onClick={session.reloadAuthoritative}>
-            放弃本地内容并加载最新版本
+            放弃我的修改并打开最新版本
           </button>
         </div>
       ) : null}
@@ -164,7 +164,7 @@ function OutlineSelectionPane({
       </div>
       {state.patch.kind === "succeeded" && state.patch.refreshError !== null ? (
         <button type="button" onClick={refresh}>
-          重新读取大纲
+          刷新大纲
         </button>
       ) : null}
       <OutlineConflictView controller={state.conflictController} />
@@ -174,9 +174,7 @@ function OutlineSelectionPane({
 
 function LocalOutlineDraft({ patch }: Readonly<{ patch: OutlinePatchState }>): React.ReactElement {
   const form = patch.kind === "editing" ? patch.form : patch.attempt.form;
-  return (
-    <pre>{`标题：${form.title}\n正文：\n${form.body}\n数字排序：${form.order_index}\nMetadata：\n${form.metadata}`}</pre>
-  );
+  return <pre>{`标题：${form.title}\n正文：\n${form.body}\n排列顺序：${form.order_index}`}</pre>;
 }
 
 function RetainedOperation({
@@ -201,7 +199,7 @@ function RetainedOperation({
   if (state.deletion.kind === "succeeded") {
     return (
       <section className={styles["notice"]} aria-label="已确认的删除">
-        <p>节点删除已确认{node === undefined ? "。" : "，但权威树刷新尚未完成。"}</p>
+        <p>段落已删除{node === undefined ? "。" : "，大纲仍在更新。"}</p>
         {node === undefined ? (
           <button
             type="button"
@@ -213,7 +211,7 @@ function RetainedOperation({
           </button>
         ) : (
           <button type="button" onClick={refresh}>
-            重新读取大纲
+            刷新大纲
           </button>
         )}
       </section>
@@ -221,8 +219,8 @@ function RetainedOperation({
   }
   if (node !== undefined) {
     return (
-      <section className={styles["notice"]} aria-label="保留的节点操作">
-        <p>“{node.title}”仍有未保存或未结算的操作。</p>
+      <section className={styles["notice"]} aria-label="待确认的段落修改">
+        <p>“{node.title}”还有改动需要确认。</p>
         <button
           type="button"
           onClick={() => {
@@ -235,17 +233,17 @@ function RetainedOperation({
     );
   }
   return (
-    <section className={styles["notice"]} aria-label="不在当前树中的节点操作">
-      <p>该节点已不在当前树中，本地记录仍保留；不能继续写入。</p>
+    <section className={styles["notice"]} aria-label="已不在大纲中的段落">
+      <p>这段内容已不在大纲里。你在本页的修改还可以复制，暂时无法保存。</p>
       <LocalOutlineDraft patch={state.patch} />
       {state.patch.kind === "outcome_unknown" ? (
         <button type="button" onClick={() => void state.patchController.checkAgain()}>
-          重新读取结果
+          查看操作结果
         </button>
       ) : null}
       {state.deletion.kind === "settlement_pending" ? (
         <button type="button" onClick={() => void state.deleteController.checkAgain()}>
-          重新读取删除结果
+          查看删除结果
         </button>
       ) : null}
       <OutlineConflictView controller={state.conflictController} allowLoad={false} />
@@ -439,8 +437,8 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
       <AppState
         model={{
           kind: "loading",
-          title: "正在读取大纲",
-          description: "正在加载当前项目的权威树。",
+          title: "正在加载大纲",
+          description: "正在打开这本书的大纲。",
           skeletonRows: 3
         }}
       />
@@ -469,8 +467,8 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
         <AppState
           model={{
             kind: "not_found",
-            title: "找不到该项目",
-            description: "项目可能已删除，或不属于当前工作区。",
+            title: "找不到这本书",
+            description: "这本书可能已删除，或不在当前账号下。",
             actions: []
           }}
         />
@@ -484,7 +482,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
             title: "大纲加载失败",
             error: query.error,
             actions: [
-              { kind: "action", id: "retry-outline", label: "重新读取", intent: "primary", onSelect: refresh }
+              { kind: "action", id: "retry-outline", label: "刷新", intent: "primary", onSelect: refresh }
             ]
           }}
         />
@@ -492,7 +490,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           [...entries.values()]
             .filter(({ session }) => !session.isClean())
             .map(({ session }) => (
-              <section key={session.nodeId} className={styles["notice"]} aria-label="本地大纲草稿">
+              <section key={session.nodeId} className={styles["notice"]} aria-label="我写的大纲">
                 <LocalOutlineDraft patch={session.getSnapshot().patch} />
               </section>
             ))}
@@ -511,11 +509,11 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
       <header className={styles["header"]}>
         <div>
           <h1>大纲规划</h1>
-          <p>一个节点可以是一幕戏、一次转折，或一段故事。先写标题，情节可以慢慢补。</p>
+          <p>从一幕戏、一次转折或一段故事开始。先起个标题，情节可以慢慢补。</p>
         </div>
         <div className={styles["headerActions"]}>
           <button type="button" disabled={refreshing} onClick={refresh}>
-            {refreshing ? "正在读取…" : "重新读取"}
+            {refreshing ? "正在刷新…" : "刷新"}
           </button>
           <button
             type="button"
@@ -524,7 +522,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
             }}
             className={forms["primary"]}
           >
-            新建节点
+            新建段落
           </button>
         </div>
       </header>
@@ -533,10 +531,10 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           ref={creation.panel}
           tabIndex={-1}
           className={styles["createPanel"]}
-          aria-label="新建大纲节点"
+          aria-label="新建大纲段落"
         >
           <div className={styles["sectionHeading"]}>
-            <h2>{create.state.kind === "succeeded" ? "已创建节点" : "新建节点"}</h2>
+            <h2>{create.state.kind === "succeeded" ? "已添加段落" : "新建段落"}</h2>
             <button
               type="button"
               onClick={() => {
@@ -549,7 +547,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           {create.state.kind === "succeeded" && (recovered || create.state.refreshError === null) ? (
             <div className={forms["success"]} role="status">
               <p>已把「{create.state.node.title}」加入大纲。可以继续构思，也可以安排每章的内容。</p>
-              <WorkspaceLink href={workspaceModulePath(projectId, "rules")}>前往创作规则</WorkspaceLink>
+              <WorkspaceLink href={workspaceModulePath(projectId, "rules")}>前往章节安排</WorkspaceLink>
             </div>
           ) : (
             <OutlineCreateFormView
@@ -561,7 +559,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           {create.state.kind === "succeeded" ? (
             create.state.refreshError !== null ? (
               <button type="button" onClick={refresh}>
-                重新读取大纲
+                刷新大纲
               </button>
             ) : (
               <button
@@ -576,25 +574,25 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           ) : null}
         </section>
       ) : null}
-      {selectionError !== null ? <p role="alert">无法安全选择该节点，请重新读取大纲。</p> : null}
-      {refreshError !== null ? <p role="alert">大纲读取失败，请稍后重试。</p> : null}
+      {selectionError !== null ? <p role="alert">暂时无法打开这段内容，请重新加载大纲。</p> : null}
+      {refreshError !== null ? <p role="alert">大纲刷新失败，请稍后再试。</p> : null}
       <div className={styles["layout"]} hidden={showCreate && tree.nodes.length === 0}>
-        <section className={styles["treePanel"]} aria-label="大纲树">
+        <section className={styles["treePanel"]} aria-label="大纲目录">
           <div className={styles["sectionHeading"]}>
             <h2>故事结构</h2>
-            <span>{parents.length} 个节点</span>
+            <span>{parents.length} 个段落</span>
           </div>
           {tree.nodes.length === 0 ? (
             <AppState
               model={{
                 kind: "empty",
-                title: "还没有大纲节点",
+                title: "大纲还是空的",
                 description: "给开头起个名字，再写下你想讲的故事。",
                 actions: [
                   {
                     kind: "action",
                     id: "create-first",
-                    label: "创建首个节点",
+                    label: "写第一段大纲",
                     intent: "primary",
                     onSelect: () => {
                       startCreate(null);
@@ -617,7 +615,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
                   }}
                 >
                   <span>{node.title}</span>
-                  {entries.get(node.id)?.session.isClean() === false ? <small>有未完成操作</small> : null}
+                  {entries.get(node.id)?.session.isClean() === false ? <small>有待确认的修改</small> : null}
                 </button>
               )}
             />
@@ -633,14 +631,14 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           />
         ) : (
           <section className={styles["editor"]} hidden={tree.nodes.length === 0}>
-            <h2>选择一个节点</h2>
-            <p>打开一个节点，就能接着写它的内容。</p>
+            <h2>选择一段大纲</h2>
+            <p>打开段落，接着写里面的故事。</p>
           </section>
         )}
       </div>
       {retained.length > 0 ? (
-        <aside className={styles["retained"]} aria-label="保留的操作">
-          <h2>待处理的节点操作</h2>
+        <aside className={styles["retained"]} aria-label="保留的修改">
+          <h2>待确认的段落修改</h2>
           {retained.map(([id, entry]) => (
             <RetainedOperation
               key={id}

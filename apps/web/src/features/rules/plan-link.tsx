@@ -5,6 +5,8 @@
  */
 
 import * as React from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { invalidateChapterPlans } from "../../api/query-cache.ts";
 import { z } from "zod";
 import {
   ChapterCatalogSchema,
@@ -116,6 +118,7 @@ export function PlanLink({
   rule,
   session
 }: Readonly<{ rule: Readonly<RuleResource>; session: RuleSelectionSession }>): React.ReactElement {
+  const client = useQueryClient();
   const [view, setView] = React.useState<View>({ kind: "idle" });
   const pending = React.useRef<AbortController | null>(null);
   React.useLayoutEffect(
@@ -136,6 +139,10 @@ export function PlanLink({
     };
     setView({ kind: write ? "saving" : "reading" });
     void work(signal, assertActive)
+      .finally(async () => {
+        // 写入响应丢失或另一窗口抢先关联时，原位置也不再可靠。
+        if (write) await invalidateChapterPlans(client, rule.project_id);
+      })
       .then((next) => {
         assertActive();
         setView(next);
@@ -148,7 +155,7 @@ export function PlanLink({
           message: conflict
             ? "章节或安排已变化，请重新核对。"
             : write
-              ? "暂时无法确认关联结果，请查回后再决定。"
+              ? "还不能确定是否已关联，请查看关联结果。"
               : "暂时无法读取，请重新核对。"
         });
       })
@@ -276,7 +283,7 @@ export function PlanLink({
     <div className={styles["binding"]}>
       {view.kind === "error" ? <p role="alert">{view.message}</p> : null}
       <button type="button" onClick={check}>
-        {view.kind === "error" ? "重新核对关联" : "关联章节或查看已有关系"}
+        {view.kind === "error" ? "重新核对关联" : "查看或关联章节"}
       </button>
     </div>
   );

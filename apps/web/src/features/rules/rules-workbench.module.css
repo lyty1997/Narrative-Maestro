@@ -215,6 +215,7 @@
   gap: 0.3rem;
   min-width: 0;
 }
+.filters select,
 .filters input {
   box-sizing: border-box;
   width: 100%;

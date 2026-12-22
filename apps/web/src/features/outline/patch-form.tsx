@@ -6,9 +6,9 @@
  * 文件摘要：渲染大纲字段 PATCH 与未知结果的显式复核入口。
  */
 
-import { stringifyJsonData } from "@narrative-maestro/shared";
 import * as React from "react";
 import { useFormHistory } from "../workspace/use-edit-history.tsx";
+import { sourceEdit, textareaText } from "../workspace/textarea.ts";
 
 import { presentApiError } from "../../api/errors.ts";
 import { type OutlinePatchController } from "./patch-controller.ts";
@@ -26,6 +26,7 @@ export function OutlinePatchFormView({
   const id = React.useId();
   const editable = state.kind === "editing" && !disabled;
   const form = state.kind === "editing" ? state.form : state.attempt.form;
+  const base = state.kind === "editing" ? state.base : state.attempt.base;
   const { update, bind, controls } = useFormHistory<OutlinePatchForm>(controller, form, editable);
   let valid = false;
   let validationError: OutlinePatchInputError | null = null;
@@ -46,7 +47,7 @@ export function OutlinePatchFormView({
         : presentApiError(error).message;
   return (
     <form
-      aria-label="编辑大纲节点"
+      aria-label="编辑大纲段落"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
@@ -69,15 +70,15 @@ export function OutlinePatchFormView({
           placeholder="例如，末班车停在一座地图上不存在的车站。写下这段故事里发生的事。"
           id={`${id}-body`}
           name="body"
-          value={form.body}
+          value={textareaText(form.body)}
           onChange={(event) => {
-            update({ body: event.currentTarget.value });
+            update({ body: sourceEdit(form.body, event.currentTarget.value, base.body) });
           }}
         />
         <details>
           <summary>更多设置（可选）</summary>
           <div>
-            <label htmlFor={`${id}-order`}>数字排序</label>
+            <label htmlFor={`${id}-order`}>排列顺序</label>
             <input
               id={`${id}-order`}
               name="order_index"
@@ -87,43 +88,31 @@ export function OutlinePatchFormView({
                 update({ order_index: event.currentTarget.value });
               }}
             />
-            <label htmlFor={`${id}-metadata`}>Metadata JSON</label>
-            <textarea
-              id={`${id}-metadata`}
-              name="metadata"
-              value={form.metadata}
-              onChange={(event) => {
-                update({ metadata: event.currentTarget.value });
-              }}
-            />
+            <small>同一层里，数字越小越靠前。</small>
           </div>
         </details>
       </fieldset>
       {errorMessage !== null ? <p role="alert">{errorMessage}</p> : null}
-      {state.kind === "conflict" ? <p role="alert">节点已发生版本冲突，请先查看服务端版本。</p> : null}
+      {state.kind === "conflict" ? <p role="alert">这段大纲已在另一处修改，请先对比两个版本。</p> : null}
       {state.kind === "outcome_unknown" ? (
         <>
-          <p>更新结果尚未确认；不会自动重发。</p>
+          <p>还不能确定这次修改是否已保存。请先查看已保存的内容。</p>
           {state.current === null ? (
             <>
               <p role="alert">{presentApiError(state.readError).message}</p>
               <button type="button" onClick={() => void controller.checkAgain()}>
-                重新读取
+                刷新
               </button>
             </>
           ) : (
             <>
-              <section aria-label="服务端对账结果">
-                <p>服务端 revision：{state.current.revision}；版本尚未推进。</p>
+              <section aria-label="已保存的内容">
+                <p>当前为第 {state.current.revision} 版，还没有新版本。</p>
                 <p>标题：{state.current.title}</p>
-                <p>数字排序：{state.current.order_index}</p>
+                <p>排列顺序：{state.current.order_index}</p>
                 <p>正文：</p>
                 <pre style={{ maxHeight: "12rem", overflow: "auto", whiteSpace: "pre-wrap" }}>
                   {state.current.body}
-                </pre>
-                <p>Metadata：</p>
-                <pre style={{ maxHeight: "12rem", overflow: "auto", whiteSpace: "pre-wrap" }}>
-                  {stringifyJsonData(state.current.metadata)}
                 </pre>
               </section>
               <button
@@ -144,10 +133,10 @@ export function OutlinePatchFormView({
         </button>
       )}
       {state.kind === "succeeded" && state.refreshError !== null ? (
-        <p role="alert">节点已保存，但权威树刷新失败。</p>
+        <p role="alert">段落已保存，暂时看不到更新后的大纲。</p>
       ) : null}
       {state.kind === "failed_closed" && state.refreshError != null ? (
-        <p role="alert">权威树刷新失败，请重新读取大纲。</p>
+        <p role="alert">暂时看不到更新后的大纲，请重新加载。</p>
       ) : null}
     </form>
   );

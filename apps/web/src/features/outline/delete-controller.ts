@@ -175,7 +175,7 @@ export function createOutlineDeleteController(
     }
     if ((state.kind !== "submitting" && state.kind !== "reconciling") || active?.rejected) return undefined;
     if (active && !active.wasPending && !active.dispatch.mayHaveWritten) return undefined;
-    const interrupted = new Error("已离开工作台，请重新读取删除结果。");
+    const interrupted = new Error("请重新打开作品，查看删除结果。");
     if (active?.confirmed)
       return {
         kind: "succeeded",

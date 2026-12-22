@@ -130,15 +130,16 @@ export function emptyRuleCreateForm(): RuleCreateForm {
 }
 
 export function ruleCreateBodyFromForm(form: Readonly<RuleCreateForm>): RuleCreateRequest {
-  if (!/^[1-9][0-9]*$/u.test(form.chapter_number)) throw new RuleCreateInputError("章节号必须是正整数。");
+  if (!/^[1-9][0-9]*$/u.test(form.chapter_number) || Number(form.chapter_number) > 100_000)
+    throw new RuleCreateInputError("请填写 1 到 100000 之间的章号。");
   const result = RuleCreateRequestSchema.safeParse({
     chapter_number: Number(form.chapter_number),
     volume_id: form.volume_id === "" ? null : form.volume_id.toLowerCase(),
     detailed_outline: form.detailed_outline,
-    writing_constraints: parseFormJsonObject(form.writing_constraints, "写作约束", RuleCreateInputError),
-    hook_design: parseFormJsonObject(form.hook_design, "钩子设计", RuleCreateInputError)
+    writing_constraints: parseFormJsonObject(form.writing_constraints, "写作要求", RuleCreateInputError),
+    hook_design: parseFormJsonObject(form.hook_design, "结尾安排", RuleCreateInputError)
   });
-  if (!result.success) throw new RuleCreateInputError("章节、卷或 Rule 内容未通过校验。");
+  if (!result.success) throw new RuleCreateInputError("请检查分卷、章号和本章安排。");
   freezeOperationJson(result.data);
   return result.data;
 }
@@ -380,7 +381,7 @@ export function createRuleCreateController(
           kind: "succeeded",
           rule,
           writerUnavailable: rule.detailed_outline.trim() === "",
-          refreshError: new Error("规则列表读取已中断")
+          refreshError: new Error("安排列表读取已中断")
         };
       const error = active?.conflict;
       if (error)

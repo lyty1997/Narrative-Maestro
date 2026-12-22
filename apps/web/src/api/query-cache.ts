@@ -15,7 +15,7 @@ import {
 } from "@tanstack/react-query";
 
 import { waitForOperation } from "./operation-utils.ts";
-import { chapterReadPrefixes, qk } from "./query-keys.ts";
+import { chapterReadPrefixes, isChapterRuleKey, qk } from "./query-keys.ts";
 import { queryInvalidationGeneration } from "./query-policy.ts";
 import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
@@ -260,6 +260,17 @@ export async function invalidateRuleLists(
   await replaceActiveReads(queryClient, { queryKey: qk.rulesRoot(projectId) }, signal);
 }
 
+export async function invalidateChapterPlans(client: QueryClient, projectId: string): Promise<void> {
+  // 关联同时改变新原章和原先按位置匹配的章。不能只撤下本次选择的目标章。
+  const filters: QueryFilters = {
+    queryKey: qk.rulesRoot(projectId),
+    predicate: (query) => isChapterRuleKey(query.queryKey)
+  };
+  await client.cancelQueries(filters);
+  // 共享视图的刷新由各自查询呈现。不能用它的成败推翻已确认的关联，或让其阻塞确认页。
+  if (!isRetiredSessionQueryClient(client)) void client.invalidateQueries(filters);
+}
+
 export async function invalidateChapterList(
   queryClient: QueryClient,
   projectId: string,
@@ -323,4 +334,5 @@ export async function invalidateChapterDraft(
 /** 仅撤下已失去访问权的这一章。不得失效后自动重读，也不改变本机副本。 */
 export function removeRevokedChapter(client: QueryClient, chapterId: string): void {
   for (const queryKey of chapterReadPrefixes(chapterId)) client.removeQueries({ queryKey });
+  client.removeQueries({ predicate: (query) => isChapterRuleKey(query.queryKey, chapterId) });
 }

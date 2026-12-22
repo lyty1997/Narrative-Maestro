@@ -120,10 +120,10 @@ export function emptyOutlineCreateForm(parentId: string | null = null): OutlineC
 
 /** shared schema 负责正文和 JSON 的最终语义；只在此解释表单的文本字段。 */
 export function outlineCreateBodyFromForm(form: OutlineCreateForm): ParsedOutlineCreateRequest {
-  const metadata = parseFormJsonObject(form.metadata, "大纲元数据", OutlineCreateInputError);
+  const metadata = parseFormJsonObject(form.metadata, "段落补充说明", OutlineCreateInputError);
   const rawOrder = form.order_index.trim();
-  if (rawOrder !== "" && !/^\d+$/u.test(rawOrder)) {
-    throw new OutlineCreateInputError("排序值必须是非负整数。");
+  if (rawOrder !== "" && (!/^\d+$/u.test(rawOrder) || Number(rawOrder) > 1_000_000)) {
+    throw new OutlineCreateInputError("排列顺序请填写 0 到 1000000 之间的整数。");
   }
   const result = OutlineCreateRequestSchema.safeParse({
     parent_id: form.parent_id,
@@ -133,7 +133,8 @@ export function outlineCreateBodyFromForm(form: OutlineCreateForm): ParsedOutlin
     metadata,
     ...(rawOrder === "" ? {} : { order_index: Number(rawOrder) })
   });
-  if (!result.success) throw new OutlineCreateInputError("大纲创建表单未通过校验。");
+  if (!result.success)
+    throw new OutlineCreateInputError("请检查标题和内容。标题最多 120 个字，正文最多 2 万个字。");
   freezeOutlineJson(result.data.metadata);
   return Object.freeze(result.data);
 }
@@ -338,7 +339,7 @@ export function createOutlineCreateController(
         return state;
       if (state.kind !== "submitting" || active?.rejected) return undefined;
       const node = active?.confirmed;
-      if (node) return { ...state, kind: "succeeded", node, refreshError: new Error("大纲树读取已中断") };
+      if (node) return { ...state, kind: "succeeded", node, refreshError: new Error("大纲目录读取已中断") };
       if (active?.editing && !active.dispatch.mayHaveWritten) return active.editing;
       return { ...state, kind: "settlement_pending", error: null };
     },

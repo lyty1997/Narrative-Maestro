@@ -6,7 +6,10 @@
  * 文件摘要：渲染 Rule 创建输入、章节冲突和未知结果继续确认。
  */
 import * as React from "react";
+import { VolumePicker, volumeLabel, type VolumeList } from "../chapters/volume-picker.tsx";
+import { PlanFields } from "./plan-fields.tsx";
 import { useFormHistory } from "../workspace/use-edit-history.tsx";
+import { sourceEdit, textareaText } from "../workspace/textarea.ts";
 
 import { presentApiError } from "../../api/errors.ts";
 import {
@@ -17,8 +20,10 @@ import {
 } from "./create-controller.ts";
 
 export function RuleCreateFormView({
-  controller
+  controller,
+  volumes
 }: {
+  readonly volumes?: VolumeList | null | undefined;
   readonly controller: RuleCreateController;
 }): React.ReactElement {
   const state = React.useSyncExternalStore(
@@ -55,7 +60,7 @@ export function RuleCreateFormView({
   const errorMessage = submittedError ?? (showValidation ? (validationError?.message ?? null) : null);
   return (
     <form
-      aria-label="创建章节规则"
+      aria-label="创建章节安排"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
@@ -79,90 +84,71 @@ export function RuleCreateFormView({
           placeholder="例如，售票员遇见年轻时的自己。结尾让她发现两张同号车票。"
           id={`${id}-outline`}
           name="detailed_outline"
-          value={form.detailed_outline}
+          value={textareaText(form.detailed_outline)}
           onChange={(event) => {
-            update({ detailed_outline: event.currentTarget.value });
+            update({ detailed_outline: sourceEdit(form.detailed_outline, event.currentTarget.value) });
           }}
         />
         <details>
           <summary>更多设置（可选）</summary>
           <div>
-            <label htmlFor={`${id}-volume`}>卷 ID（留空使用默认卷）</label>
-            <input
-              id={`${id}-volume`}
-              name="volume_id"
+            <VolumePicker
+              mode="create"
+              volumes={volumes}
               value={form.volume_id}
-              onChange={(event) => {
-                update({ volume_id: event.currentTarget.value });
+              change={(value) => {
+                update({ volume_id: value });
               }}
             />
-            <label htmlFor={`${id}-constraints`}>写作约束 JSON</label>
-            <textarea
-              id={`${id}-constraints`}
-              name="writing_constraints"
-              value={form.writing_constraints}
-              onChange={(event) => {
-                update({ writing_constraints: event.currentTarget.value });
-              }}
-            />
-            <label htmlFor={`${id}-hook`}>钩子设计 JSON</label>
-            <textarea
-              id={`${id}-hook`}
-              name="hook_design"
-              value={form.hook_design}
-              onChange={(event) => {
-                update({ hook_design: event.currentTarget.value });
-              }}
-            />
+            <PlanFields form={form} update={update} />
           </div>
         </details>
       </fieldset>
-      {errorMessage === null ? null : <p role="alert">{errorMessage}</p>}
+      {errorMessage !== null && !(state.kind === "editing" && state.conflictRule) ? (
+        <p role="alert">{errorMessage}</p>
+      ) : null}
       {state.kind === "editing" && state.conflictRule !== null ? (
         <div>
-          <p>第 {state.conflictRule.chapter_number} 章已有安排，请在规则列表中打开这一章。</p>
-          <details>
-            <summary>查看已有安排的分卷</summary>
-            {state.conflictRule.volume_id}
-          </details>
+          <p>第 {state.conflictRule.chapter_number} 章已有安排，请在安排列表中打开这一章。</p>
+          <p>{volumeLabel(volumes, state.conflictRule.volume_id)}</p>
         </div>
       ) : null}
       {state.kind === "editing" && state.conflictRefreshError !== null ? (
         <>
-          <p role="alert">章节冲突，已有规则读取失败。</p>
+          <p role="alert">暂时无法读取这章已有的安排。</p>
           <button type="button" onClick={() => void controller.retryConflictRead()}>
-            重新读取此章规则
+            重新加载这份安排
           </button>
         </>
       ) : null}
       {state.kind === "settlement_pending" ? (
         <>
-          <p>尚未确认创建结果；继续确认将复用原请求。</p>
+          <p>可能已经创建成功。点“查看创建结果”即可确认，填写的内容会保留。</p>
           <button
             type="button"
             onClick={() => {
               void controller.continueCreate();
             }}
           >
-            继续确认
+            查看创建结果
           </button>
         </>
       ) : (
         <button type="submit" disabled={!editable || !valid}>
           {state.kind === "submitting"
             ? state.readingConflict
-              ? "正在读取此章规则…"
+              ? "正在查找已有安排…"
               : "正在创建…"
             : state.kind === "succeeded"
               ? "已创建"
-              : "创建规则"}
+              : "创建安排"}
         </button>
       )}
       {state.kind === "succeeded" && state.writerUnavailable ? (
         <p>还没有填写本章细纲，补充后就能生成正文。</p>
       ) : null}
       {state.kind === "succeeded" && state.refreshError !== null ? (
-        <p role="alert">规则已创建，但列表刷新失败。</p>
+        <p role="alert">安排已创建，暂时看不到更新后的列表。</p>
       ) : null}
     </form>
   );

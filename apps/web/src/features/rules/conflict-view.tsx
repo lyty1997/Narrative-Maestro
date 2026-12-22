@@ -11,15 +11,11 @@ import * as React from "react";
 import { ConflictDialog } from "../../ui/conflict-dialog.tsx";
 import type { AppStateAction } from "../../ui/app-state-model.ts";
 import type { RuleConflictController, RuleConflictEvidence } from "./conflict-controller.ts";
+import { planSummary } from "./plan-text.ts";
 import { rulePatchFormFromRule, type RulePatchForm } from "./patch-draft.ts";
 
 function formatSnapshot(revision: number, form: RulePatchForm): string {
-  return [
-    `版本：${revision}`,
-    `细纲：\n${form.detailed_outline}`,
-    `写作约束：\n${form.writing_constraints}`,
-    `钩子设计：\n${form.hook_design}`
-  ].join("\n");
+  return `第 ${revision} 版\n${planSummary(form)}`;
 }
 function localSnapshot(evidence: RuleConflictEvidence): string {
   return formatSnapshot(evidence.attempt.base.revision, evidence.attempt.form);
@@ -47,7 +43,7 @@ export function RuleConflictView({
     };
   }, []);
   if (state.kind === "failed_closed") {
-    return <p role="alert">无法安全读取 Rule 冲突，当前写操作已关闭。</p>;
+    return <p role="alert">无法对比这份安排的两个版本，保存已暂停。</p>;
   }
   if (state.kind !== "conflict") return null;
   if (!state.open) {
@@ -59,7 +55,7 @@ export function RuleConflictView({
           controller.open();
         }}
       >
-        查看 Rule 冲突
+        对比章节安排
       </button>
     );
   }
@@ -74,7 +70,7 @@ export function RuleConflictView({
     {
       kind: "action",
       id: "copy-local",
-      label: "复制本地值",
+      label: "复制我的修改",
       intent: "secondary",
       onSelect: () => {
         const attempt = ++copySequence.current;
@@ -128,7 +124,7 @@ export function RuleConflictView({
           {
             kind: "action" as const,
             id: "load-current",
-            label: "加载服务端版本",
+            label: "打开最新版本",
             intent: "primary" as const,
             onSelect: () => {
               controller.loadCurrent(state.generation, state.dialogVersion);
@@ -142,14 +138,14 @@ export function RuleConflictView({
       <ConflictDialog
         model={{
           kind: "conflict",
-          title: "Rule 已发生版本冲突",
+          title: "这份安排有两个版本",
           description: copyError
-            ? "复制失败，请手动选中本地快照。加载服务端版本后需手工重做修改。"
-            : "本地操作已冻结。查看或复制本地内容；加载服务端版本后需手工重做修改。",
-          localSnapshot: { kind: "text", label: "本地快照", content: local },
+            ? "复制失败。请选中你写的内容手动复制，再打开最新版本。"
+            : "另一处保存了新版本。打开最新版本会替换本页的修改，你可以先复制想保留的内容。",
+          localSnapshot: { kind: "text", label: "我写的内容", content: local },
           serverSnapshot: {
             kind: "text",
-            label: "服务端版本",
+            label: "另一处保存的版本",
             content: formatSnapshot(
               state.evidence.current.revision,
               rulePatchFormFromRule(state.evidence.current)

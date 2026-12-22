@@ -68,12 +68,17 @@ export const qk = {
   project: (projectId: string) => ["projects", "detail", projectId] as const,
   projectReconciliation: (projectId: string) => ["projects", "reconciliation", projectId] as const,
   directorMessages: (projectId: string) => ["director", "messages", projectId] as const,
+  directorWorkspaceMessages: (projectId: string) => ["director", "workspace-messages", projectId] as const,
   directorInput: (projectId: string) => ["director", "input", projectId] as const,
+  directorChapterInput: (projectId: string, chapterId: string) =>
+    ["director", "input", projectId, chapterId] as const,
   directorMessageEvidence: (projectId: string) => ["director", "message-evidence", projectId] as const,
   directorPendingTurn: (projectId: string) => ["director", "pending-turn", projectId] as const,
   outlineTree: (projectId: string) => ["outline", "tree", projectId] as const,
   // prefix only：用于失效同项目全部 Rule filter 变体，禁止拿它直接发 query。
   rulesRoot: ruleListRootKey,
+  chapterRule: (projectId: string, chapterId: string) =>
+    [...ruleListRootKey(projectId), "chapter", chapterId] as const,
   rules: (projectId: string, filters: RuleQueryFilters = {}) =>
     [...ruleListRootKey(projectId), canonicalizeRuleListFilters(filters)] as const,
   chapters: (projectId: string) => ["chapters", "list", projectId] as const,
@@ -87,6 +92,17 @@ export const qk = {
   chapterDiff: (chapterId: string, baseSha: string, headSha: string) =>
     [...chapterDiffRootKey(chapterId), baseSha, headSha] as const
 } as const;
+
+export function isChapterRuleKey(key: unknown, chapterId?: string): boolean {
+  return (
+    Array.isArray(key) &&
+    key.length === 5 &&
+    key[0] === "rules" &&
+    key[1] === "list" &&
+    key[3] === "chapter" &&
+    (chapterId === undefined || key[4] === chapterId)
+  );
+}
 
 /** 本章访问已被撤销时同时覆盖详情、草稿、历史正文和比较。前缀只用于匹配与清理。 */
 export function chapterReadPrefixes(chapterId: string): readonly (readonly string[])[] {

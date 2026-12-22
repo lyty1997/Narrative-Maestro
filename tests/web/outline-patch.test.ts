@@ -46,10 +46,10 @@ function resource(overrides: Partial<OutlineNodeResource> = {}): OutlineNodeReso
   };
 }
 
-function setup(dependencies: OutlinePatchDependencies = {}) {
+function setup(dependencies: OutlinePatchDependencies = {}, base = resource()) {
   const client = createAppQueryClient("browser");
   clients.add(client);
-  const owner = createOutlinePatchController(PROJECT, resource(), client, {
+  const owner = createOutlinePatchController(PROJECT, base, client, {
     createTraceId: () => TRACE,
     ...dependencies
   });
@@ -123,7 +123,7 @@ describe("Outline PATCH controller", () => {
         await vi.advanceTimersByTimeAsync(30_000);
       });
       expect(screen.getByLabelText("标题")).toHaveValue("本地修改");
-      expect(screen.getByText("更新结果尚未确认；不会自动重发。")).toBeInTheDocument();
+      expect(screen.getByText("还不能确定这次修改是否已保存。请先查看已保存的内容。")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "确认后再次保存" })).toBeEnabled();
       expect(execute).toHaveBeenCalledTimes(1);
     } finally {
@@ -272,7 +272,7 @@ describe("Outline PATCH controller", () => {
     }
   });
 
-  it("unknown 后读取超时保留写入错误，只开放重新读取", async () => {
+  it("unknown 后读取超时保留写入错误，只开放刷新", async () => {
     vi.useFakeTimers();
     try {
       const failure = new TypeError("断线");
@@ -515,7 +515,7 @@ describe("Outline PATCH controller", () => {
     expect(execute).toHaveBeenCalledTimes(2);
   });
 
-  it("对账读取失败和重新读取不会丢失原始 PATCH 失败证据", async () => {
+  it("对账读取失败和刷新不会丢失原始 PATCH 失败证据", async () => {
     const writeError = new TypeError("PATCH 响应丢失");
     const readError = new TypeError("树读取失败");
     const execute = vi.fn<NonNullable<OutlinePatchDependencies["execute"]>>().mockRejectedValue(writeError);
@@ -567,7 +567,7 @@ describe("Outline PATCH controller", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it("结果未知通知中重新读取会启动独立读取但不会重发 PATCH", async () => {
+  it("结果未知通知中刷新会启动独立读取但不会重发 PATCH", async () => {
     const execute = vi
       .fn<NonNullable<OutlinePatchDependencies["execute"]>>()
       .mockRejectedValue(new TypeError("断线"));
@@ -582,7 +582,7 @@ describe("Outline PATCH controller", () => {
       if (owner.getSnapshot().kind === "outcome_unknown") follow = owner.checkAgain();
     });
     await owner.submit();
-    if (follow === undefined) throw new Error("未启动重新读取");
+    if (follow === undefined) throw new Error("未启动刷新");
     await expect(follow).resolves.toMatchObject({ title: "新标题", revision: 2 });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(readCurrent).toHaveBeenCalledTimes(2);
@@ -595,10 +595,15 @@ describe("Outline PATCH form", () => {
     const execute = vi.fn<NonNullable<OutlinePatchDependencies["execute"]>>();
     const { owner } = setup({ execute });
     render(createElement(OutlinePatchFormView, { controller: owner }));
-    fireEvent.change(screen.getByLabelText("Metadata JSON"), { target: { value: input } });
+    expect(screen.queryByLabelText(/JSON/u)).toBeNull();
+    const state = owner.getSnapshot();
+    if (state.kind !== "editing") throw new Error("表单不可编辑");
+    act(() => {
+      owner.setForm({ ...state.form, metadata: input });
+    });
     expect(screen.getByRole("alert")).toBeTruthy();
     expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
-    fireEvent.submit(screen.getByRole("form", { name: "编辑大纲节点" }));
+    fireEvent.submit(screen.getByRole("form", { name: "编辑大纲段落" }));
     expect(execute).not.toHaveBeenCalled();
   });
 
@@ -615,9 +620,9 @@ describe("Outline PATCH form", () => {
     render(createElement(OutlinePatchFormView, { controller: owner }));
     fireEvent.change(screen.getByLabelText("标题"), { target: { value: "新标题" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    const review = await screen.findByRole("region", { name: "服务端对账结果" });
+    const review = await screen.findByRole("region", { name: "已保存的内容" });
     expect(within(review).getByText("标题：旧标题")).toBeTruthy();
-    expect(within(review).getByText("服务端 revision：1；版本尚未推进。")).toBeTruthy();
+    expect(within(review).getByText("当前为第 1 版，还没有新版本。")).toBeTruthy();
     expect(screen.getByLabelText("标题")).toHaveValue("新标题");
     expect(screen.getByLabelText("标题")).toBeDisabled();
     expect(execute).toHaveBeenCalledTimes(1);
@@ -626,6 +631,23 @@ describe("Outline PATCH form", () => {
       expect(execute).toHaveBeenCalledTimes(2);
     });
   });
+});
+
+it("浏览器局部修改大纲时保留前后混合换行，提交原始文字", async () => {
+  const before = "甲  \r\n乙\r末🔑\n";
+  const body = before.replace("乙", "新\n段");
+  const execute = vi
+    .fn<NonNullable<OutlinePatchDependencies["execute"]>>()
+    .mockResolvedValue(resource({ body, revision: 2 }));
+  const { owner } = setup({ execute, refresh: () => Promise.resolve() }, resource({ body: before }));
+  render(createElement(OutlinePatchFormView, { controller: owner }));
+  const field = screen.getByLabelText("正文");
+  fireEvent.change(field, { target: { value: "甲  \n新\n段\n末🔑\n" } });
+  fireEvent.submit(screen.getByRole("form", { name: "编辑大纲段落" }));
+  await waitFor(() => {
+    expect(execute).toHaveBeenCalledOnce();
+  });
+  expect(execute.mock.calls[0]?.[2]).toEqual({ revision: 1, body });
 });
 
 it("#440 大纲标题与正文共用本节点的顺序，外部重置同文也要丢弃旧记录", () => {

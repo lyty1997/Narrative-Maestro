@@ -528,7 +528,7 @@ describe("Rule create", () => {
     owner.setForm(draft);
     await owner.submit();
     const view = render(createElement(RuleCreateFormView, { controller: owner }));
-    const retry = () => screen.getByRole("button", { name: "重新读取此章规则" });
+    const retry = () => screen.getByRole("button", { name: "重新加载这份安排" });
     try {
       fireEvent.click(retry());
       await waitFor(() => {
@@ -670,7 +670,7 @@ describe("Rule create", () => {
     });
     render(createElement(RuleCreateFormView, { controller: owner }));
     fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
-    fireEvent.click(screen.getByRole("button", { name: "创建规则" }));
+    fireEvent.click(screen.getByRole("button", { name: "创建安排" }));
     await waitFor(() => {
       expect(screen.getByText("还没有填写本章细纲，补充后就能生成正文。")).toBeTruthy();
     });

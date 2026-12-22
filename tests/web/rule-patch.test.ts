@@ -28,6 +28,7 @@ import {
   rulePatchFormFromRule,
   snapshotRule
 } from "../../apps/web/src/features/rules/patch-draft.ts";
+import { planSummary, planText } from "../../apps/web/src/features/rules/plan-text.ts";
 import { RulePatchFormView } from "../../apps/web/src/features/rules/patch-form.tsx";
 
 const PROJECT = "018f0000-0000-7000-8000-000000000b01";
@@ -236,7 +237,9 @@ describe("Rule PATCH", () => {
     });
     expect(replace('{"author_intents":[]}')).toEqual({ author_intents: [] });
     // JSON 单独未超限，但完整替换目标加回历史意图后超出 16 KiB。
-    expect(() => replace(JSON.stringify({ ending: "x".repeat(16 * 1024 - 30) }))).toThrow("未通过校验");
+    expect(() => replace(JSON.stringify({ ending: "x".repeat(16 * 1024 - 30) }))).toThrow(
+      "请检查本章细纲、结尾安排和创作意图"
+    );
   });
 
   it("细纲、完整写作约束与钩子组合变更不引入其他可写字段", () => {
@@ -257,6 +260,55 @@ describe("Rule PATCH", () => {
     });
     expect(body.hook_design?.["author_intents"]).toEqual(base.hook_design["author_intents"]);
     expect(body.writing_constraints?.["nested"]).toEqual({ limit: 3 });
+  });
+
+  it("安排用文字往返，保留旧结尾字段、嵌套设置和创作意图原文", () => {
+    const rule = resource();
+    const intents = [{ id: INTENT, kind: "suspense", summary: "  信里的谜语  " }];
+    rule.hook_design = { ending_hook: "旧结尾", author_intents: intents };
+    const original = rulePatchFormFromRule(rule);
+    const { note, ending } = planText(original);
+    expect(ending?.value).toBe("旧结尾");
+    const updated = {
+      ...original,
+      writing_constraints: note?.replace("第一人称\n 只写眼前所见。") ?? "",
+      hook_design: ending?.replace("留下一封信。") ?? ""
+    };
+    const displayed = planSummary(updated);
+    expect(displayed).toContain("创作意图：  信里的谜语  ");
+    expect(displayed).toContain("叙事视点：第一人称");
+    expect(displayed).not.toMatch(/author_intents|ending_hook|nested|JSON/u);
+    expect(rulePatchBodyFromForm(rule, original, updated)).toEqual({
+      revision: rule.revision,
+      writing_constraints: { ...rule.writing_constraints, author_note: "第一人称\n 只写眼前所见。" },
+      hook_design: { ending_hook: "留下一封信。", author_intents: intents }
+    });
+    const fields = planText(updated);
+    expect(
+      rulePatchBodyFromForm(rule, original, {
+        ...updated,
+        writing_constraints: fields.note?.replace("") ?? "",
+        hook_design: fields.ending?.replace("") ?? ""
+      })
+    ).toEqual({ revision: rule.revision, hook_design: { author_intents: intents } });
+  });
+
+  it("无法确定旧字段含义时只读，编辑细纲不动旧值", () => {
+    const rule = resource();
+    rule.writing_constraints = { author_note: { hidden: "特殊格式" } };
+    rule.hook_design = { ending: "结尾甲", ending_hook: "结尾乙" };
+    const original = rulePatchFormFromRule(rule);
+    const fields = planText(original);
+    expect(fields.note).toBeNull();
+    expect(fields.ending).toBeNull();
+    const displayed = planSummary(original);
+    expect(displayed).toContain("结尾甲");
+    expect(displayed).toContain("结尾乙");
+    expect(displayed).not.toMatch(/author_note|hidden|ending_hook/u);
+    expect(rulePatchBodyFromForm(rule, original, { ...original, detailed_outline: "路上" })).toEqual({
+      revision: rule.revision,
+      detailed_outline: "路上"
+    });
   });
 
   it("只编辑其他钩子时原样保留历史意图摘要中的前后空白", () => {
@@ -322,7 +374,7 @@ describe("Rule PATCH", () => {
       const rejected = owner.getSnapshot();
       if (rejected.kind !== "editing" || !(rejected.error instanceof Error))
         throw new Error("未拒绝非法编号");
-      expect(rejected.error.message).toContain("安全整数");
+      expect(rejected.error.message).toContain("无法原样保存");
       const body = rulePatchBodyFromForm(state.base, state.original, {
         ...state.form,
         [field]: '{"refs":["9007199254740993",9007199254740991,1.25]}'
@@ -629,7 +681,7 @@ describe("Rule PATCH", () => {
     fireEvent.change(screen.getByLabelText("本章细纲"), { target: { value: "新细纲" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => {
-      expect(screen.getByText("更新结果尚未确认；不会自动重发。")).toBeTruthy();
+      expect(screen.getByText("还不能确定这次修改是否已保存。请先查看已保存的内容。")).toBeTruthy();
     });
     expect(screen.getByRole("button", { name: "确认后再次保存" })).toBeTruthy();
   });

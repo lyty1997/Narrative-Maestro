@@ -187,14 +187,14 @@ describe("Rule reload-only conflict", () => {
     expect(screen.queryByRole("button", { name: /覆盖|合并|重试/u })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
     expect(owner.getSnapshot()).toMatchObject({ kind: "conflict", open: false });
-    fireEvent.click(screen.getByRole("button", { name: "查看 Rule 冲突" }));
-    fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+    fireEvent.click(screen.getByRole("button", { name: "对比章节安排" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开最新版本" }));
     expect(owner.getSnapshot()).toMatchObject({ kind: "editable", rule: { revision: 2 } });
     expect(fetchMock).not.toHaveBeenCalled();
     owner.dispose();
   });
 
-  it("复制完整本地快照不解冻、不发网络请求", async () => {
+  it("只复制可读的本章安排，原始设置仍冻结且不发请求", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
@@ -204,12 +204,12 @@ describe("Rule reload-only conflict", () => {
     try {
       owner.raise(0, evidence());
       render(createElement(RuleConflictView, { controller: owner }));
-      fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+      fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
       await waitFor(() => {
         expect(writeText).toHaveBeenCalledTimes(1);
       });
       expect(writeText.mock.calls[0]?.[0]).toContain("本地细纲");
-      expect(writeText.mock.calls[0]?.[0]).toContain('"nested"');
+      expect(writeText.mock.calls[0]?.[0]).not.toContain('"nested"');
       expect(writeText.mock.calls[0]?.[0]).toContain("原钩子");
       expect(owner.getSnapshot()).toMatchObject({ kind: "conflict", open: true });
       expect(fetchMock).not.toHaveBeenCalled();
@@ -232,12 +232,12 @@ describe("Rule reload-only conflict", () => {
     try {
       owner.raise(0, evidence());
       render(createElement(RuleConflictView, { controller: owner }));
-      fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+      fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
       await waitFor(() => {
         expect(writeText).toHaveBeenCalledTimes(1);
       });
       fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
-      fireEvent.click(screen.getByRole("button", { name: "查看 Rule 冲突" }));
+      fireEvent.click(screen.getByRole("button", { name: "对比章节安排" }));
       await act(async () => {
         rejectOld?.(new Error("旧复制失败"));
         await Promise.resolve();
@@ -259,11 +259,11 @@ describe("Rule reload-only conflict", () => {
     try {
       owner.raise(0, evidence());
       render(createElement(RuleConflictView, { controller: owner }));
-      fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+      fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
       await waitFor(() => {
         expect(screen.getByText(/复制失败/u)).toBeTruthy();
       });
-      fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+      fireEvent.click(screen.getByRole("button", { name: "打开最新版本" }));
       const nextBase = rule({ revision: 2, detailed_outline: "服务端细纲" });
       act(() => {
         owner.raise(1, evidence(nextBase, rule({ revision: 3, detailed_outline: "更新后的服务端细纲" })));
@@ -289,8 +289,8 @@ describe("Rule reload-only conflict", () => {
     try {
       owner.raise(0, evidence());
       render(createElement(RuleConflictView, { controller: owner }));
-      fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
-      fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+      fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
+      fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
       await waitFor(() => {
         expect(writeText).toHaveBeenCalledTimes(2);
       });
