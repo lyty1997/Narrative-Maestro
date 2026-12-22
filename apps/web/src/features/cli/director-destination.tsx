@@ -69,7 +69,7 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
             }}
           >
             <option value="">站内 Director</option>
-            {id && !grant ? <option value={id}>原外部授权已不可用</option> : null}
+            {id && !grant ? <option value={id}>之前的助手已断开</option> : null}
             {refresh.grants.map((item) => (
               <option key={item.grant_id} value={item.grant_id}>
                 {grantName(item)}
@@ -83,11 +83,11 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
       </div>
       {refresh.readError ? (
         <p className={styles["notice"]} role="alert">
-          暂时读不到外部授权，请刷新问答。
+          暂时无法显示已授权的助手，请刷新问答。
         </p>
       ) : null}
       {!id && refresh.grants.some((g) => g.pending_turn) ? (
-        <p className={styles["readOnly"]}>外部助手有待核对的问题，选择对应授权即可查看。</p>
+        <p className={styles["readOnly"]}>还有问题在等回复。请在「提问对象」中选择对应的外部助手。</p>
       ) : null}
       {id ? (
         <form
@@ -115,7 +115,7 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
             </div>
           ) : null}
           {!grant && !refresh.busy ? (
-            <p role="status">暂时无法使用这次授权。请核对授权或重新配对，问题会留在这里。</p>
+            <p role="status">暂时联系不上这位助手。问题已保留，请检查授权或重新配对。</p>
           ) : null}
           {refresh.error ? <p role="alert">{refresh.error}</p> : null}
           {retry && !refresh.saving ? (
@@ -137,7 +137,7 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
             }}
           />
           <div className={styles["composerFooter"]}>
-            <span>只发给选中的助手。请在外部助手里继续，再回来刷新问答。</span>
+            <span>发送后，去外部助手里继续对话，再点「刷新问答」查看回复。</span>
             <button className={styles["send"]} type="submit" disabled={disabled}>
               {refresh.saving ? "正在确认…" : retry ? "核对原问题" : "交给外部助手"}
             </button>

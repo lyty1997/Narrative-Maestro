@@ -112,7 +112,7 @@ export function useExternalQuestions(projectId: string) {
         setError(info.errorCode === "director.turn_superseded" ? changed : info.message);
         void reload();
       } else {
-        setError("还没确认送达。可以用同一个问题再核对一次。");
+        setError("还不确定问题是否送达，请点「核对原问题」。");
       }
       return false;
     } finally {

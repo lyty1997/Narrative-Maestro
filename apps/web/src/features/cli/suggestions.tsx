@@ -104,7 +104,7 @@ function ReadSuggestion({
             </p>
           ) : null}
           <div>
-            <h4>你当时的问题</h4>
+            <h4>你当时的任务说明</h4>
             <p className={styles["original"]}>{suggestion.question}</p>
           </div>
           <div>
@@ -116,15 +116,13 @@ function ReadSuggestion({
                 ))}
               </ul>
             ) : (
-              <p>只发了问题，没有交出原文。</p>
+              <p>当时没有附上书稿。</p>
             )}
           </div>
           <div>
             <h4>收到的内容</h4>
             <p className={styles["muted"]}>
-              {receipt.kind === "review_note"
-                ? "仅供参考，不代替站内审核或你的决定。"
-                : "交回时已单独保存，未改动你的稿件。"}
+              {receipt.kind === "review_note" ? "这份意见不影响本章的审核结果。" : "已单独保存，原稿不变。"}
             </p>
           </div>
           {receipt.kind === "draft" && !suggestion.stale ? (
@@ -172,7 +170,7 @@ function Results({ projectId, filter, menu, owner, open }: ResultsProps): React.
       {!busy && !error && !rows.length ? (
         <p role="status">
           {filter.chapterId || filter.operationId
-            ? "没找到符合条件的建议。请核对章节或操作号。"
+            ? "没找到这份建议。请检查章节或交稿编号。"
             : "这本书还没收到建议。助手交回后，点「查找」即可查看。"}
         </p>
       ) : null}
@@ -222,7 +220,7 @@ export function Suggestions(props: Props): React.ReactElement {
               event.preventDefault();
               const checked = CliOperationIdSchema.nullable().safeParse(number.trim() || null);
               if (!checked.success) {
-                setError("请粘贴交稿时的完整操作号，或留空查看全部。");
+                setError("请填写助手交稿时给出的完整编号，也可以留空查看全部。");
                 return;
               }
               setError("");
@@ -248,14 +246,14 @@ export function Suggestions(props: Props): React.ReactElement {
               </select>
             </label>
             <label>
-              操作号（可选）
+              交稿编号（可选）
               <input
                 value={number}
                 onChange={(e) => {
                   changing();
                   setNumber(e.target.value);
                 }}
-                placeholder="粘贴交稿时的操作号"
+                placeholder="粘贴助手提供的交稿编号"
                 autoComplete="off"
                 spellCheck={false}
               />

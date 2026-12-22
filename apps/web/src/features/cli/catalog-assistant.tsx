@@ -58,7 +58,7 @@ function Picker({
               <li key={book.id}>{book.title}</li>
             ))}
         </ul>
-        <p>助手只能查看这些书的书名、编号和更新时间。不会分享原稿、对话或之后新建的书。</p>
+        <p>助手能看到这些书的书名、作品编号和更新时间，看不到书稿、对话或之后新建的书。</p>
         <p className={styles["muted"]}>
           在书目页操作可以继续分享书名。写作和助手查书不会延长这份授权。连续 1 小时没有操作，系统会停止分享。
         </p>
@@ -88,7 +88,7 @@ function Picker({
   if (!books.length) return <p>先创建一本书，就能选择让外部助手查找哪些书名。</p>;
   return (
     <div className={styles["stack"]}>
-      <p>仅分享选中作品的书名、编号和更新时间。原稿和对话仍然保密。</p>
+      <p>助手只能查到你勾选的书名、作品编号和更新时间，看不到书稿和对话。</p>
       {pair.field}
       <fieldset>
         <legend>允许查找哪些书</legend>
@@ -169,7 +169,8 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
         if (!cursor) setEditing(!page.items.length);
         setError("");
       } catch (reason) {
-        if (!signal.aborted) setError(presentApiError(reason).message + " 请重新打开核对书目。");
+        if (!signal.aborted)
+          setError(presentApiError(reason).message + " 请重新打开「允许查找书名」查看书目。");
       } finally {
         if (!signal.aborted) setBusy(false);
       }
@@ -220,7 +221,11 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
     } catch (reason) {
       if (!owner.signal.aborted) {
         const detail = presentApiError(reason);
-        setError(detail.kind === "api_error" ? detail.message : "没有收到确认。请重试，或重新打开核对许可。");
+        setError(
+          detail.kind === "api_error"
+            ? detail.message
+            : "还无法确认修改结果，请重新打开「允许查找书名」查看。"
+        );
       }
     } finally {
       saving.current = false;
@@ -252,7 +257,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
       </header>
       <div className={styles["body"]}>
         <div className={styles["stack"]}>
-          {unavailable ? <p role="alert">暂时读不到书名，请重新打开。已有许可仍可收回。</p> : null}
+          {unavailable ? <p role="alert">书名加载失败。你仍可收回之前的授权。</p> : null}
           {editing ? (
             books ? (
               <Picker
@@ -300,7 +305,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
                   <p>{pairName(g.binding)}</p>
                   <ul className={styles["choices"]}>
                     {g.project_ids.map((id) => (
-                      <li key={id}>{titles.get(id) ?? (books ? "已不可见的作品" : "暂时无法显示书名")}</li>
+                      <li key={id}>{titles.get(id) ?? (books ? "已无法访问的作品" : "暂时无法显示书名")}</li>
                     ))}
                   </ul>
                   {g.state === "active" ? <p>若无新操作，将于 {when(g.expires_at)} 自动收回</p> : null}

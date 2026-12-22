@@ -59,9 +59,9 @@ export async function terminal({ signal, jsonl, assistant, execute, onInput }: T
       await print(jsonl ? '{"ok":true}' : assistant ? "已退出本次前台。授权要在网页另行收回。" : "已退出。");
       break;
     }
-    if (human && command.op === "submit") await human.print("本次交稿的操作号 " + command.operation_id);
+    if (human && command.op === "submit") await human.print("交稿编号 " + command.operation_id);
     if (human && (command.op === "director.chat" || command.op === "director.reply"))
-      await human.print("本次对话的操作号 " + command.operation_id);
+      await human.print("对话编号 " + command.operation_id);
     let result = await execute(command);
     if (human && (command.op === "project.list" || command.op === "project.search")) {
       const visited = new Set<string>();

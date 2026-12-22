@@ -37,7 +37,16 @@ async function main(): Promise<number> {
     await print(
       jsonl
         ? JSON.stringify({ pair_code: pairCode })
-        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权。project list 列书目，project search 加书名查找，project show 加作品编号核对。\n在书内授权后用 context 读取原文，director history 查看获准的问答，director chat 提问，director reply 交回答案，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，receipt 加操作号核对，exit 退出。`
+        : [
+            `本次配对码：${pairCode}`,
+            "在作品列表点「允许查找书名」，或打开一本书，点「外部助手」。仅在本人网页粘贴该码，再勾选「使用旧版本机前台」。",
+            "查看授权  status    结束连接  exit",
+            "查找作品  project list ｜ project search 书名 ｜ project show 作品编号",
+            "阅读材料  context    查看问答  director history",
+            "继续对话  director chat 问题 ｜ director reply 回答",
+            "提交内容  submit 候选稿 ｜ submit 讨论建议 ｜ submit 审阅意见",
+            "查看结果  receipt 交稿编号或对话编号"
+          ].join("\n")
     );
     const connection = { port, secret, signal: controller.signal };
     return await terminal({
@@ -57,7 +66,9 @@ async function main(): Promise<number> {
   } catch {
     if (controller.signal.aborted) return 0;
     await print(
-      jsonl ? '{"error_code":"system.dependency_unavailable"}' : "无法连接本机协作服务，请核对地址和开关。"
+      jsonl
+        ? '{"error_code":"system.dependency_unavailable"}'
+        : "无法连接 Narrative Maestro，请检查服务是否已启动。"
     );
     return 1;
   } finally {

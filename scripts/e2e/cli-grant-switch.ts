@@ -43,7 +43,9 @@ async function prepare(page: Page, id: string, assistant: CliAssistant, name: st
   await dialog.getByText("外部助手 · " + name + " · 本机", { exact: true }).waitFor();
   await dialog.getByText(question, { exact: true }).waitFor();
   await dialog
-    .getByText(first ? "允许交回 · 讨论建议" : "不允许另交候选稿或建议。", { exact: true })
+    .getByText(first ? "助手可以提交讨论建议，不会直接改动你的原稿。" : "助手可以回复消息，不能另外交稿。", {
+      exact: true
+    })
     .waitFor();
   const verifyOld = async (old: string) => {
     await dialog.getByText("当前授权给外部助手 · " + old + " · 本机", { exact: true }).waitFor();
@@ -67,6 +69,8 @@ async function prepare(page: Page, id: string, assistant: CliAssistant, name: st
     const [res] = await Promise.all([page.waitForResponse((r) => creating(r.request())), confirm.click()]);
     const body = CliGrantRequestSchema.parse(res.request().postDataJSON());
     assert.equal(body.expected_grant_id, expected);
+    assert.equal(body.director_chat, true);
+    assert.deepEqual(body.allow, first ? ["discussion"] : []);
     assert.equal(body.history_message_ids, undefined);
     return res;
   };
@@ -133,7 +137,7 @@ async function switchBook(context: BrowserContext, other: BrowserContext, width:
     { times: 1 }
   );
   await original.confirm.click();
-  await original.dialog.getByText(/没有收到确认/u).waitFor();
+  await original.dialog.getByText(/还不能确定授权是否已更新/u).waitFor();
   const { old, submit } = await record(original.tool);
   assert.equal(old.grant_id, initial);
   await withTerminal(

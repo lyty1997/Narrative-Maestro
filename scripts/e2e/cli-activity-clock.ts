@@ -27,11 +27,11 @@ async function source(page: Page, id: string, chapter: string) {
   await page.goto("/projects/" + id + "/chapters/" + chapter);
   await button(page, "继续编辑").click();
   const trust = button(page, "允许检查本机副本");
-  const view = button(page, "查看源码");
+  const view = button(page, "显示格式标记");
   await trust.or(view).first().waitFor();
   if (await trust.isVisible()) await trust.click();
   await view.click();
-  const field = page.getByRole("textbox", { name: "Markdown 源码" });
+  const field = page.getByRole("textbox", { name: "正文与格式标记" });
   await field.waitFor();
   return field;
 }
@@ -99,7 +99,7 @@ export async function longWriting(context: BrowserContext, width: number): Promi
           ]);
           assert.ok(response.ok() && saved.ok());
           // 编辑器收到 PATCH 后还要读回依据，再允许下一次保存。跳时前等写作端确认。
-          await page.getByText(/草稿已保存到云端/u).waitFor();
+          await page.getByText(/草稿已保存到作品/u).waitFor();
           assert.ok((await book.draft()).draft_content_temp === text, "输入未自动保存");
           const after = await read();
           assert.ok(Date.parse(after.expires_at) - Date.parse(before.expires_at) > 44 * 60000);
@@ -130,7 +130,7 @@ export async function longWriting(context: BrowserContext, width: number): Promi
           page.waitForEvent("requestfailed", isActivity),
           field.fill(lastLine)
         ]);
-        await page.getByText(/草稿已保存到云端/u).waitFor();
+        await page.getByText(/草稿已保存到作品/u).waitFor();
         assert.ok(draft.ok() && (await book.draft()).draft_content_temp === lastLine);
         assert.equal((await read()).expires_at, previous.expires_at);
         assert.equal(writes, 4);

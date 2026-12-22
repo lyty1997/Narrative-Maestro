@@ -187,7 +187,7 @@ async function race(page: Page, book: SampleBook, other: string, shots: string) 
     assert.ok(reference && (await conflict.innerText()).includes(reference));
     await evidence.click();
     assert.ok(initial.includes("驿站收到") && initial.includes("缝进船帆") && !initial.includes(earlier));
-    await conflict.getByLabel("比较方向").selectOption({ label: "云端草稿 → 冲突前的云端草稿" });
+    await conflict.getByLabel("比较方向").selectOption({ label: "已保存的草稿 → 冲突前的草稿" });
     await capture(shots, "conflict-drafts", conflict);
     const text = await conflict.innerText();
     assert.ok(text.includes("缝进船帆") && text.includes("夜船靠岸") && !text.includes(earlier));
@@ -308,10 +308,10 @@ export async function verifyExternalAdoption(page: Page, book: SampleBook, shots
   await page.getByText(/原稿或参考材料已有变化/u).waitFor();
   assert.equal(await button(page, "对比原稿").count(), 0);
   await button(page, "暂时不用").click();
-  await button(page, "查看源码").click();
-  await page.getByRole("textbox", { name: "Markdown 源码" }).fill("");
+  await button(page, "显示格式标记").click();
+  await page.getByRole("textbox", { name: "正文与格式标记" }).fill("");
   await submit(page, button(page, "保存工作稿"), book.url + "/draft", "PATCH");
-  await page.getByText(/草稿已保存到云端/u).waitFor();
+  await page.getByText(/草稿已保存到作品/u).waitFor();
   await button(page, "查看上次采纳").click();
   await history.getByText(/稿件已有更新/u).waitFor();
   assert.equal(await button(page, "撤销这次采纳").count(), 0);

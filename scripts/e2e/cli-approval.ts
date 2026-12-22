@@ -54,7 +54,7 @@ export async function authorize(
     });
   await dialog.getByLabel("想请助手做什么").fill(question);
   await dialog.getByLabel("目标章节").selectOption(book.chapterId);
-  await dialog.locator("summary").click();
+  await dialog.getByText(/允许阅读的材料 · 已选/u).click();
   await dialog.getByRole("checkbox", { name: /渡口来信 · 工作稿/u }).check();
   if (chat) await dialog.getByRole("checkbox", { name: "让外部助手接着聊" }).check();
   for (const kind of allow)
@@ -117,7 +117,7 @@ export async function viewProducts(
   const dialog = await open(page);
   await button(page, "外部助手的建议").click();
   for (const { receipt, text } of products) {
-    await dialog.getByLabel("操作号（可选）").fill(receipt.operation_id);
+    await dialog.getByLabel("交稿编号（可选）").fill(receipt.operation_id);
     const result = page.waitForResponse(
       (r) =>
         r.ok() &&
@@ -142,7 +142,7 @@ export async function viewProducts(
       .waitFor();
     assert.equal(visible.includes("原稿或材料有变化"), stale);
     assert.ok(!/审核通过|external_cli|operation_id|basis_id|grant_id/u.test(visible));
-    if (receipt.kind === "review_note") assert.ok(visible.includes("仅供参考"));
+    if (receipt.kind === "review_note") assert.ok(visible.includes("这份意见不影响本章的审核结果"));
     await button(page, "返回建议列表").click();
   }
   await button(page, "关闭").click();

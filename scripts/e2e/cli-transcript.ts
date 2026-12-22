@@ -15,7 +15,7 @@ import { reenter } from "./cli-author.ts";
 export async function transcript(page: Page, book: SampleBook, messages: SharedMessage[]) {
   await reenter(page);
   await page.goto("/projects/" + book.id + "/inspiration");
-  const list = page.getByRole("list", { name: "按时间顺序排列的对话记录" });
+  const list = page.getByRole("list", { name: "对话记录（按时间排序）" });
   await list.getByRole("listitem").first().waitFor();
   const response = await page.request.get(book.path + "/director/messages?include_source=true");
   assert.equal(response.status(), 200);

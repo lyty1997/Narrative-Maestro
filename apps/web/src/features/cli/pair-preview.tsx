@@ -8,7 +8,6 @@
 
 import * as React from "react";
 import {
-  CliPairCodeSchema,
   CliPreviewRequestSchema,
   CliPreviewSchema,
   cliExecutorLabel,
@@ -21,6 +20,7 @@ import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { activeGrant } from "./api.ts";
 import type { CliLifetime } from "./lifetime.ts";
+import { PairCodeField } from "./pair-code-field.tsx";
 import styles from "./assistant.module.css";
 const endpoint = defineEndpoint({
   method: "POST",
@@ -140,33 +140,16 @@ export function usePairReview<T extends { pair_code: string }>(owner: CliLifetim
       </button>
     </div>
   ) : null;
-  const errorId = React.useId();
-  const invalid = !!code && !CliPairCodeSchema.safeParse(code).success;
   const field = (
     <>
-      <label>
-        配对码
-        <input
-          autoComplete="off"
-          spellCheck={false}
-          autoCapitalize="off"
-          placeholder="粘贴外部助手本次显示的配对码"
-          required
-          aria-invalid={invalid}
-          aria-describedby={invalid ? errorId : undefined}
-          value={code}
-          onChange={(event) => {
-            setCode(event.target.value.trim());
-            setLegacy(false);
-            setError("");
-          }}
-        />
-      </label>
-      {invalid ? (
-        <p id={errorId} role="alert">
-          配对码不完整，请重新复制。
-        </p>
-      ) : null}
+      <PairCodeField
+        code={code}
+        change={(value) => {
+          setCode(value);
+          setLegacy(false);
+          setError("");
+        }}
+      />
       <fieldset>
         <legend>兼容选项</legend>
         <label>

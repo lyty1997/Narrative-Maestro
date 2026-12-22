@@ -30,7 +30,7 @@ export async function findSample(
   other: string
 ) {
   await page.goto("/projects");
-  await page.getByRole("form", { name: "创建项目" }).waitFor();
+  await page.getByRole("form", { name: "创建作品" }).waitFor();
   assert.notEqual(book.id, other);
   await withTerminal(
     api,

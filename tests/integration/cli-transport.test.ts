@@ -328,7 +328,8 @@ describe("#410 本机协作", () => {
     });
     expect(writes[2]).toMatchObject({ content: "后来呢？", expected_revision: 6, basis_id });
     expect(r.out).toContain("已保存到 Director 对话");
-    expect(r.out).toContain("暂时无法确认结果");
+    expect(r.out).toContain("还无法确认提交结果");
+    expect(r.out).toMatch(/对话编号 [0-9a-f-]{36}/u);
     expect(r.out).not.toMatch(/不应出现在终端|仅供阅读|operation_id|turn_id|basis_id|守桥人/u);
   });
   it("#512 中文查书只发送书名和作品号，控制字符与伪造的附加字段不能进入终端", async () => {
@@ -419,8 +420,8 @@ describe("#410 本机协作", () => {
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
     expect(paths).toEqual(Array<string>(5).fill("GET /api/cli/v1/receipts/" + operation_id));
-    expect(result.out.match(/暂时无法确认结果/gu)).toHaveLength(3);
-    expect(result.out).toContain("本次授权下还没有这条回执");
+    expect(result.out.match(/还无法确认提交结果/gu)).toHaveLength(3);
+    expect(result.out).toContain("暂时查不到这次提交");
     expect(result.out).toContain("讨论建议");
     expect(result.out).toContain("2025");
     expect(result.out).not.toMatch(
@@ -619,7 +620,9 @@ describe("#410 本机协作", () => {
       expect(bodies.splice(0)).toEqual([
         { basis_id: basis, kind: "draft", text: ["exit", "/交回", "尾行🌘  "].join(eol) }
       ]);
-      expect(response.out.includes("已收到外部助手的候选稿")).toBe(true);
+      expect(response.out).toContain("已收到外部助手的候选稿");
+      expect(response.out).toMatch(/交稿编号 [0-9a-f-]{36}/u);
+      expect(response.out).not.toContain("操作号");
       expect(response.out + response.err).not.toMatch(
         /尾行|未完成的内容|取消前的内容|basis_id|external_cli/u
       );

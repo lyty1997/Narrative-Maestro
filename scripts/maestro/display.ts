@@ -37,6 +37,10 @@ function describeViewpoint(value: string): string {
     case "third":
     case "third_person":
       return "第三人称";
+    case "third_person_limited":
+      return "第三人称限知视角";
+    case "third_person_omniscient":
+      return "第三人称全知视角";
     case "omniscient":
       return "全知视角";
     default:
@@ -47,9 +51,9 @@ function showOriginal(item: CliOriginal): string {
   const extra: string[] = [];
   if (item.kind === "rule") {
     const labels = {
-      author_note: "叙述要求",
+      author_note: "写作要求",
       ending: "结尾",
-      ending_hook: "原结尾",
+      ending_hook: "结尾悬念",
       perspective: "视角",
       pov: "叙述视角",
       tone: "语气"
@@ -105,8 +109,8 @@ export function explain(
   }
   if ("operation" in result) {
     if (result.operation === "cli.director.chat")
-      return `已登记提问「${safe(result.content)}」。${action === "receipt" ? "请用 " + status + " 核对当前进度。" : "等外部助手回答。"}操作号 ${result.operation_id}。`;
-    return `${cliExecutorLabel(result.executor)} 的回答已保存到 Director 对话。操作号 ${result.operation_id}。`;
+      return `已提交问题「${safe(result.content)}」。${action === "receipt" ? "请用 " + status + " 核对当前进度。" : "等外部助手回答。"}对话编号 ${result.operation_id}。`;
+    return `${cliExecutorLabel(result.executor)} 的回答已保存到 Director 对话。对话编号 ${result.operation_id}。`;
   }
   if ("items" in result)
     return result.items.length ? result.items.map(bookLine).join("\n") : "获准的书目中没有找到匹配的作品。";
@@ -118,9 +122,9 @@ export function explain(
     const author = cliExecutorLabel(result.executor);
     if (action === "receipt") {
       const time = new Date(result.created_at).toLocaleString("zh-CN");
-      return `已核对，${time} 已收到${author}的${titles[result.kind]}。本次查询不会改稿。操作号 ${result.operation_id}。`;
+      return `已核对，${time} 已收到${author}的${titles[result.kind]}。本次查询不会改稿。交稿编号 ${result.operation_id}。`;
     }
-    return `已收到${author}的${titles[result.kind]}。原稿未改动。操作号 ${result.operation_id}。`;
+    return `已收到${author}的${titles[result.kind]}。原稿未改动。交稿编号 ${result.operation_id}。`;
   }
   if ("question" in result)
     return ["作者的问题", safe(result.question), ...result.materials.map(showOriginal)].join("\n\n");
@@ -140,9 +144,9 @@ export function explain(
         ? [result.pending_turn_id ? "有一条问题等待外部助手回答。" : "可以用 director chat 提问。"]
         : []),
       result.allow.length
-        ? `允许交回：${result.allow.map((k) => titles[k]).join("、")}。`
+        ? `可以提交：${result.allow.map((k) => titles[k]).join("、")}。`
         : result.director_chat
-          ? "可接话，不能另交候选稿或建议。"
+          ? "可继续对话，未获准另交候选稿或建议。"
           : "仅供阅读。"
     ].join("\n");
   }
@@ -154,25 +158,26 @@ export function explain(
   if (result.error_code === "project.invalid_transition") return "只有在灵感或大纲阶段才能发起这段讨论。";
   if (result.error_code === "cli.grant_invalid")
     return "尚未配对或授权已失效。请在作品网页核对配对码和授权范围。";
-  if (result.error_code === "cli.basis_changed") return "原章或选定材料已变更，请回到网页重新核对并授权。";
+  if (result.error_code === "cli.basis_changed") return "章节或所选材料已更新，请在作品页重新选择并授权。";
   if (result.error_code === "cli.scope_denied")
     return "当前许可未包含此操作。需要读稿或交稿时，请在书内另行授权。";
   if (result.error_code === "request.invalid_cursor") return "共享范围或检索条件已变化，请从头查找。";
   if (result.error_code === "cli.resource_not_found" && action === "project.show")
     return "没有找到获准查看的这本书。";
   if (result.error_code === "content_safety.blocked") return "内容未通过检查，未交稿。请检查并修改后再交回。";
-  if (result.error_code === "request.idempotency_conflict") return "这个操作号已有不同的内容，请核对原操作。";
+  if (result.error_code === "request.idempotency_conflict")
+    return "这个编号对应的是另一份内容。请查看之前的提交记录。";
   if (
     result.error_code === "request.idempotency_in_progress" ||
     result.error_code === "system.dependency_unavailable"
   )
     return single
       ? "暂时无法确认结果。若已有未确认的交稿或问答，请用 receipt 查回，原委托编号和原操作号从标准输入提供。请勿重投。"
-      : "暂时无法确认结果，请输入 receipt 加上原操作号核对，不要重复交回。";
+      : "还无法确认提交结果。输入 receipt 和原来的编号查看进度，不要重复提交。";
   if (result.error_code === "cli.resource_not_found")
     return action === "receipt"
-      ? "本次授权下还没有这条回执。请核对操作号，稍后再查，不要重复交稿。"
-      : "所选原件已找不到，请回到网页重新选择。";
+      ? "暂时查不到这次提交。请检查编号，稍后再查，不要重复交稿。"
+      : "找不到所选材料，请在作品页重新选择。";
   if (result.error_code === "gitea.unavailable") return "暂时读不到正式版，请稍后重试。";
   if (result.error_code === "request.body_too_large") return "内容过长，请缩短输入或在网页减少要分享的材料。";
   if (
@@ -183,6 +188,6 @@ export function explain(
   if (single && result.error_code === "request.validation_failed")
     return "请核对标准输入中的一条命令。查看授权请用 auth status。";
   if (result.error_code === "request.validation_failed")
-    return "请输入 status 查看授权，context 读取原文，submit 后加候选稿、讨论建议或审阅意见交稿，receipt 后加操作号核对，exit 退出。正文须有内容且不超过 50 万个字符。";
-  return "无法核实本机授权，请检查服务是否已开启。";
+    return "请检查命令和内容。输入 status 查看授权，receipt 加编号查看结果。交稿内容不能为空，最多 50 万个字符。";
+  return "无法确认授权状态，请在作品页查看「外部助手」。";
 }

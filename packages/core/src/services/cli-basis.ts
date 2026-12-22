@@ -8,11 +8,12 @@ import { isDeepStrictEqual } from "node:util";
 import {
   CLI_TEXT_LIMIT,
   cliOriginalSize,
+  cliPlanOriginal,
   type CliOriginal,
   type CliMaterial
 } from "@narrative-maestro/shared";
 import type { TenantDb } from "../db/transaction.ts";
-import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
+import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import type { CliGrantInput, CliGrantRecord, CliTarget } from "../repositories/cli-repository.ts";
 import { callGitea } from "./chapter-service-support.ts";
@@ -28,20 +29,6 @@ type Source =
 interface CliBasis {
   readonly target: CliTarget | null;
   readonly sources: readonly Source[];
-}
-
-// 只选可读的原文字段。禁止透传 metadata、任意 JSON、意图 ID 和内部提示。
-function plan(m: CliMaterial, row: RuleRecord): Source {
-  const result: Extract<CliOriginal, { kind: "rule" }> = { ...m, kind: "rule", text: row.detailedOutline };
-  for (const key of ["author_note", "perspective", "pov", "tone"] as const) {
-    const value = row.writingConstraints[key];
-    if (typeof value === "string") result[key] = value;
-  }
-  for (const key of ["ending", "ending_hook"] as const) {
-    const value = row.hookDesign[key];
-    if (typeof value === "string") result[key] = value;
-  }
-  return result;
 }
 
 export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<CliBasis> {
@@ -71,7 +58,9 @@ export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<
       if (row.revision !== m.revision) changed();
       sources.set(
         m,
-        "body" in row ? { ...m, kind: "outline", title: row.title, text: row.body } : plan(m, row)
+        "body" in row
+          ? { ...m, kind: "outline", title: row.title, text: row.body }
+          : cliPlanOriginal(m, row.detailedOutline, row.writingConstraints, row.hookDesign)
       );
       continue;
     }

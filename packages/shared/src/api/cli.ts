@@ -10,6 +10,7 @@ import {
   CliExecutorSchema,
   CliGrantStateSchema,
   CliKindSchema,
+  type CliMaterial,
   CliMaterialSchema,
   CliMaterialsSchema,
   CliPairCodeSchema
@@ -120,6 +121,30 @@ const Original = z.discriminatedUnion("kind", [
   })
 ]);
 export type CliOriginal = z.infer<typeof Original>;
+
+// 作者预览与助手接收使用相同的原文字段。内部意图、提示和任意对象均不进入结果。
+export function cliPlanOriginal(
+  material: CliMaterial,
+  text: string,
+  constraints: Readonly<Record<string, unknown>>,
+  hook: Readonly<Record<string, unknown>>
+): Extract<CliOriginal, { kind: "rule" }> {
+  const result: Extract<CliOriginal, { kind: "rule" }> = {
+    kind: "rule",
+    id: material.id,
+    revision: material.revision,
+    text
+  };
+  for (const key of ["author_note", "perspective", "pov", "tone"] as const) {
+    const value = constraints[key];
+    if (typeof value === "string") result[key] = value;
+  }
+  for (const key of ["ending", "ending_hook"] as const) {
+    const value = hook[key];
+    if (typeof value === "string") result[key] = value;
+  }
+  return result;
+}
 
 // 按 Unicode 码点统计实际交付的文字。来源编号、版本与问题均不挤占原文额度。
 export function cliOriginalSize(item: CliOriginal): number {

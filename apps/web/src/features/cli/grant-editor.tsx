@@ -7,6 +7,7 @@
  */
 
 import * as React from "react";
+import { perspective } from "../rules/plan-text.ts";
 import {
   CliGrantRequestSchema,
   type CliGrantRequest,
@@ -15,10 +16,11 @@ import {
 } from "@narrative-maestro/shared";
 import {
   materialKey,
-  materialLabel,
+  savedChoice,
   versionLabel,
   scopeText,
   verbs,
+  type MaterialChoice,
   type SelectionMenu
 } from "./materials.ts";
 import { HistoryPicker, SharedHistory, type SharedPair } from "./history-picker.tsx";
@@ -31,17 +33,59 @@ interface EditorProps {
   readonly owner: CliLifetime;
   readonly canChat: boolean;
   readonly menu: SelectionMenu | null;
+  readonly menuFailed?: boolean;
   readonly busy: boolean;
   readonly submit: (body: CliGrantRequest, recheck: (message: string) => void) => void;
   readonly cancel: () => void;
 }
 const kinds: readonly CliKind[] = ["discussion", "draft", "review_note"];
 
+function isChapterText(m: CliMaterial, chapter: string): boolean {
+  return m.id === chapter && (m.kind === "draft" || m.kind === "chapter");
+}
+
+function reviewHint(chapter: string, menu: SelectionMenu): string {
+  if (!menu.targets.length) return "请先创建章节并保存工作稿。";
+  if (!chapter) return "先选目标章节，再勾选本章工作稿或正式版。";
+  return menu.choices.some(({ ref }) => isChapterText(ref, chapter))
+    ? "请在「允许阅读的材料」里勾选本章的工作稿或正式版。"
+    : "这章还没有可选的正文。请先保存工作稿，再重新打开「外部助手」。";
+}
+
+function PlanPreview({ plan }: Pick<MaterialChoice, "plan">): React.ReactNode {
+  if (!plan) return null;
+  const fields = [
+    ["梗概", plan.text],
+    ["写作要求", plan.author_note],
+    ["叙述视角", perspective(plan.perspective)],
+    ["叙事视点", perspective(plan.pov)],
+    ["语气", plan.tone],
+    ["结尾", plan.ending],
+    ["结尾悬念", plan.ending_hook]
+  ] as const;
+  return (
+    <details className={styles["plan"]}>
+      <summary>预览本章安排</summary>
+      <div className={styles["excerpt"]}>
+        {fields.map(([name, value]) =>
+          value === undefined ? null : (
+            <div key={name}>
+              <strong>{name}</strong>
+              <div>{value === "" ? "（空）" : value}</div>
+            </div>
+          )
+        )}
+      </div>
+    </details>
+  );
+}
+
 export function GrantEditor({
   projectId,
   owner,
   canChat,
   menu,
+  menuFailed = false,
   busy,
   submit,
   cancel
@@ -54,10 +98,21 @@ export function GrantEditor({
   const [chapter, setChapter] = React.useState("");
   const [selected, setSelected] = React.useState<CliMaterial[]>([]);
   const [actions, setActions] = React.useState<CliKind[]>([]);
-  const reviewable = selected.some((m) => m.id === chapter && (m.kind === "draft" || m.kind === "chapter"));
-  const permitted = (kind: CliKind): boolean =>
-    kind === "discussion" || (kind === "draft" ? !!chapter : reviewable);
-  const allow = actions.filter(permitted);
+  const chapterHint = React.useId();
+  const actionHint = React.useId();
+  const chatHint = React.useId();
+  const permitted: Record<CliKind, boolean> = {
+    discussion: true,
+    draft: !!chapter,
+    review_note: selected.some((m) => isChapterText(m, chapter))
+  };
+  const hints: Partial<Record<CliKind, string>> = menu
+    ? {
+        draft: menu.targets.length ? "请先在「目标章节」里选一章。" : "先创建一章，再重新打开「外部助手」。",
+        review_note: reviewHint(chapter, menu)
+      }
+    : {};
+  const allow = actions.filter((kind) => permitted[kind]);
   const parsed = CliGrantRequestSchema.safeParse({
     pair_code: code,
     ...(history.length && { history_message_ids: history.flatMap((p) => [p.questionId, p.answerId]) }),
@@ -68,6 +123,7 @@ export function GrantEditor({
     ...(chapter ? { chapter_id: chapter } : {})
   });
   const target = menu?.targets.find((t) => t.id === chapter)?.label ?? "不指定章节";
+  const ready = selected.every((item) => savedChoice(item, menu?.choices ?? []));
   const count = Array.from(question).length;
   const update = (ref: CliMaterial, checked: boolean): void => {
     if (checked && selected.length >= 16) return;
@@ -100,33 +156,41 @@ export function GrantEditor({
         <p>
           配对码 {preview.pair_code.slice(0, 5)}…{preview.pair_code.slice(-5)} · {target}
         </p>
-        <div className={styles["excerpt"]}>{preview.question}</div>
+        <div>
+          <h4>你给助手的任务</h4>
+          <div className={styles["excerpt"]}>{preview.question}</div>
+        </div>
         {preview.materials.length === 0 ? (
-          <p>{history.length ? "没有另选原稿。" : "只交出问题，不交出原稿。"}</p>
+          <p>
+            {history.length ? "未附上书稿。下面的对话如果引用了原文，助手也能看到。" : "未分享书稿或旧对话。"}
+          </p>
         ) : (
-          <>
+          <div>
+            <h4>分享的材料</h4>
+            <p className={styles["muted"]}>助手能阅读以下版本，之后的修改不会自动分享。</p>
             <ul>
-              {preview.materials.map((m) => (
-                <li key={materialKey(m)}>{materialLabel(m, menu?.choices ?? [])}</li>
-              ))}
+              {preview.materials.map((m) => {
+                const item = savedChoice(m, menu?.choices ?? []);
+                return (
+                  <li key={materialKey(m)}>
+                    {item ? versionLabel(m, item.label) : "材料已有变化，请返回重新选择。"}
+                    {item && <PlanPreview {...item} />}
+                  </li>
+                );
+              })}
             </ul>
-            <p className={styles["warning"]}>
-              只交出上面列出的已保存版本。若还有未保存的修改，请先取消，保存后重新核对。
-            </p>
-          </>
+          </div>
         )}
         <SharedHistory selected={history} />
         {preview.director_chat ? (
-          <p>
-            允许外部助手接着聊。你主动发问后，本次问答会写入这本书的 Director 对话。上面的问题不会自动发送。
-          </p>
+          <p>新问答会保存在本书的 Director 对话里。填写任务不会自动发送消息。</p>
         ) : null}
         <p>
           {preview.allow.length
-            ? "允许交回 · " + scopeText(preview)
+            ? "助手可以提交" + scopeText(preview) + "，不会直接改动你的原稿。"
             : preview.director_chat
-              ? "不允许另交候选稿或建议。"
-              : "仅供阅读，不能交回内容。"}
+              ? "助手可以回复消息，不能另外交稿。"
+              : "仅供阅读。助手不能在书中回复或交稿。"}
         </p>
         <p>你在这本书里写作或操作时，分享会继续。连续 1 小时没有操作，系统会停止分享。</p>
         <p>退出当前账号后提前失效。收回授权后，已经交出的内容无法远程收回。</p>
@@ -146,9 +210,9 @@ export function GrantEditor({
           <button
             type="button"
             className={styles["primary"]}
-            disabled={busy}
+            disabled={busy || !ready}
             onClick={() => {
-              submit(preview, pair.recheck);
+              if (ready) submit(preview, pair.recheck);
             }}
           >
             {previous ? "交给 " + assistant : "确认授权"}
@@ -162,96 +226,124 @@ export function GrantEditor({
       <label>
         想请助手做什么
         <textarea
+          required
           rows={3}
-          placeholder="例如，前面的哪处伏笔还没有回应？"
+          placeholder="例如，帮我给这一章另写一个结尾。"
           value={question}
           onChange={(e) => {
             setQuestion(e.target.value);
           }}
         />
       </label>
-      {count > 4000 ? <p role="alert">问题最多 4,000 字，请缩短后再试。</p> : null}
-      <label>
-        目标章节
-        <select
-          value={chapter}
-          onChange={(e) => {
-            setChapter(e.target.value);
-            setActions(allow.filter((kind) => kind === "discussion"));
-          }}
-        >
-          <option value="">不指定章节</option>
-          {menu?.targets.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.label}
-            </option>
-          ))}
-        </select>
-      </label>
+      {count > 4000 ? <p role="alert">任务说明最多 4,000 字，请缩短后再试。</p> : null}
+      <div>
+        <label>
+          目标章节
+          <select
+            disabled={!menu?.targets.length}
+            aria-describedby={chapterHint}
+            value={chapter}
+            onChange={(e) => {
+              setChapter(e.target.value);
+              setActions(allow.filter((kind) => kind === "discussion"));
+            }}
+          >
+            <option value="">不指定章节</option>
+            {menu?.targets.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className={styles["hint"]} id={chapterHint}>
+          {!menu
+            ? menuFailed
+              ? "暂时无法选择章节。"
+              : "正在加载章节…"
+            : menu.targets.length === 0
+              ? "这本书还没有章节，可以先请助手给些讨论建议。"
+              : "在下方勾选工作稿或正式版，助手才能读到正文。"}
+        </p>
+      </div>
       <details className={styles["picker"]}>
         <summary>允许阅读的材料 · 已选 {selected.length} / 16</summary>
-        <p>只交出明确选中的版本。选择目标章不会自动交出正文。</p>
         {menu === null ? (
-          <p>正在读取可选材料…</p>
+          <p>{menuFailed ? "请重新打开「外部助手」再选材料。" : "正在加载可选材料…"}</p>
         ) : menu.choices.length === 0 ? (
-          <p>还没有保存过材料，可以只发问题。</p>
-        ) : null}
+          <p>还没有可选的材料。保存大纲、章节安排或正文后，再打开「外部助手」就能选择。</p>
+        ) : (
+          <p>勾选要分享的版本。未保存的修改不会包含在内。</p>
+        )}
         <div className={styles["choices"]}>
-          {menu?.choices.map(({ ref, label }) => {
-            const checked = selected.some((item) => materialKey(item) === materialKey(ref));
+          {menu?.choices.map((item) => {
+            const { ref, label } = item;
+            const checked = selected.some((old) => materialKey(old) === materialKey(ref));
             return (
-              <label key={materialKey(ref)}>
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  disabled={!checked && selected.length >= 16}
-                  onChange={(e) => {
-                    update(ref, e.target.checked);
-                  }}
-                />
-                {versionLabel(ref, label)}
-              </label>
+              <div key={materialKey(ref)}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={!checked && selected.length >= 16}
+                    onChange={(e) => {
+                      update(ref, e.target.checked);
+                    }}
+                  />
+                  {versionLabel(ref, label)}
+                </label>
+                <PlanPreview {...item} />
+              </div>
             );
           })}
         </div>
         {selected.length >= 16 ? <p role="status">已选满 16 项，取消一项后可换选。</p> : null}
       </details>
+      {!ready && <p role="alert">材料已变化，请重新打开「外部助手」再选一次。</p>}
+      <fieldset className={styles["actions"]}>
+        <legend>允许助手提交的内容（可多选）</legend>
+        {kinds.map((kind) => {
+          const hint = !permitted[kind] && hints[kind];
+          return (
+            <div key={kind}>
+              <label>
+                <input
+                  type="checkbox"
+                  disabled={!permitted[kind]}
+                  aria-describedby={hint ? actionHint + kind : undefined}
+                  checked={allow.includes(kind)}
+                  onChange={(e) => {
+                    setActions(e.target.checked ? [...allow, kind] : allow.filter((k) => k !== kind));
+                  }}
+                />
+                {verbs[kind]}
+              </label>
+              {hint && <p id={actionHint + kind}>{hint}</p>}
+            </div>
+          );
+        })}
+        <p>助手提交后，可在「外部助手的建议」里查看。原稿会保留。</p>
+      </fieldset>
       <HistoryPicker projectId={projectId} owner={owner} selected={history} change={setHistory} />
       {canChat ? (
         <fieldset>
-          <legend>Director 对话</legend>
+          <legend>在 Director 里继续提问</legend>
           <label>
             <input
               type="checkbox"
               checked={chat}
+              aria-describedby={chatHint}
               onChange={(e) => {
                 setChat(e.target.checked);
               }}
             />
             让外部助手接着聊
           </label>
-          <p>
-            除上面选中的旧对话外，只共享这次授权内的问答。你主动发问后，助手才能接话。不会自动发送问题或调用站内模型。
+          <p id={chatHint}>
+            勾选后，可在「提问对象」里选这位助手继续聊。你与站内 Director 的新对话不会分享给它。
           </p>
         </fieldset>
       ) : null}
-      <fieldset>
-        <legend>允许交回的内容</legend>
-        {kinds.map((kind) => (
-          <label key={kind}>
-            <input
-              type="checkbox"
-              disabled={!permitted(kind)}
-              checked={allow.includes(kind)}
-              onChange={(e) => {
-                setActions(e.target.checked ? [...allow, kind] : allow.filter((k) => k !== kind));
-              }}
-            />
-            {verbs[kind]}
-          </label>
-        ))}
-        <p>这些选项与对话分开。起草需要目标章，审阅还需勾选该章的原文。</p>
-      </fieldset>
       <div className={styles["buttons"]}>
         <button type="button" onClick={cancel}>
           取消
@@ -259,7 +351,7 @@ export function GrantEditor({
         <button
           type="button"
           className={styles["primary"]}
-          disabled={!parsed.success || busy}
+          disabled={!parsed.success || busy || !ready}
           onClick={() => {
             if (parsed.success) void pair.check(parsed.data);
           }}

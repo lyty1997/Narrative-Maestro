@@ -100,8 +100,17 @@ async function pair(page: Page, code: string, width: number, again = false) {
   await choices.first().check();
   if (!again) await choices.nth(2).check();
   assert.ok(!(await chat.isChecked()));
+  const legacy = dialog.getByRole("checkbox", { name: "使用旧版本机前台", exact: true });
+  await legacy.check();
+  if (!again) {
+    await button(page, "核对授权").click();
+    await dialog.getByText(/下面的对话如果引用了原文，助手也能看到/u).waitFor();
+    await dialog.getByText(/仅供阅读。助手不能在书中回复或交稿/u).waitFor();
+    await button(page, "返回修改").click();
+    assert.ok(!(await chat.isChecked()));
+  }
   await chat.check();
-  await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
+  assert.ok(await legacy.isChecked());
   await button(page, "核对授权").click();
   await dialog.getByText(again ? "共享以下 1 组完整问答" : "共享以下 2 组完整问答").waitFor();
   noLeaks(await dialog.innerText());
@@ -184,7 +193,7 @@ async function webQuestion(page: Page, path: string, grantId: string, t: Termina
     { times: 1 }
   );
   await button(page, "交给外部助手").click();
-  await page.getByText(/还没确认送达/u).waitFor();
+  await page.getByText(/还不确定问题是否送达/u).waitFor();
   await button(page, "核对原问题").waitFor();
   assert.ok((await field.inputValue()) === text);
   const before = (await read(t)).pending_turn;
@@ -210,7 +219,7 @@ async function stationAdvances(page: Page, t: Terminal) {
   await target.selectOption("");
   await page.getByLabel("你的想法", { exact: true }).fill(privateQuestion);
   await button(page, "发送消息").click();
-  const list = page.getByRole("list", { name: "按时间顺序排列的对话记录" });
+  const list = page.getByRole("list", { name: "对话记录（按时间排序）" });
   await list.getByText("站内 Director", { exact: true }).nth(3).waitFor();
   // 站内控制器完成刷新，已有的外部来源仍然可见。
   assert.deepEqual(await names(list), [
@@ -285,7 +294,7 @@ async function paged(page: Page, t: Terminal, width: number) {
   assert.equal(permitted.messages.length, 106);
   assert.ok(!permitted.messages.some((item) => item.executor === "codex"));
   await page.reload();
-  const list = page.getByRole("list", { name: "按时间顺序排列的对话记录" });
+  const list = page.getByRole("list", { name: "对话记录（按时间排序）" });
   await button(page, "加载更早消息").waitFor();
   assert.deepEqual(await names(list), extra);
   await button(page, "加载更早消息").click();
@@ -364,7 +373,7 @@ await checkBrowsers(async (context, peer, width) => {
     const fresh = await context.newPage();
     fresh.on("pageerror", (e) => errors.push(e.name));
     await fresh.goto(url);
-    const messages = fresh.getByRole("list", { name: "按时间顺序排列的对话记录" });
+    const messages = fresh.getByRole("list", { name: "对话记录（按时间排序）" });
     await messages.getByText("外部助手 · Codex", { exact: true }).waitFor();
     assert.equal(await messages.getByText("站内 Director", { exact: true }).count(), 3);
     await compare(request, a.path, history);

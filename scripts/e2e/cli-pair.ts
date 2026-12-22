@@ -25,6 +25,7 @@ import {
 import { prepareChapter, button, observe } from "./chapter-fixture.ts";
 import { env, api, peerApi, open, checkBrowsers } from "./cli-browser.ts";
 import { generate } from "./chapter-actions.ts";
+import { addLowerVolume } from "./plan-choice.ts";
 import { withTerminal, type Terminal } from "./cli-terminal.ts";
 
 const artifacts = await mkdtemp(join(tmpdir(), "nm-cli-pair-"));
@@ -51,7 +52,11 @@ async function cleanShot(dialog: Locator, label: string): Promise<void> {
         el.scrollWidth <= el.clientWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1
     )
   );
-  await dialog.screenshot({ path: join(artifacts, label + ".png"), animations: "disabled" });
+  await dialog.screenshot({
+    path: join(artifacts, label + ".png"),
+    animations: "disabled",
+    mask: [dialog.locator("input[placeholder]:not(:placeholder-shown)")]
+  });
 }
 async function check(context: BrowserContext, peer: BrowserContext, width: number): Promise<void> {
   const request = context.request;
@@ -100,6 +105,14 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
     })
   );
   assert.notEqual(other.id, project);
+  const lower = await addLowerVolume(env, project);
+  await post("projects/" + project + "/rules", "rule.create", {
+    volume_id: lower,
+    chapter_number: 1,
+    detailed_outline: fixture.rule.detailed_outline,
+    writing_constraints: { author_note: "下卷只写退潮。" },
+    hook_design: { ending: "没有钟声。" }
+  });
   for (let index = 1; index <= 17; index++) {
     await post("projects/" + project + "/outlines", "outline.create", {
       node_type: "chapter",
@@ -137,9 +150,27 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.equal(writes, 0);
       dialog = await open(page);
       assert.equal(await dialog.getByLabel("配对码").inputValue(), "");
+      assert.equal(
+        await dialog.getByLabel("配对码").getAttribute("placeholder"),
+        "外部 Agent 助手获取的配对码"
+      );
+      assert.doesNotMatch(
+        await dialog.innerText(),
+        /刚在本机|他人发来|刚启动的本机工具|仅粘贴|本机获取的码/u
+      );
+      const pairInput = dialog.getByLabel("配对码");
+      assert.equal(await pairInput.getAttribute("aria-describedby"), null);
+      await pairInput.fill("不完整");
+      assert.equal(await pairInput.getAttribute("aria-invalid"), "true");
+      await dialog.getByText("配对码格式不对，请重新复制完整的配对码。").waitFor();
+      await pairInput.clear();
+      assert.equal(await pairInput.getAttribute("aria-describedby"), null);
+      assert.ok(await dialog.getByRole("checkbox", { name: "讨论建议" }).isEnabled());
+      assert.ok(await dialog.getByRole("checkbox", { name: "整章候选稿" }).isDisabled());
+      assert.ok(await dialog.getByRole("checkbox", { name: "审阅意见" }).isDisabled());
       await cleanShot(dialog, String(width) + "-form");
       await emptyQuestion(dialog, first.code);
-      await dialog.locator("summary").click();
+      await dialog.getByText(/允许阅读的材料 · 已选/u).click();
       const boxes = dialog.getByRole("checkbox", { name: /大纲 · 场景/u });
       await boxes.nth(16).waitFor();
       for (let n = 0; n < 16; n++) await boxes.nth(n).check();
@@ -158,8 +189,8 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await dialog.getByLabel("配对码").fill(second.code);
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
-      await dialog.getByText(/只交出问题/u).waitFor();
-      await dialog.getByText(/上面的问题不会自动发送/u).waitFor();
+      await dialog.getByText("未分享书稿或旧对话。").waitFor();
+      await dialog.getByText(/填写任务不会自动发送消息/u).waitFor();
       await cleanShot(dialog, String(width) + "-chat");
       await button(page, "确认授权").click();
       await button(page, "收回授权").waitFor();
@@ -210,11 +241,25 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await button(page, "新增授权").click();
       await emptyQuestion(dialog, first.code);
       await dialog.getByLabel("目标章节").selectOption(fixture.chapter.id);
-      await dialog.locator("summary").click();
-      await dialog.getByRole("checkbox", { name: /第1章安排/u }).check();
+      assert.ok(await dialog.getByRole("checkbox", { name: "整章候选稿" }).isEnabled());
+      await dialog.getByText(/允许阅读的材料 · 已选/u).click();
+      const upperBox = dialog.getByRole("checkbox", { name: /第1卷.*第1章安排/u });
+      const lowerBox = dialog.getByRole("checkbox", { name: /第2卷「下卷」.*第1章安排/u });
+      await lowerBox.waitFor();
+      await lowerBox.locator("../..").locator("summary").click();
+      await dialog.getByText("下卷只写退潮。", { exact: true }).waitFor();
+      await upperBox.check();
+      assert.ok(await dialog.getByRole("checkbox", { name: "审阅意见" }).isDisabled());
+      assert.ok(!(await lowerBox.isChecked()));
+      await cleanShot(dialog, String(width) + "-volumes");
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
-      await dialog.getByText(/只交出上面/u).waitFor();
+      await dialog.getByText(/助手能阅读以下版本，之后的修改不会自动分享/u).waitFor();
+      await dialog.getByText(/第1卷.*第1章安排/u).waitFor();
+      await dialog.getByText("预览本章安排", { exact: true }).click();
+      await dialog.getByText("新的钟声响起", { exact: true }).waitFor();
+      await dialog.getByText("第三人称", { exact: true }).waitFor();
+      assert.doesNotMatch(await dialog.innerText(), /第2卷|下卷只写退潮/u);
       await cleanShot(dialog, String(width) + "-review");
       // 后端已经提交，浏览器却丢失回执。重试同一份已核对的内容应取回同一个授权。
       await page.route(
@@ -357,7 +402,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
     await button(page, "新增授权").click();
     await emptyQuestion(original, active.code);
     await original.getByLabel("目标章节").selectOption(fixture.chapter.id);
-    await original.locator("summary").click();
+    await original.getByText(/允许阅读的材料 · 已选/u).click();
     await original.getByRole("checkbox", { name: /秋雨入城 · 正式版/u }).check();
     await original.getByRole("checkbox", { name: "整章候选稿" }).check();
     await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();

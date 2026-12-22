@@ -53,6 +53,7 @@ interface PickerProps {
 }
 
 export function HistoryPicker({ projectId, owner, selected, change }: PickerProps): React.ReactElement {
+  const historyHint = React.useId();
   const [opened, open] = React.useState(false);
   const [pairs, setPairs] = React.useState<SharedPair[]>([]);
   const [next, setNext] = React.useState<string | null>(null);
@@ -126,11 +127,12 @@ export function HistoryPicker({ projectId, owner, selected, change }: PickerProp
     ...pairs
   ];
   return (
-    <fieldset>
-      <legend>共享这些对话 · 已选 {selected.length} 组</legend>
-      <p>默认不分享旧对话。问答里可能引用原稿，请先逐组核对。只允许看旧对话也可以。</p>
+    <fieldset aria-describedby={historyHint}>
+      <legend>以前的 Director 对话 · 已选 {selected.length} 组</legend>
+      <p id={historyHint}>勾选后，助手能看到这组完整问答，包括其中引用的原文。</p>
       <button
         type="button"
+        className={styles["historyToggle"]}
         aria-expanded={opened}
         onClick={() => {
           if (!opened && !pairs.length && !next && !busy) void load();
@@ -167,11 +169,11 @@ export function HistoryPicker({ projectId, owner, selected, change }: PickerProp
             );
           })}
           {busy ? (
-            <p role="status">正在读取对话…</p>
+            <p role="status">正在加载对话…</p>
           ) : failed ? (
-            <p role="alert">暂时读不到这页对话。</p>
+            <p role="alert">暂时无法加载以前的对话，请重试。</p>
           ) : !visible.length ? (
-            <p>这页还没有完整的问答。</p>
+            <p>这里还没有可以分享的完整问答。</p>
           ) : null}
           {next || failed ? (
             <button
@@ -181,7 +183,7 @@ export function HistoryPicker({ projectId, owner, selected, change }: PickerProp
                 void load();
               }}
             >
-              {failed ? "重试读取" : "更早的问答"}
+              {failed ? "重新加载" : "更早的问答"}
             </button>
           ) : null}
         </div>

@@ -42,7 +42,7 @@ await checkBrowsers(async (context, peer, width) => {
     errors.push(e.name);
   });
   await page.goto("/projects");
-  await page.getByRole("form", { name: "创建项目" }).waitFor();
+  await page.getByRole("form", { name: "创建作品" }).waitFor();
   const show = async () => {
     await button(page, "允许查找书名").click();
     const dialog = page.getByRole("dialog", { name: "允许查找书名" });
@@ -57,6 +57,21 @@ await checkBrowsers(async (context, peer, width) => {
         await dialog.getByText(/已收回/u).waitFor();
         await button(page, "新增书目许可").click();
       }
+      assert.equal(
+        await dialog.getByLabel("配对码").getAttribute("placeholder"),
+        "外部 Agent 助手获取的配对码"
+      );
+      assert.doesNotMatch(
+        await dialog.innerText(),
+        /刚在本机|他人发来|刚启动的本机工具|仅粘贴|本机获取的码/u
+      );
+      const pairInput = dialog.getByLabel("配对码");
+      assert.equal(await pairInput.getAttribute("aria-describedby"), null);
+      await pairInput.fill("不完整");
+      assert.equal(await pairInput.getAttribute("aria-invalid"), "true");
+      await dialog.getByText("配对码格式不对，请重新复制完整的配对码。").waitFor();
+      await pairInput.clear();
+      assert.equal(await pairInput.getAttribute("aria-describedby"), null);
       await dialog.getByLabel("配对码").fill(code);
       assert.ok(await button(page, "核对书目").isDisabled());
       if (width === 390) {

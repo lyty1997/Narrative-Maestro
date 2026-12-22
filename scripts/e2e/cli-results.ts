@@ -82,7 +82,7 @@ async function checkText(dialog: Locator, kind: CliKind) {
     readable,
     /审核通过|已通过审核|grant_id|chapter_id|project_id|external_cli|basis_id|pair_code|review_note|operation_id|[a-f0-9]{8}-[a-f0-9-]{27}/iu
   );
-  if (kind === "review_note") assert.ok(readable.includes("仅供参考"));
+  if (kind === "review_note") assert.ok(readable.includes("这份意见不影响本章的审核结果"));
 }
 async function list(page: Page) {
   const dialog = await open(page);
@@ -185,12 +185,18 @@ await checkBrowsers(async (context, peer, width) => {
     await dialog.getByLabel("配对码").fill(code);
     await dialog.getByLabel("想请助手做什么").fill(question);
     await dialog.getByLabel("目标章节").selectOption(fixture.chapter.id);
-    await dialog.locator("summary").click();
+    const choices = dialog.getByRole("group", { name: /允许助手提交的内容/u });
+    assert.ok(await choices.getByRole("checkbox", { name: "整章候选稿" }).isEnabled());
+    assert.ok(await choices.getByRole("checkbox", { name: "审阅意见" }).isDisabled());
+    await capture(artifacts, "choose-manuscript", choices);
+    await dialog.getByText(/允许阅读的材料 · 已选/u).click();
     await dialog.getByRole("checkbox", { name: /秋雨入城 · 工作稿/u }).check();
     for (const name of ["整章候选稿", "讨论建议", "审阅意见"])
       await dialog.getByRole("checkbox", { name, exact: true }).check();
+    await capture(artifacts, "all-three", choices);
     await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
     await button(page, "核对授权").click();
+    await dialog.getByText(/助手可以提交整章候选稿、讨论建议、审阅意见/u).waitFor();
     await button(page, "确认授权").click();
     await button(page, "收回授权").waitFor();
     const { materials, basis_id } = CliContextSchema.parse(await send({ op: "context" }));
@@ -246,7 +252,7 @@ await checkBrowsers(async (context, peer, width) => {
     if (kind === "review_note") await capture(artifacts, "note", dialog);
     await button(page, "返回建议列表").click();
   }
-  await dialog.getByLabel("操作号（可选）").fill(draft.operation_id);
+  await dialog.getByLabel("交稿编号（可选）").fill(draft.operation_id);
   await button(page, "查找").click();
   await dialog.getByRole("button", { name: names.draft }).waitFor();
   assert.equal(await dialog.getByRole("button", { name: names.review_note }).count(), 0);
@@ -293,7 +299,7 @@ await checkBrowsers(async (context, peer, width) => {
   await page.goto("/projects/" + twin.chapter.project_id + "/chapters");
   const twinDialog = await open(page);
   await button(page, "外部助手的建议").click();
-  await twinDialog.getByLabel("操作号（可选）").fill(draft.operation_id);
+  await twinDialog.getByLabel("交稿编号（可选）").fill(draft.operation_id);
   await button(page, "查找").click();
   await twinDialog.getByRole("button", { name: names.discussion }).click();
   await twinDialog.getByRole("region", { name: "建议详情" }).getByText("外部助手", { exact: true }).waitFor();
@@ -302,5 +308,5 @@ await checkBrowsers(async (context, peer, width) => {
   assert.ok(!(await page.locator("body").innerText()).includes(question));
   assert.equal((await request.get(detailPath)).status(), 404);
   assert.deepEqual(errors, []);
-  console.log("建议验收通过", width, "三类原文、章节和操作号、重登、撤回、版本变化、同名书与跨窗口换号");
+  console.log("建议验收通过", width, "三类原文、章节和交稿编号、重登、撤回、版本变化、同名书与跨窗口换号");
 });

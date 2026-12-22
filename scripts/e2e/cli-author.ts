@@ -72,5 +72,5 @@ export async function reenter(page: Page) {
   const me = page.waitForResponse((r) => r.ok() && new URL(r.url()).pathname === "/api/v1/auth/me");
   await button(page, "登录").click();
   await me;
-  await page.getByRole("form", { name: "创建项目" }).waitFor();
+  await page.getByRole("form", { name: "创建作品" }).waitFor();
 }

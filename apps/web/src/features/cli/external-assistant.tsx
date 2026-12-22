@@ -80,7 +80,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
         setNext(page.next);
         if (cursor === null && !keepEditing) setEditing(page.items.length === 0);
       } catch (reason) {
-        if (!signal.aborted) setError(presentApiError(reason).message + " 请重新打开核对授权。");
+        if (!signal.aborted) setError(presentApiError(reason).message + " 请重新打开「外部助手」查看授权。");
       } finally {
         if (!signal.aborted) setBusy(false);
       }
@@ -146,7 +146,9 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
           await refresh(null, owner.signal, true);
         } else {
           setError(
-            info.kind === "api_error" ? info.message : "没有收到确认。可以重试这次操作，或重新打开核对授权。"
+            info.kind === "api_error"
+              ? info.message
+              : "还不能确定授权是否已更新。请重试，或重新打开「外部助手」查看。"
           );
         }
       }
@@ -182,8 +184,8 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
         {menuFailed ? (
           <p role="alert">
             {reading
-              ? "暂时读不到材料名称。仍可核对当时的版本与交回内容。"
-              : "暂时无法核对材料，仍可只发问题。请重新打开再选择原稿。"}
+              ? "暂时无法显示材料名称。你仍能查看版本号和助手的建议。"
+              : "材料列表加载失败。你仍可以请助手提供讨论建议。要分享书稿，请重新打开「外部助手」。"}
           </p>
         ) : null}
         {reading ? (
@@ -204,6 +206,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
             owner={owner}
             canChat={project.status === "INSPIRATION" || project.status === "OUTLINE"}
             menu={menu}
+            menuFailed={menuFailed}
             busy={busy}
             submit={(body, recheck) => {
               void save(body, recheck);
@@ -268,7 +271,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                   </h3>
                   <p>{pairName(grant.binding)}</p>
                   <p>
-                    {target?.label ?? (grant.chapter_id ? "已指定原章" : "不指定章节")} ·{" "}
+                    {target?.label ?? (grant.chapter_id ? "已选章节" : "不指定章节")} ·{" "}
                     {grant.director_chat
                       ? "Director 对话" + (grant.allow.length ? "、" + scopeText(grant) : "")
                       : scopeText(grant)}
@@ -283,7 +286,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                       ))}
                     </ul>
                   ) : (
-                    <p>{grant.history_message_ids?.length ? "未另选原稿" : "未交出原文"}</p>
+                    <p>没有附上书稿</p>
                   )}
                   {grant.state === "active" ? (
                     <p>若无新操作，将于 {when(grant.expires_at)} 自动收回</p>
@@ -314,7 +317,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                 查看更多授权
               </button>
             ) : null}
-            {items.length > 0 ? <p>收回后，助手无法继续读取或交回内容。已交出的内容无法远程收回。</p> : null}
+            {items.length > 0 ? <p>收回授权会停止后续读稿和交稿，已分享的内容无法收回。</p> : null}
           </div>
         )}
         {busy ? <p role="status">正在核对授权…</p> : null}
