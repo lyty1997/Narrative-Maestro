@@ -7,10 +7,11 @@
 import { cliExecutorLabel, type CliAssistant } from "@narrative-maestro/shared";
 import { commands, type Foreground } from "./commands.ts";
 import { lines } from "./input.ts";
-import { explain, print } from "./display.ts";
+import { explain } from "./display.ts";
 import type { Action, Result } from "./results.ts";
 
 export interface Terminal {
+  readonly print: Foreground["print"];
   readonly signal: AbortSignal;
   readonly jsonl: boolean;
   readonly assistant?: CliAssistant;
@@ -44,7 +45,14 @@ function advance(human: Foreground, command: Action, result: Result): void {
     human.basisId = result.basis_id;
 }
 
-export async function terminal({ signal, jsonl, assistant, execute, onInput }: Terminal): Promise<number> {
+export async function terminal({
+  print,
+  signal,
+  jsonl,
+  assistant,
+  execute,
+  onInput
+}: Terminal): Promise<number> {
   const human: Foreground | null = jsonl
     ? null
     : { print, ...(assistant ? { assistant, confirmReply: process.stdin.isTTY } : {}) };

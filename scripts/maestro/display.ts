@@ -4,13 +4,39 @@
  * 文件摘要：前台与分次命令共享中文显示，保留历史原件署名并转义终端控制符。
  */
 
+import { fstatSync } from "node:fs";
+import { Socket } from "node:net";
+import type { Writable } from "node:stream";
 import { cliExecutorLabel, type CliProject, type CliOriginal } from "@narrative-maestro/shared";
 import type { Command } from "./commands.ts";
 import type { Result } from "./results.ts";
 
-export function print(text: string): Promise<void> {
+// Node 的 process.stdout.destroy() 会保留底层句柄。前台独占 POSIX 输出管道，
+// 让取消直接关闭管道，挂起的写回调才能收敛。文件和终端仍用标准流。
+export function foregroundPrinter(signal: AbortSignal, stop: () => void): (text: string) => Promise<void> {
+  const stat = process.platform === "win32" ? undefined : fstatSync(1);
+  const pipe =
+    stat?.isFIFO() || stat?.isSocket() ? new Socket({ fd: 1, readable: false, writable: true }) : undefined;
+  const output = pipe ?? process.stdout;
+  output.once("error", stop);
+  signal.addEventListener(
+    "abort",
+    () => {
+      output.off("error", stop);
+      pipe?.destroy();
+    },
+    { once: true }
+  );
+  return async (text) => {
+    signal.throwIfAborted();
+    await print(text, output);
+    signal.throwIfAborted();
+  };
+}
+
+export function print(text: string, output: Writable = process.stdout): Promise<void> {
   return new Promise((resolve, reject) => {
-    process.stdout.write(text + "\n", (err) => {
+    output.write(text + "\n", (err) => {
       if (err) reject(err);
       else resolve();
     });

@@ -14,7 +14,7 @@ import {
   type CliAssistant
 } from "@narrative-maestro/shared";
 import type { Action } from "../maestro/results.ts";
-import { lines } from "../maestro/input.ts";
+import { commandObject, lines } from "../maestro/input.ts";
 import type { Readable } from "node:stream";
 
 const reference = z.uuidv7().toLowerCase();
@@ -48,39 +48,14 @@ const actions = new Map([
   ["receipt", "receipt"]
 ]);
 
-// 这些命令只有扁平字段。语法交给 JSON.parse，核对字符串外的冒号总数，
-// 连转义拼写相同的成员也不能重复。未知字段交给各自的严格 schema。
-function object(line: string): Record<string, unknown> {
-  let value: unknown;
-  try {
-    value = JSON.parse(line);
-  } catch {
-    throw new InvalidInput();
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new InvalidInput();
-  let count = 0,
-    quoted = false;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (quoted && c === "\\") {
-      i++;
-      continue;
-    }
-    if (c === '"') quoted = !quoted;
-    else if (!quoted && c === ":") count++;
-  }
-  if (Object.keys(value).length !== count) throw new InvalidInput();
-  return Object.fromEntries(Object.entries(value));
-}
-
 export function parseAction(
   raw: string,
   op: string,
   kind: string | undefined,
   assistant: CliAssistant
 ): Invocation {
-  const row = object(raw);
-  if (row["op"] !== op) throw new InvalidInput();
+  const row = commandObject(raw);
+  if (row?.["op"] !== op) throw new InvalidInput();
   if (op === "pair.begin") return begin.parse(row);
   if (op === "remote.list") return list.parse(row);
   const { session_id, ...fields } = row;

@@ -6,7 +6,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
-import { print } from "./maestro/display.ts";
+import { foregroundPrinter } from "./maestro/display.ts";
 import { sendLegacy } from "./maestro/transport.ts";
 import { terminal } from "./maestro/terminal.ts";
 
@@ -30,9 +30,9 @@ async function main(): Promise<number> {
     controller.abort();
     process.stdin.destroy();
   };
+  const print = foregroundPrinter(controller.signal, stop);
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
-  process.stdout.on("error", stop);
   try {
     await print(
       jsonl
@@ -50,6 +50,7 @@ async function main(): Promise<number> {
     );
     const connection = { port, secret, signal: controller.signal };
     return await terminal({
+      print,
       signal: controller.signal,
       jsonl,
       execute: async (command) => {
@@ -76,7 +77,6 @@ async function main(): Promise<number> {
     secret.fill(0);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    process.stdout.off("error", stop);
   }
 }
 

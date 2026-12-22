@@ -13,7 +13,7 @@ import {
   createUuidV7
 } from "@narrative-maestro/shared";
 import type { FailureResult } from "./transport.ts";
-import { MAX_LINE_BYTES, type InputLine } from "./input.ts";
+import { commandObject, MAX_LINE_BYTES, type InputLine } from "./input.ts";
 
 export type Command = CliCommand;
 export interface Foreground {
@@ -168,14 +168,7 @@ export async function* commands(
         yield await humanCommand(line.value.replace(/\r$/u, ""), human, stream);
         continue;
       }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line.value);
-      } catch {
-        yield invalid;
-        continue;
-      }
-      yield Command.safeParse(parsed).data ?? invalid;
+      yield Command.safeParse(commandObject(line.value)).data ?? invalid;
     }
   } finally {
     await stream.return?.();

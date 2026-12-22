@@ -42,3 +42,28 @@ export async function* lines(input: Readable): AsyncGenerator<InputLine> {
   }
   if (used > 0) yield decode();
 }
+
+// 这些命令只有扁平字段。语法交给 JSON.parse，核对字符串外的冒号总数，
+// 连转义拼写相同的成员也不能重复。未知字段交给各自的严格 schema。
+export function commandObject(line: string): Record<string, unknown> | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  let count = 0,
+    quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quoted && c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === '"') quoted = !quoted;
+    else if (!quoted && c === ":") count++;
+  }
+  if (Object.keys(value).length !== count) return undefined;
+  return Object.fromEntries(Object.entries(value));
+}

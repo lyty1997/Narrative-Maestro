@@ -690,6 +690,37 @@ describe("#410 本机协作", () => {
     expect(JSON.stringify(info.mock.calls)).not.toContain("path-marker");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "输出管道无人读取时 SIGTERM 仍能结束前台",
+    async () => {
+      const child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "scripts/maestro.ts", "--api", "http://127.0.0.1:3002", "--jsonl"],
+        { shell: false, env: { NODE_ENV: "test" } }
+      );
+      const exited = once(child, "exit");
+      const closed = once(child, "close");
+      child.stderr.resume();
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 8000);
+      try {
+        // 只等首帧可读，保持管道打开，不消费输出。子进程退出后才排空。
+        await once(child.stdout, "readable", { signal: AbortSignal.timeout(5000) });
+        child.stdin.write("x\n".repeat(4000));
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        child.kill("SIGTERM");
+        expect(await exited).toEqual([0, null]);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+        child.stdout.resume();
+        await closed;
+        clearTimeout(timeout);
+      }
+    },
+    12000
+  );
+
   it("取消正在等待的请求时，进程退出，套接字确实关闭", async () => {
     const service = createServer();
     const origin = await start(service);
@@ -775,7 +806,8 @@ describe("#410 本机协作", () => {
     );
     const result = await cli(
       origin,
-      '{"op":"status","bad":1}\n{"op":"status"}\n{"op":"exit"}\n{"op":"status"}\n',
+      '{"op":"status","op":"exit"}\n{"op":"exit","\\u006fp":"status"}\n' +
+        '{"op":"status","bad":1}\n{"op":"status"}\n{"op":"exit"}\n{"op":"status"}\n',
       { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: proxy, http_proxy: proxy, NO_PROXY: "", NODE_DEBUG: "http" }
     );
     expect(result.code).toBe(0);
@@ -794,6 +826,9 @@ describe("#410 本机协作", () => {
     ).toEqual([
       { pair_code },
       { error_code: "request.validation_failed" },
+      { error_code: "request.validation_failed" },
+      { error_code: "request.validation_failed" },
+
       { error_code: "cli.grant_invalid" },
       { ok: true }
     ]);

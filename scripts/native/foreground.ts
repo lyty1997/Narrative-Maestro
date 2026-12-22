@@ -6,7 +6,7 @@
 
 import { randomBytes } from "node:crypto";
 import { cliExecutorLabel, createUuidV7, CLI_IDLE_MS, CLI_LIFETIME_MS } from "@narrative-maestro/shared";
-import { print } from "../maestro/display.ts";
+import { foregroundPrinter } from "../maestro/display.ts";
 import { terminal } from "../maestro/terminal.ts";
 import { EntryChanged } from "./files.ts";
 import { connectSsh, type SshConnection } from "./ssh.ts";
@@ -32,11 +32,11 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     controller.abort();
     process.stdin.destroy();
   };
+  const print = foregroundPrinter(controller.signal, stop);
   const idle = setTimeout(stop, CLI_IDLE_MS);
   const end = setTimeout(stop, CLI_LIFETIME_MS);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  process.stdout.once("error", stop);
   const write = async (value: unknown, label: string): Promise<void> =>
     print(jsonl ? JSON.stringify(value) : label);
   try {
@@ -65,6 +65,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     const run = actions(session, pair.pending_until);
     if (process.platform === "win32" && ssh) reminders = foregroundChecks(session);
     const result = await terminal({
+      print,
       jsonl,
       assistant: entry.assistant,
       signal: controller.signal,
@@ -82,7 +83,11 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     if (state.disconnected && !result) throw new Error("连接已经断开");
     return result;
   } catch (cause) {
-    if (controller.signal.aborted && !state.writing) return 0;
+    if (controller.signal.aborted) {
+      if (!state.writing) return 0;
+      console.error("写入结果未知，请在原网页按操作号核对，勿重复提交。");
+      return 1;
+    }
     if (cause instanceof CommandDeclined) {
       await write(
         { error_code: "request.validation_failed" },
@@ -118,7 +123,6 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     credentials.secret.fill(0);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    process.stdout.off("error", stop);
     if (closed.some((result) => result.status === "rejected")) console.error("前台连接或提醒的退出未核实。");
   }
 }
