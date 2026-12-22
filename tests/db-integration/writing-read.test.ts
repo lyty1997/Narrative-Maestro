@@ -28,6 +28,95 @@ afterEach(async () => {
   await f.close();
 });
 
+// 原章在下卷开头。上卷刻意使用与内部章号相反的阅读顺序，避免按章号凑出正确结果。
+async function earlierChapters(b: Awaited<ReturnType<typeof writingBook>>, count: number) {
+  const { tenantId, userId, project, volume } = b.w;
+  const next = uuid();
+  await f.sql`INSERT INTO volumes(id,tenant_id,project_id,volume_number,title,chapter_range)
+    VALUES(${next},${tenantId},${project},2,'后卷','[1,100001)')`;
+  await f.sql`UPDATE chapters SET volume_id=${next} WHERE id=${b.chapter}`;
+  const ids: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    const id = uuid();
+    ids.push(id);
+    await f.sql`INSERT INTO chapters(id,tenant_id,project_id,volume_id,title,chapter_number,catalog_position)
+      VALUES(${id},${tenantId},${project},${volume},'上卷',${count + 2 - i},${i})`;
+  }
+  async function approve(position: number) {
+    const id = ids[position - 1];
+    if (!id) throw new Error("缺少前章");
+    const ref = position.toString(16).padStart(40, "0");
+    const version = uuid(),
+      decision = uuid();
+    const [chapter] = await f.sql<{ file_path: string }[]>`UPDATE chapters SET revision=2,git_ref=${ref}
+      WHERE id=${id} RETURNING file_path`;
+    if (!chapter) throw new Error("缺少前章文件");
+    await f.sql`INSERT INTO chapter_versions(id,tenant_id,project_id,chapter_id,git_ref,source,created_by_user_id)
+      VALUES(${version},${tenantId},${project},${id},${ref},'author',${userId})`;
+    f.files.set(project + ":" + chapter.file_path + ":" + ref, "前情线索" + String(position));
+    const choose = (key: string, invalidates: string | null) =>
+      f.sql`INSERT INTO chapter_decisions(id,tenant_id,project_id,chapter_id,user_id,version_id,git_ref,mode,invalidates_id)
+        VALUES(${key},${tenantId},${project},${id},${userId},${version},${ref},${invalidates ? "invalidated" : "direct"},${invalidates})`;
+    await choose(decision, null);
+    return { id, decision, version, ref, choose };
+  }
+  return approve;
+}
+
+it.each([false, true])(
+  "前面三章均是占位，仍按目录判断开篇并回读更早的定稿，有已批稿 %s",
+  async (approved) => {
+    const b = await writingBook(f);
+    const approve = await earlierChapters(b, 4);
+    const first = approved ? await approve(1) : null;
+    const discuss = await b.send(b.input("auto", "帮我写第一章"));
+    expect(discuss.status).toBe(200);
+    expect(await b.tasks()).toHaveLength(0);
+    expect((await b.send(b.input("continue", "按全书前情接着写"))).status).toBe(200);
+    expect((await b.tasks())[0]?.basis).toMatchObject({
+      previous: first ? [{ id: first.id, decisionId: first.decision }] : []
+    });
+    expect(f.inputs.at(-1)?.includes("前情线索1")).toBe(approved);
+  }
+);
+
+it("前情只取最近三份当前有效定稿，按阅读顺序给 Director 和 Writer，失效后不能再用", async () => {
+  const expected: { chapter_id: string; decision_id: string; version_id: string; git_ref: string }[] = [];
+  const b = await queuedBook(f, async (book) => {
+    const approve = await earlierChapters(book, 10);
+    await approve(1);
+    for (const position of [2, 4, 6]) {
+      const { id, decision, version, ref, choose } = await approve(position);
+      expected.push({ chapter_id: id, decision_id: decision, version_id: version, git_ref: ref });
+      if (position === 4) {
+        const later = uuid();
+        await choose(later, null);
+        await choose(uuid(), later);
+      }
+    }
+    const invalid = await approve(7);
+    await invalid.choose(uuid(), invalid.decision);
+    const changed = await approve(8);
+    await f.sql`UPDATE chapters SET git_ref=${"e".repeat(40)},revision=3 WHERE id=${changed.id}`;
+    const aside = await approve(9);
+    await f.sql`UPDATE chapters SET in_story=false WHERE id=${aside.id}`;
+    return book.input("continue", "接着写");
+  });
+  await f.run(b.job);
+  expect(await read(b)).toMatchObject({
+    status: 200,
+    body: { data: { usage_mode: "apply", basis: { previous: expected } } }
+  });
+  for (const input of [f.inputs[0], JSON.stringify(f.calls[0]?.messages)]) {
+    expect(input?.match(/前情线索\d+/gu)).toEqual(["前情线索2", "前情线索4", "前情线索6"]);
+  }
+  const last = expected.at(-1);
+  if (!last) throw new Error("缺少定稿依据");
+  await f.sql`INSERT INTO chapter_decisions(id,tenant_id,project_id,chapter_id,user_id,version_id,git_ref,mode,invalidates_id)
+      VALUES(${uuid()},${b.w.tenantId},${b.w.project},${last.chapter_id},${b.w.userId},${last.version_id},${last.git_ref},'invalidated',${last.decision_id})`;
+  expect(await read(b)).toMatchObject({ body: { data: { usage_mode: "none", status: "superseded" } } });
+});
+
 it("仅可应用的完整交回给出精确依据、原文和建议，原回复只含引用。重登查回不再次执行", async () => {
   const b = await queuedBook(f);
   const initial = await read(b);

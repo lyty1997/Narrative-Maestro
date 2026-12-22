@@ -142,20 +142,9 @@ export async function resolveWritingBasis(
   const outlines = book ? await tx.outlines.listActiveByProject(projectId) : [];
   const current = book ? await tx.chapterVersions.readCurrentApproval(chapter.id) : null;
   if (book && !current) throw new DomainError("chapter.not_found", { params: { chapter_id: chapter.id } });
-  const earlier = book
+  const { first, previous } = book
     ? await tx.writings.preceding(projectId, chapter.id, snapshot ? "snapshot" : "share")
-    : [];
-  const previous = [];
-  for (const id of earlier) {
-    const r = await tx.chapterVersions.readCurrentApproval(id);
-    if (r?.approval && r.chapter.gitRef && r.chapter.projectId === projectId)
-      previous.push({
-        id,
-        decisionId: r.approval.id,
-        versionId: r.approval.versionId,
-        gitRef: r.chapter.gitRef
-      });
-  }
+    : { first: false, previous: [] };
   const report =
     book && chapter.gitRef
       ? await tx.reviewReports.findLatestByChapter(projectId, chapter.id, chapter.gitRef)
@@ -164,7 +153,7 @@ export async function resolveWritingBasis(
     v: 1,
     workspace: w,
     stage: project.status,
-    action: authorizedAction(w, question, book && earlier.length === 0),
+    action: authorizedAction(w, question, first),
     versionId: chapter.currentVersionId,
     hasDraft: chapter.draftContentTemp !== null,
     storyOrderRevision: current?.storyOrderRevision ?? null,

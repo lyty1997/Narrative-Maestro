@@ -5,7 +5,7 @@
  */
 
 import { and, eq, desc, isNull, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { currentChapterDecision } from "./chapter-version-repository.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import { directorWritings as tasks, materialVersions as links, chapters, volumes } from "../../db/schema.ts";
 import type { WritingRequest, WritingRepository } from "../writing-repository.ts";
@@ -37,29 +37,43 @@ export class PgWritingRepository implements WritingRepository {
     return link ?? null;
   }
   async preceding(projectId: string, chapterId: string, mode: "share" | "snapshot") {
-    const target = alias(chapters, "target"),
-      vol = alias(volumes, "target_volume");
-    const query = this.tx
-      .select({ id: chapters.id })
+    const target = this.tx
+      .select({ volume: volumes.volumeNumber, position: chapters.catalogPosition, id: chapters.id })
       .from(chapters)
       .innerJoin(volumes, and(eq(volumes.id, chapters.volumeId), isNull(volumes.deletedAt)))
-      .innerJoin(
-        target,
-        and(eq(target.id, chapterId), eq(target.projectId, chapters.projectId), isNull(target.deletedAt))
-      )
-      .innerJoin(vol, and(eq(vol.id, target.volumeId), isNull(vol.deletedAt)))
-      .where(
-        and(
-          eq(chapters.projectId, projectId),
-          isNull(chapters.deletedAt),
-          eq(chapters.inStory, true),
-          eq(chapters.inMainOrder, true),
-          sql`(${volumes.volumeNumber},${chapters.catalogPosition},${chapters.id}) < (${vol.volumeNumber},${target.catalogPosition},${target.id})`
-        )
-      )
+      .where(and(eq(chapters.id, chapterId), eq(chapters.projectId, projectId), isNull(chapters.deletedAt)))
+      .as("target");
+    const earlier = and(
+      eq(chapters.projectId, projectId),
+      isNull(chapters.deletedAt),
+      eq(chapters.inStory, true),
+      eq(chapters.inMainOrder, true),
+      sql`(${volumes.volumeNumber},${chapters.catalogPosition},${chapters.id}) < (${target.volume},${target.position},${target.id})`
+    );
+    const activeVolume = and(eq(volumes.id, chapters.volumeId), isNull(volumes.deletedAt));
+    const decision = currentChapterDecision(this.tx);
+    const query = this.tx
+      .select({
+        id: chapters.id,
+        decisionId: decision.id,
+        versionId: decision.versionId,
+        gitRef: decision.gitRef
+      })
+      .from(chapters)
+      .innerJoin(volumes, activeVolume)
+      .innerJoin(target, earlier)
+      .innerJoinLateral(decision, isNull(decision.invalidatedBy))
       .orderBy(desc(volumes.volumeNumber), desc(chapters.catalogPosition), desc(chapters.id))
       .limit(3);
     const rows = await (mode === "share" ? query.for("share", { of: chapters }) : query);
-    return rows.map((r) => r.id).reverse();
+    if (rows.length) return { first: false, previous: rows.reverse() };
+    // 空白章也占目录位置。无正式前情时单独核实，不能据此把后卷开头当作全书第一章。
+    const prior = await this.tx
+      .select({ id: chapters.id })
+      .from(chapters)
+      .innerJoin(volumes, activeVolume)
+      .innerJoin(target, earlier)
+      .limit(1);
+    return { first: prior.length === 0, previous: [] };
   }
 }
