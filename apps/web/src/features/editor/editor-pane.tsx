@@ -15,7 +15,7 @@ import { useChapterWriting } from "../chapters/writing-context.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
 import { DraftProposals } from "./draft-proposals.tsx";
 import { DraftConflictPanel } from "./conflict-panel.tsx";
-import { canRequestDiscard } from "./discard.ts";
+import { canRequestDiscard, undoNotice } from "./discard.ts";
 import { DiscardDialog } from "./discard-dialog.tsx";
 import { DraftBanner, LocalPrivacy } from "./draft-banner.tsx";
 import { basisLabel } from "./draft-conflict.ts";
@@ -114,7 +114,7 @@ export function EditorPane({
   React.useLayoutEffect(() => {
     if (busy || view.borrowed || asking || !slot.interactive || session.signal.aborted) return;
     if (state.kind === "stopped") {
-      finish(<p role="alert">编辑权已结束，请重新进入并核对最新稿件。</p>);
+      finish(<p role="alert">本页已停止编辑。请重新打开这一章，查看最新稿件。</p>);
       return;
     }
     const seen = state.conflict?.current ?? state.snapshot;
@@ -132,7 +132,7 @@ export function EditorPane({
         finish(
           <p role="status">
             章节或草稿版本已更新。已保留工作稿，
-            {canOpenDraft(chapter) ? "重新编辑前请核对依据。" : "当前状态暂不能编辑。"}
+            {canOpenDraft(chapter) ? "请先确认要保留哪一版。" : "这一章暂时无法编辑。"}
           </p>
         );
       return;
@@ -212,7 +212,7 @@ export function EditorPane({
       {visible.draft.has_unpublished_draft ? (
         <DraftBanner updated={visible.draft.draft_updated_at}>
           <p>
-            云端草稿第 {visible.draft.draft_revision} 版{state.dirty ? "。本页还有未同步修改。" : null}
+            已保存的草稿 · 第 {visible.draft.draft_revision} 版{state.dirty ? "。本页还有未同步修改。" : null}
           </p>
         </DraftBanner>
       ) : null}
@@ -220,7 +220,7 @@ export function EditorPane({
         <summary>查看工作稿的版本信息</summary>
         <p>{basisLabel(visible.baseline)}</p>
       </details>
-      {view.borrowed ? <p role="status">本页正在核实审核决定或版本恢复，已暂停编辑。</p> : null}
+      {view.borrowed ? <p role="status">正在确认审核或恢复结果，编辑已暂停。</p> : null}
       {!busy ? <SyncStatus sync={sync} /> : null}
       {!current &&
       !busy &&
@@ -229,13 +229,14 @@ export function EditorPane({
       state.kind !== "saving" &&
       state.kind !== "unknown" &&
       state.kind !== "checking" ? (
-        <p role="alert">本页依据已变化，已暂停编辑。请保全最新正文后重新进入。</p>
+        <p role="alert">章节已有变化，编辑已暂停。请先复制最新正文，再重新打开本章。</p>
       ) : null}
       {publish ? <PublishDialog {...publish} /> : null}
       {discard ? <DiscardDialog {...discard} /> : null}
       {state.kind === "conflict" && !busy ? (
         <DraftConflictPanel
           sync={sync}
+          notice={undoNotice(discard.state, state.error)}
           compare={LocalComparison}
           readOnly={!current}
           {...(canDiscard
@@ -275,8 +276,8 @@ export function EditorPane({
               ) : null}
               {compare && snapshot.published !== null ? (
                 <LocalComparison
-                  base={{ label: "正式版 A", markdown: snapshot.published }}
-                  head={{ label: "本页工作稿 B", markdown: edit.content }}
+                  base={{ label: "正式版", markdown: snapshot.published }}
+                  head={{ label: "本页工作稿", markdown: edit.content }}
                 />
               ) : null}
               <div

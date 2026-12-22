@@ -14,7 +14,12 @@ import {
   type RuleResource
 } from "@narrative-maestro/shared";
 import { findOutlineTreeNode } from "../outline/tree-refresh.ts";
-import { rulePatchBodyFromForm, rulePatchFormFromRule, type RulePatchForm } from "../rules/patch-draft.ts";
+import {
+  isAuthorIntentList,
+  rulePatchBodyFromForm,
+  rulePatchFormFromRule,
+  type RulePatchForm
+} from "../rules/patch-draft.ts";
 
 export const intentLabels: Record<AuthorIntentKind, string> = {
   suspense: "悬念",
@@ -35,15 +40,10 @@ export function newIntent(): IntentInput {
   return { id: createUuidV7(), kind: "suspense", summary: "", payoff: "" };
 }
 
-// 校验可保存性，但不能拿 trim 后的结果初始化字段。修改邻项也要保留原空白。
-function verified(value: unknown): value is AuthorIntent[] {
-  return AuthorIntentListSchema.safeParse(value).success;
-}
-
 export function intentFields(rule: Readonly<RuleResource>): readonly IntentInput[] {
   const raw = rule.hook_design["author_intents"];
   if (raw === undefined) return [];
-  if (!verified(raw)) throw new Error("无法读取本章创作意图。");
+  if (!isAuthorIntentList(raw)) throw new Error("无法读取本章创作意图。");
   return raw.map(({ expected_payoff_chapter, ...intent }) => ({
     ...intent,
     payoff: expected_payoff_chapter?.toString() ?? ""
@@ -87,11 +87,11 @@ export function validateIntents(
         ? "简述需填写 1 至 500 个字符，不能含无效字符。"
         : field === "expected_payoff_chapter"
           ? "预计回收章节应为 1 至 100000 的整数，仅限悬念或伏笔。"
-          : "意图类型、关联或标识无效。最多 20 条，标识不能重复。";
+          : "每章最多写 20 条创作意图。请检查类型和关联的大纲，移除重复条目。";
     return { valid: false, message: prefix + detail };
   }
   if (!linksAvailable(rule.project_id, tree, parsed.data))
-    return { valid: false, message: "关联的大纲不在本项目当前大纲中。请重新读取或调整关联。" };
+    return { valid: false, message: "找不到原来关联的大纲段落，请刷新大纲或重新选择。" };
   try {
     const original = rulePatchFormFromRule(rule);
     const form = {
@@ -104,6 +104,6 @@ export function validateIntents(
     const removed = intentFields(rule).filter(({ id }) => !kept.has(id.toLowerCase())).length;
     return { valid: true, form, removed };
   } catch {
-    return { valid: false, message: "完整的钩子设计不符合规则字段约束。请核对内容和 16 KiB 上限。" };
+    return { valid: false, message: "这份本章安排暂时无法保存，请检查或缩短创作意图和结尾安排。" };
   }
 }

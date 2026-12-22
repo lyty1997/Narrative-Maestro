@@ -50,7 +50,7 @@ interface StatusLabel {
 export const PROJECT_STATUS_LABELS = {
   INSPIRATION: { label: "灵感构思", tone: "info" },
   OUTLINE: { label: "大纲规划", tone: "info" },
-  RULES: { label: "规则设定", tone: "info" },
+  RULES: { label: "章节安排", tone: "info" },
   KNOWLEDGE_GRAPH: { label: "知识图谱", tone: "progress" },
   WRITING: { label: "章节创作", tone: "progress" },
   COMPLETED: { label: "已完成", tone: "success" },
@@ -65,11 +65,11 @@ export const CHAPTER_STATUS_LABELS = {
   USER_REVIEW: { label: "待作者审核", tone: "warning" },
   APPROVED: { label: "已通过", tone: "success" },
   REVISING: { label: "修订中", tone: "warning" },
-  BLOCKED: { label: "已阻塞", tone: "danger" }
+  BLOCKED: { label: "已暂停生成", tone: "danger" }
 } as const satisfies Readonly<Record<ChapterStatus, StatusLabel>>;
 
 export const DRAFT_STATUS_LABELS = {
-  none: { label: "非生成态", tone: "neutral" },
+  none: { label: "未在生成", tone: "neutral" },
   streaming: { label: "正在生成", tone: "progress" },
   paused: { label: "生成已暂停", tone: "warning" },
   done: { label: "生成完成", tone: "success" }
@@ -96,7 +96,7 @@ export function presentProjectStatus(status: unknown): ProjectStatusPresentation
     return {
       kind: "unknown",
       domain: "project",
-      label: "未知项目阶段",
+      label: "阶段待确认",
       tone: "neutral",
       actionAuthority: "none"
     };

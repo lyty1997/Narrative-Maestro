@@ -84,7 +84,8 @@ export function writerRule(changes: Partial<RuleResource> = {}): RuleResource {
 }
 
 export function writerSource(chapter = writerChapter(), rule = writerRule()) {
-  return { projectId: PROJECT, chapterId: CHAPTER, chapter, rules: [rule], interactive: true };
+  const plan = { project_id: chapter.project_id, chapter_id: chapter.id, match: "position", rule };
+  return { projectId: PROJECT, chapterId: CHAPTER, chapter, plan, interactive: true };
 }
 
 export function writerOperation(chapter = writerChapter(), rule = writerRule()): WriterOperation {

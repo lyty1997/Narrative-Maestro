@@ -5,7 +5,7 @@
  */
 
 import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { createElement, StrictMode } from "react";
 import { afterEach, beforeEach, vi } from "vitest";
 
@@ -20,6 +20,16 @@ import { writerFetch } from "./writer-stream.ts";
 
 const originalLocks = Object.getOwnPropertyDescriptor(window.navigator, "locks");
 const clients = new Set<ReturnType<typeof createAppQueryClient>>();
+
+// 编号只出现在按需展开的详情中，读屏名称应当能直接听懂。
+export async function openVersionText(sha: string): Promise<void> {
+  const list = within(await screen.findByRole("list", { name: "版本列表" }));
+  const item = (await list.findByText(sha)).closest("li");
+  if (!item) throw new Error("版本列表里没有对应的记录");
+  const read = within(item).getByRole("button", { name: /^查看正文/u });
+  if (read.getAttribute("aria-label")?.includes(sha)) throw new Error("读屏名称里仍有版本编号");
+  fireEvent.click(read);
+}
 
 export function setupChapterBrowser(): void {
   beforeEach(() => {

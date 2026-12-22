@@ -13,6 +13,7 @@ import {
   DirectorMessageCreateResponseSchema,
   DraftAdoptionReceiptSchema,
   DraftAdoptionRequestSchema,
+  DraftDiscardRequestSchema,
   DraftPatchRequestSchema,
   ProjectResourceSchema,
   SavedMaterialSchema
@@ -39,11 +40,11 @@ export async function selectText(area: Locator, from: number, to: number) {
 }
 export async function openProposals(page: Page, title: string) {
   await page.goto("/");
-  const create = page.getByRole("form", { name: "创建项目" });
-  await create.getByLabel("项目标题").fill(title);
-  await create.getByLabel("启用自动流程建议").uncheck();
+  const create = page.getByRole("form", { name: "创建作品" });
+  await create.getByLabel("书名").fill(title);
+  await create.getByLabel("让 Director 建议下一步").uncheck();
   const book = ProjectResourceSchema.parse(
-    await data(await submit(page, button(page, "创建项目"), "/api/v1/projects"))
+    await data(await submit(page, button(page, "创建作品"), "/api/v1/projects"))
   );
   const route = "/projects/" + book.id,
     base = "/api/v1" + route;
@@ -60,18 +61,18 @@ export async function openProposals(page: Page, title: string) {
   await page.waitForURL(url);
   await button(page, "开始写作").click();
   const editor = page.getByRole("region", { name: "编辑工作稿" });
-  const source = editor.getByRole("textbox", { name: "Markdown 源码" });
+  const source = editor.getByRole("textbox", { name: "正文与格式标记" });
   const candidate = editor.getByRole("textbox", { name: "建议正文" });
   const history = editor.getByRole("region", { name: "上次采纳" });
   const at = async () =>
     ChapterWorkbenchSchema.parse(await readProposalData(page, api + "/workbench?include_adoptions=true"));
   const save = async (text: string) => {
-    if (!(await source.isVisible())) await button(page, "查看源码").click();
+    if (!(await source.isVisible())) await button(page, "显示格式标记").click();
     await source.fill(text);
     const saved = await submit(page, button(page, "保存工作稿"), api + "/draft", "PATCH");
     const body = DraftPatchRequestSchema.parse(saved.request().postDataJSON());
     assert.ok(!body.adopt_current_base && body.draft_content_temp === text);
-    await editor.getByText(/草稿已保存到云端/u).waitFor();
+    await editor.getByText(/草稿已保存到作品/u).waitFor();
     assert.ok((await at()).draft.draft_content_temp === text);
   };
   const ask = async (name: string) => {
@@ -94,12 +95,12 @@ export async function openProposals(page: Page, title: string) {
     if (env) {
       await submit(page, button(page, "退出登录"), "/api/auth/logout");
       await loginAuthor(page, env);
-      await page.getByRole("form", { name: "创建项目" }).waitFor();
+      await page.getByRole("form", { name: "创建作品" }).waitFor();
       await page.goto(url);
     } else await page.reload();
     await button(page, "继续编辑").click();
     if (env) await button(page, "允许检查本机副本").click();
-    await button(page, "查看源码").click();
+    await button(page, "显示格式标记").click();
     await source.waitFor();
   };
   return { editor, source, candidate, history, base, api, url, at, save, ask, apply, reopen, chapter };
@@ -127,9 +128,61 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
   await save(text);
   await button(page, "和 Director 商量").click();
   assert.equal(await ask("只讨论"), undefined);
-  await editor.getByText(/我们可以先聊聊/u).waitFor();
-  const id = await ask("接着写");
+  await editor.getByText(/主角做了什么选择/u).waitFor();
+  console.log("丢失已提交的委托回执，只按原委托核对，原消息和建议各一份");
+  const inputField = editor.getByRole("textbox", { name: /想和 Director 商量/u });
+  const question = "请接着写，远处响起钟声。";
+  const path = base + "/director/messages";
+  const writesToDirector: string[] = [];
+  let original: ReturnType<typeof DirectorMessageCreateResponseSchema.parse> | undefined;
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname === path && r.method() === "POST") {
+      const headers = r.headers();
+      assert.ok(headers["idempotency-key"] && headers["x-trace-id"]);
+      writesToDirector.push([headers["idempotency-key"], headers["x-trace-id"], r.postData()].join("|"));
+    }
+  });
+  await page.route(
+    env.web + path,
+    async (route) => {
+      const response = await route.fetch();
+      try {
+        assert.equal(response.status(), 200);
+        original = z.object({ data: DirectorMessageCreateResponseSchema }).parse(await response.json()).data;
+      } finally {
+        await response.dispose();
+        await route.abort("failed");
+      }
+    },
+    { times: 1 }
+  );
+  await inputField.fill(question);
+  await button(page, "接着写").click();
+  await editor.getByText(/已找到回信/u).waitFor();
+  assert.equal(await inputField.inputValue(), question);
+  assert.ok(await button(page, "接着写").isDisabled());
+  assert.equal(writesToDirector.length, 1);
+  await candidate.waitFor();
+  const conversation = editor.getByRole("region", { name: "本章对话" });
+  const unread = await conversation.evaluate((box) => box.scrollHeight - box.clientHeight - box.scrollTop);
+  assert.ok(unread <= 1, "本章对话应跟到新回信，能直接看到查看建议稿按钮");
+  assert.ok(
+    await conversation
+      .getByRole("article")
+      .evaluateAll((rows) => rows.every((row) => row.scrollHeight <= row.clientHeight + 1)),
+    "回信和按钮应完整放在一条对话里"
+  );
+  await capture(shots, "request-recovery", editor.getByRole("region", { name: "写作建议" }));
+  const replay = await submit(page, button(page, "继续核对这次委托"), path);
+  const pair = DirectorMessageCreateResponseSchema.parse(await data(replay));
+  assert.deepEqual(pair, original);
+  assert.equal(writesToDirector.length, 2);
+  assert.equal(writesToDirector[0], writesToDirector[1]);
+  await editor.getByText(/已找到回信/u).waitFor({ state: "hidden" });
+  assert.equal(await inputField.inputValue(), "");
+  const id = pair.assistant_message.proposal?.writing_id;
   assert.ok(id);
+  assert.equal(await conversation.getByText(new RegExp(question, "u")).count(), 1);
   const proposal = await candidate.inputValue();
   const offset = proposal.indexOf("钟声");
   assert.ok(offset >= 0);
@@ -199,12 +252,12 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
   assert.ok(again.draft.draft_content_temp === text + proposal);
   await button(page, "查看上次采纳").click();
   await button(page, "撤销这次采纳").waitFor();
-  if (!(await source.isVisible())) await button(page, "查看源码").click();
+  if (!(await source.isVisible())) await button(page, "显示格式标记").click();
   const later = "我写的另一个结尾。";
   await source.fill(later);
   await button(page, "撤销这次采纳").waitFor({ state: "detached" });
   await submit(page, button(page, "保存工作稿"), api + "/draft", "PATCH");
-  await editor.getByText(/草稿已保存到云端/u).waitFor();
+  await editor.getByText(/草稿已保存到作品/u).waitFor();
   await reopen();
   assert.ok((await source.inputValue()) === later);
   await button(page, "查看上次采纳").click();
@@ -268,7 +321,12 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
       assert.doesNotMatch(await confirm.innerText(), /Git|原始依据|来源|版本号/u);
       assert.equal(await confirm.locator("pre").count(), 1);
       await capture(shots, "undo-blank", confirm);
-      await submit(page, button(page, "确认撤销"), api + "/draft/discard");
+      const undoResult = await submit(page, button(page, "确认撤销"), api + "/draft/discard");
+      assert.deepEqual(DraftDiscardRequestSchema.parse(undoResult.request().postDataJSON()), {
+        draft_revision: adopted.draft.draft_revision,
+        chapter_revision: initial.chapter_revision,
+        base_git_ref: initial.git_ref
+      });
       await page.getByText(/已撤销这次采纳/u).waitFor();
     }
     const restored = await at();

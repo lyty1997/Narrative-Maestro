@@ -17,8 +17,8 @@ import { compareLines, type ComparisonLine } from "../../apps/web/src/features/v
 import { LocalComparison } from "../../apps/web/src/features/versions/local-comparison.tsx";
 import { draftSamples } from "../helpers/draft-fixture.ts";
 
-const base = { label: "正式版 A", markdown: "甲\r\n旧句\n原尾" };
-const head = { label: "工作稿 B", markdown: draftSamples.known.draft_content_temp };
+const base = { label: "正式版", markdown: "甲\r\n旧句\n原尾" };
+const head = { label: "工作稿", markdown: draftSamples.known.draft_content_temp };
 function recover(lines: readonly ComparisonLine[], side: "left" | "right"): string {
   const included = lines.filter((line) => line[side] !== null);
   return included
@@ -108,13 +108,13 @@ describe("#215 D6 先核对每个字节，再验证行的含义", () => {
     vi.stubGlobal("fetch", fetch);
     const read = vi.spyOn(Storage.prototype, "getItem");
     const view = render(createElement(LocalComparison, { base, head }));
-    expect(screen.getByText("正式版 A → 工作稿 B")).toBeTruthy();
+    expect(screen.getByText("正式版 → 工作稿")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "反向对比" }));
-    expect(screen.getByText("工作稿 B → 正式版 A")).toBeTruthy();
+    expect(screen.getByText("工作稿 → 正式版")).toBeTruthy();
     expect(screen.getAllByRole("listitem")[0]?.textContent).toContain("待比较");
     view.rerender(createElement(LocalComparison, { base, head: { ...head, markdown: "" } }));
-    expect(screen.getByText("正式版 A → 工作稿 B")).toBeTruthy();
-    expect(screen.getByText("工作稿 B · 原文（空文本）")).toBeTruthy();
+    expect(screen.getByText("正式版 → 工作稿")).toBeTruthy();
+    expect(screen.getByText("工作稿 · 原文（空文本）")).toBeTruthy();
     expect(screen.queryByText(/待比较/u)).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();

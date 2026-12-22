@@ -56,6 +56,10 @@ function chapterLabel(revision: number, git: string | null): string {
   return `章节第 ${String(revision)} 版 · ${formalLabel(git)}`;
 }
 export function basisLabel(basis: LocalBasis): string {
+  return versionCaption(conflictLabel(basis)).description;
+}
+
+function conflictLabel(basis: LocalBasis): string {
   return (
     chapterLabel(basis.chapter_revision, basis.base_git_ref) +
     " · 草稿第 " +
@@ -66,11 +70,11 @@ export function basisLabel(basis: LocalBasis): string {
 
 export function draftOriginNote({ baseline, draft }: EditorSnapshot): string | null {
   const origin = draftOrigin({ revision: baseline.chapter_revision, git_ref: baseline.base_git_ref }, draft);
-  if (origin === "unknown") return "云端草稿的原始依据未知。";
+  if (origin === "unknown") return "无法确定已保存的草稿是从哪一版开始写的。";
   if (origin !== "changed") return null;
   return draft.draft_base_git_ref === baseline.base_git_ref && baseline.base_git_ref !== null
     ? "正文未变，章节状态已更新。"
-    : "云端草稿所依据的正式版已变化。";
+    : "写下这份草稿后，正式版有了变化。";
 }
 
 function valid(snapshot: EditorSnapshot): boolean {
@@ -118,7 +122,7 @@ function valid(snapshot: EditorSnapshot): boolean {
 function cloudLabel({ draft }: EditorSnapshot): string {
   const source =
     draft.draft_base_chapter_revision === null
-      ? "原始依据未知"
+      ? "起始版本不明"
       : chapterLabel(draft.draft_base_chapter_revision, draft.draft_base_git_ref);
   return source + " · 草稿第 " + String(draft.draft_revision) + " 版";
 }
@@ -178,12 +182,12 @@ function classify(conflict: DraftConflict): ConflictView | null {
       "l1",
       recorded ? "本机工作稿" : "本页修改",
       work.content,
-      basisLabel(work.basis),
+      conflictLabel(work.basis),
       recorded ? localTime : null
     );
-  add("l2", "云端草稿", draft.draft_content_temp, cloudLabel(current), draft.draft_updated_at);
+  add("l2", "已保存的草稿", draft.draft_content_temp, cloudLabel(current), draft.draft_updated_at);
   if (working && !recorded)
-    add("stored", "本机已备份的工作稿", working.content, basisLabel(working), localTime);
+    add("stored", "本机已备份的工作稿", working.content, conflictLabel(working), localTime);
   const drafts = new Set([draft.draft_revision]);
   const refs = new Set([baseline.base_git_ref]);
   for (const snapshot of [original, ...conflict.previous]) {
@@ -193,7 +197,7 @@ function classify(conflict: DraftConflict): ConflictView | null {
       drafts.add(draft_revision);
       add(
         first ? "original_l2" : `older_l2_${draft_revision}`,
-        first ? "冲突前的云端草稿" : `先前的云端草稿（第 ${String(draft_revision)} 版）`,
+        first ? "冲突前的草稿" : `先前的草稿（第 ${String(draft_revision)} 版）`,
         snapshot.draft.draft_content_temp,
         cloudLabel(snapshot),
         snapshot.draft.draft_updated_at
@@ -214,14 +218,14 @@ function classify(conflict: DraftConflict): ConflictView | null {
   const warning = draftOriginNote(current);
   const cloudConflict = warning !== null;
   const note =
-    warning ?? (reason === "competition" ? "版本已更新，请重新比较。" : "本机与服务端的记录不一致。");
+    warning ?? (reason === "competition" ? "版本已更新，请重新比较。" : "本机副本和作品中保存的草稿不同。");
   const readOnly =
     current.localIssue === "corrupt"
       ? "本机记录损坏，请先核实原件。"
       : (copies.map((c) => checkDraftText(c.content)).find((value) => value !== null) ?? current.textIssue);
   return Object.freeze({
     copies: Object.freeze(copies),
-    current: basisLabel(baseline),
+    current: conflictLabel(baseline),
     note,
     readOnly,
     cloudConflict,

@@ -7,6 +7,7 @@
 import {
   createUuidV7,
   DirectorMessageCreateRequestSchema,
+  type ChapterWorkspace,
   type DirectorMessageCreateRequest,
   type DirectorMessageResource
 } from "@narrative-maestro/shared";
@@ -21,12 +22,15 @@ import {
   ApiClientContractError,
   ApiError,
   type OperationIdentity,
+  type RequestGuard,
   type RequestContext
 } from "../../api/client.ts";
+import { canSendDirectorTurn, canStartExplicitDirectorTurn } from "./chat-model.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import {
   DirectorHistoryIntegrityError,
   DirectorMessageIndex,
+  plainDirectorMessage,
   type DirectorHistorySnapshot
 } from "./message-index.ts";
 import {
@@ -43,15 +47,16 @@ export interface DirectorTurnPorts {
     listener: (history: DirectorHistorySnapshot | DirectorHistoryIntegrityError) => void
   ): () => void;
   /** 同一 session/project 的视图共享 turn；纯测试 port 可以独立运行。 */
-  shareOwner?(create: (restored?: DirectorTurnSnapshot) => DirectorTurnController): DirectorTurnController;
+  shareOwner?(create: (restored?: DirectorTurnSnapshot) => DirectorTurnOwner): DirectorTurnController;
   send(
     body: Readonly<DirectorMessageCreateRequest>,
     identity: OperationIdentity,
-    assertActive?: () => void
+    assertActive?: RequestGuard
   ): Promise<unknown>;
   readHistory(
     context: RequestContext & {
       readonly signal: AbortSignal;
+      readonly includeWorkspace?: boolean;
       readonly assertActive?: () => void;
       readonly observe?: (history: DirectorHistorySnapshot) => void;
     }
@@ -101,11 +106,17 @@ export interface RetainedDirectorTurn {
   readonly error: unknown;
 }
 
+export interface ChapterTurn {
+  readonly workspace: ChapterWorkspace;
+  /** 只在首次真正发送前核对编辑期，之后始终按原身份与冻结版本对账。 */
+  readonly current: () => boolean;
+}
+
 export interface DirectorTurnController {
   getSnapshot(): DirectorTurnSnapshot;
   subscribe(listener: () => void): () => void;
-  send(content: string): Promise<void>;
-  startNewTurn(content: string): Promise<void>;
+  send(content: string, chapter?: ChapterTurn): Promise<void>;
+  startNewTurn(content: string, chapter?: ChapterTurn): Promise<void>;
   retry(): Promise<void>;
   continueReconciliation(key?: IdempotencyKey): Promise<void>;
   refreshResources(): Promise<void>;
@@ -113,9 +124,15 @@ export interface DirectorTurnController {
   dispose(): Promise<void>;
 }
 
+export interface DirectorTurnOwner extends DirectorTurnController {
+  getReleaseSnapshot(): DirectorTurnSnapshot;
+}
+
 export class DirectorTurnControllerError extends Error {
   override readonly name = "DirectorTurnControllerError";
 }
+
+class ChapterChangedBeforeSend extends Error {}
 
 interface WindowOwner {
   readonly start: number;
@@ -135,6 +152,7 @@ interface TurnOwner {
   busy: boolean;
   detachPending?: boolean;
   postQueued?: boolean;
+  preparingChapter?: boolean;
   historyHandedOff?: boolean;
   unsettled?: boolean;
   confirmKey?: boolean;
@@ -167,6 +185,7 @@ const RECONCILIATION_WINDOW_MS = 30_000;
 const RECONCILIATION_OFFSETS_MS = [5_000, 11_000, 19_000, 29_000];
 
 function classifyFailure(error: unknown): Failure {
+  if (error instanceof ChapterChangedBeforeSend) return "local";
   if (error instanceof ApiError) {
     if (error.directorFinalReplay === true) return "final";
     if (error.errorCode === "request.idempotency_in_progress") return "processing";
@@ -218,7 +237,7 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
 function createTurnOwner(
   options: DirectorTurnControllerOptions,
   restored?: DirectorTurnSnapshot
-): DirectorTurnController {
+): DirectorTurnOwner {
   const { ports, createMessageId = createUuidV7, createTraceId = createUuidV7 } = options;
   const createKey = options.createKey ?? (() => createIdempotencyKey("director.message.create"));
   const listeners = new Set<() => void>();
@@ -336,7 +355,9 @@ function createTurnOwner(
       timeoutMs === undefined
         ? undefined
         : setTimeout(() => {
-            controller.abort(new DirectorTurnControllerError("权威历史读取超时"));
+            controller.abort(
+              new DirectorTurnControllerError(kind === "post" ? "本章委托等待超时" : "权威历史读取超时")
+            );
           }, timeoutMs);
     try {
       publish(owner);
@@ -364,11 +385,18 @@ function createTurnOwner(
   ): void {
     if (!alive(owner)) return;
     const event = { type: "authoritative_pages_merged", ...history } as const;
+    const plain = history.includesWorkspace
+      ? { ...event, messages: history.messages.map(plainDirectorMessage) }
+      : event;
+    const observe = (turn: DirectorTurnState) => {
+      if (!turn.intent.body.workspace) return reduceDirectorTurn(turn, plain).state;
+      return history.includesWorkspace === false ? turn : reduceDirectorTurn(turn, event).state;
+    };
     const retainedTurns = snapshot.retainedTurns.map((retained) => {
-      const turn = reduceDirectorTurn(retained.turn, event).state;
+      const turn = observe(retained.turn);
       return turn === retained.turn ? retained : Object.freeze({ ...retained, turn });
     });
-    owner.turn = reduceDirectorTurn(owner.turn, event).state;
+    owner.turn = observe(owner.turn);
     // 同一份历史对每个身份的投影一起发布；GET 行不能充当任何 key 的 POST 结局。
     if (ports.retainHistory) {
       try {
@@ -400,6 +428,10 @@ function createTurnOwner(
         (signal) =>
           ports.readHistory({
             traceId: owner.traceId,
+            ...(owner.turn.intent.body.workspace ||
+            snapshot.retainedTurns.some(({ turn }) => turn.intent.body.workspace)
+              ? { includeWorkspace: true }
+              : {}),
             signal,
             observe,
             assertActive: () => {
@@ -548,7 +580,8 @@ function createTurnOwner(
   async function handleFailure(owner: TurnOwner, error: unknown, window?: WindowOwner): Promise<void> {
     if (!active(owner, window)) return;
     if (retireOnAuthChange(owner, error)) return;
-    let failure = classifyFailure(error);
+    // 取令牌期间断线或停止等待尚未发出委托。不能进入可绕开本章编辑权检查的重放流程。
+    let failure = owner.preparingChapter ? "local" : classifyFailure(error);
     // replay 的前置拒绝只描述这次尝试；不能抹掉先前进入服务端的可能性。
     if (
       owner.unsettled &&
@@ -599,7 +632,7 @@ function createTurnOwner(
     } else publish(owner, { reconciling: false });
   }
 
-  async function post(owner: TurnOwner, window?: WindowOwner): Promise<void> {
+  async function post(owner: TurnOwner, window?: WindowOwner, chapter?: ChapterTurn): Promise<void> {
     if (!active(owner, window)) return;
     delete owner.postQueued;
     try {
@@ -614,11 +647,16 @@ function createTurnOwner(
               traceId: owner.traceId,
               signal
             },
-            () => {
+            (stage) => {
               assertActive(owner, window);
+              if (!chapter) return;
+              // 唯一一次令牌刷新前，前一次 HTTP 已明确被防伪校验拒绝。
+              if (stage === "preparing") owner.preparingChapter = true;
+              if (!chapter.current()) throw new ChapterChangedBeforeSend("原稿或编辑权限已变化");
+              if (stage === "sending") owner.preparingChapter = false;
             }
           ),
-        undefined,
+        !window && owner.turn.intent.body.workspace ? RECONCILIATION_WINDOW_MS : undefined,
         window
       );
       if (!active(owner, window)) return;
@@ -704,23 +742,16 @@ function createTurnOwner(
     return track(task);
   }
 
-  function startSend(content: string, explicitNewTurn: boolean): Promise<void> {
+  function startSend(content: string, explicitNewTurn: boolean, chapter?: ChapterTurn): Promise<void> {
     if (!accepting || disposed || ports.isActive?.() === false) return Promise.resolve();
+    // GET 找到消息对只能结束本轮轮询，普通发送仍需确认原请求的结局。
     if (
-      current &&
-      (current.busy ||
-        current.window ||
-        current.resuming ||
-        current.turn.status === "conflict" ||
-        (!terminal(current) &&
-          !(
-            explicitNewTurn &&
-            (["retryable", "outcome_unknown"].includes(current.turn.status) ||
-              (current.turn.status === "succeeded" && current.turn.settlement === null))
-          )))
+      current?.resuming ||
+      (!canSendDirectorTurn(snapshot) && !(explicitNewTurn && canStartExplicitDirectorTurn(snapshot)))
     ) {
       throw new DirectorTurnControllerError("当前 Director turn 尚未结算");
     }
+    if (chapter && !chapter.current()) throw new ChapterChangedBeforeSend("原稿或编辑权限已变化");
     const canonicalContent = DirectorMessageCreateRequestSchema.shape.content.parse(content);
     const previous = current;
     const retainedTurns =
@@ -736,14 +767,25 @@ function createTurnOwner(
     const turn = startDirectorTurn({
       type: "optimistic_started",
       key: createKey(),
-      body: { client_message_id: createMessageId(), content: canonicalContent, response_mode: "sync" }
+      body: {
+        client_message_id: createMessageId(),
+        content: canonicalContent,
+        response_mode: "sync",
+        ...(chapter ? { workspace: chapter.workspace } : {})
+      }
     });
     previous?.request?.abort();
     previous?.projectRequest?.abort();
-    const owner: TurnOwner = { turn, traceId: createTraceId(), busy: false, postQueued: true };
+    const owner: TurnOwner = {
+      turn,
+      traceId: createTraceId(),
+      busy: false,
+      postQueued: true,
+      preparingChapter: chapter !== undefined
+    };
     current = owner;
     publish(owner, { error: null, retainedTurns, reconciling: false });
-    return begin(owner, () => post(owner));
+    return begin(owner, () => post(owner, undefined, chapter));
   }
 
   function retryTurn(owner: TurnOwner): Promise<void> {
@@ -801,8 +843,13 @@ function createTurnOwner(
     return owner;
   }
 
-  const controller: DirectorTurnController = {
+  const controller: DirectorTurnOwner = {
     getSnapshot: () => snapshot,
+    getReleaseSnapshot() {
+      // 最后一个视图关闭会中止准备工作。保留输入，不把从未出站的委托交给新视图补发。
+      if (!current?.preparingChapter || snapshot.turn?.status !== "optimistic") return snapshot;
+      return { ...snapshot, turn: reduceDirectorTurn(snapshot.turn, { type: "failed_final" }).state };
+    },
     subscribe(listener) {
       if (disposed) return () => undefined;
       listeners.add(listener);
@@ -810,11 +857,11 @@ function createTurnOwner(
         listeners.delete(listener);
       };
     },
-    send(content) {
-      return startSend(content, false);
+    send(content, chapter) {
+      return startSend(content, false, chapter);
     },
-    startNewTurn(content) {
-      return startSend(content, true);
+    startNewTurn(content, chapter) {
+      return startSend(content, true, chapter);
     },
     retry() {
       const owner = current;

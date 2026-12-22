@@ -714,7 +714,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     expect(writes).toBe(1);
   });
 
-  it("交接快照中的未解析回复也会在历史读取失败后显示", async () => {
+  it("交接快照中的未解析回复也会在对话记录加载失败后显示", async () => {
     const turn = reduceDirectorTurn(
       startDirectorTurn({
         type: "optimistic_started",
@@ -2130,7 +2130,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     }
   });
 
-  it("Director 直接读取项目提交后被同步覆盖时，重新读取后才完成交接", async () => {
+  it("Director 直接读取项目提交后被同步覆盖时，刷新后才完成交接", async () => {
     const project = {
       id: projectId,
       title: "航海",
@@ -2822,7 +2822,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
         })
       ).rejects.toThrow();
     });
-    await waitFor(() => expect(screen.getByText("项目工作台加载失败")).toBeVisible());
+    await waitFor(() => expect(screen.getByText("暂时无法打开作品")).toBeVisible());
     expect(screen.queryByText("业务内容")).not.toBeInTheDocument();
     available = true;
     await userEvent.setup().click(screen.getByRole("button", { name: "重新加载" }));

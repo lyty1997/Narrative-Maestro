@@ -213,7 +213,7 @@ describe("阶段决策控制器", () => {
     expect(submit.mock.calls[1]?.[0]).toBe(operation);
   });
 
-  it("已知成功后的项目读取失败只允许重新读取，不重复 POST", async () => {
+  it("已知成功后的项目读取失败只允许刷新，不重复 POST", async () => {
     let reads = 0;
     const { controller, submit } = fixture({
       read: () => {

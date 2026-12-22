@@ -49,14 +49,17 @@ export function ErrorReferences({
 }: Readonly<{ references: readonly ErrorReferencePresentation[] }>): React.ReactNode {
   if (references.length === 0) return null;
   return (
-    <dl className={styles["references"]}>
-      {references.map((reference) => (
-        <div key={reference.kind}>
-          <dt>{reference.label}</dt>
-          <dd>{reference.shortId}</dd>
-        </div>
-      ))}
-    </dl>
+    <details>
+      <summary>查看问题编号</summary>
+      <dl className={styles["references"]}>
+        {references.map((reference) => (
+          <div key={reference.kind}>
+            <dt>{reference.label}</dt>
+            <dd>{reference.shortId}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
   );
 }
 
@@ -68,15 +71,12 @@ export function AppErrorState({ model }: Readonly<{ model: AppErrorLikeStateMode
         <AppStateFrame
           actions={normalized.actions}
           description={normalized.presentation.message}
-          eyebrow="请求未完成"
+          eyebrow="操作未完成"
           role="alert"
           title={normalized.title}
           tone="danger"
         >
-          <div className={styles["errorMeta"]}>
-            <code>{normalized.presentation.errorCode}</code>
-            <ErrorReferences references={normalized.presentation.references} />
-          </div>
+          <ErrorReferences references={normalized.presentation.references} />
         </AppStateFrame>
       );
     case "unauthorized":

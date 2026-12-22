@@ -447,7 +447,7 @@ describe("#209 变形与确定性", () => {
       else {
         expect(result).toMatchObject({ kind: "read_only", reason: "text" });
         if (!("snapshot" in result)) throw new Error("缺少超限原稿");
-        expect(result.snapshot.textIssue).toContain("500,000");
+        expect(result.snapshot.textIssue).toContain("50 万个字符");
       }
     }
   });

@@ -34,12 +34,16 @@ import { DirectorMessageIndex } from "./message-index.ts";
 import type { DirectorTurnSnapshot } from "./turn-controller.ts";
 
 type HistoryPages = InfiniteData<DirectorHistoryPage, string | null>;
-type HistoryKey = ReturnType<typeof qk.directorMessages>;
+type HistoryKey = ReturnType<typeof qk.directorMessages | typeof qk.directorWorkspaceMessages>;
+type ProjectionMode = boolean | "workspace";
+function historyKey(projectId: string, mode: ProjectionMode) {
+  return mode === "workspace" ? qk.directorWorkspaceMessages(projectId) : qk.directorMessages(projectId);
+}
 const operationContext = createQueryOperationContextOwner();
 const cursorsByFetch = new WeakMap<AbortSignal, Set<string | null>>();
 
 async function fetchHistoryPage(
-  withSource: boolean,
+  mode: ProjectionMode,
   { client, queryKey, pageParam, signal }: QueryFunctionContext<HistoryKey, string | null>
 ): Promise<DirectorHistoryPage> {
   signal.throwIfAborted();
@@ -57,28 +61,32 @@ async function fetchHistoryPage(
     },
     operationContext(signal),
     undefined,
-    withSource
+    mode === true,
+    mode === "workspace"
   );
   recordDirectorPageCursor(seen, page);
   return page;
 }
 
 type Projection = DirectorHistory | DirectorHistoryIntegrityError;
-const projections = new WeakMap<HistoryPages, Projection>();
-
-function projectHistory(data: HistoryPages): Projection {
-  const known = projections.get(data);
-  if (known !== undefined) return known;
-  let result: Projection;
-  try {
-    result = new DirectorHistory(data);
-  } catch (error) {
-    if (!(error instanceof DirectorHistoryIntegrityError)) throw error;
-    result = error;
-  }
-  projections.set(data, result);
-  return result;
+function historyProjector(workspace: boolean) {
+  const projections = new WeakMap<HistoryPages, Projection>();
+  return (data: HistoryPages): Projection => {
+    const known = projections.get(data);
+    if (known !== undefined) return known;
+    let result: Projection;
+    try {
+      result = new DirectorHistory(data, [], false, workspace);
+    } catch (error) {
+      if (!(error instanceof DirectorHistoryIntegrityError)) throw error;
+      result = error;
+    }
+    projections.set(data, result);
+    return result;
+  };
 }
+const plainHistory = historyProjector(false);
+const workspaceHistory = historyProjector(true);
 
 export interface DirectorHistoryQuery {
   readonly history: DirectorHistory | undefined;
@@ -126,16 +134,16 @@ function disposeObserver(current: CommandOwner): void {
   observer?.destroy();
 }
 
-function createHistoryScope(client: QueryClient, canonicalProjectId: string, withSource: boolean) {
-  const queryKey = qk.directorMessages(canonicalProjectId);
+function createHistoryScope(client: QueryClient, canonicalProjectId: string, mode: ProjectionMode) {
+  const queryKey = historyKey(canonicalProjectId, mode);
+  const projectHistory = mode === "workspace" ? workspaceHistory : plainHistory;
   const cache = client.getQueryCache();
   const { queryHash } = client.defaultQueryOptions({ queryKey });
   const cachedQuery = () => cache.get<DirectorHistoryPage, Error, HistoryPages, HistoryKey>(queryHash);
   const options = infiniteQueryOptions({
     queryKey,
     initialPageParam: null as string | null,
-    queryFn: (context: QueryFunctionContext<HistoryKey, string | null>) =>
-      fetchHistoryPage(withSource, context),
+    queryFn: (context: QueryFunctionContext<HistoryKey, string | null>) => fetchHistoryPage(mode, context),
     getNextPageParam: (page) => page.next_cursor,
     select: projectHistory
   });
@@ -382,7 +390,7 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string, wit
 export function useDirectorHistory(
   canonicalProjectId: string,
   turnSnapshot?: DirectorTurnSnapshot,
-  withSource = false
+  mode: ProjectionMode = false
 ): DirectorHistoryQuery {
   const client = useQueryClient();
   const [layoutGeneration, setLayoutGeneration] = useState(0);
@@ -394,8 +402,8 @@ export function useDirectorHistory(
     };
   }, [layoutGeneration]);
   const scope = useMemo(
-    () => createHistoryScope(client, canonicalProjectId, withSource),
-    [client, canonicalProjectId, withSource, layoutGeneration]
+    () => createHistoryScope(client, canonicalProjectId, mode),
+    [client, canonicalProjectId, mode, layoutGeneration]
   );
   const query = useInfiniteQuery(scope.options);
   const evidenceKey = useMemo(() => qk.directorMessageEvidence(canonicalProjectId), [canonicalProjectId]);
@@ -417,23 +425,28 @@ export function useDirectorHistory(
   const projection = useMemo(() => {
     if ((!evidence.length && !turnEvidence.length) || rawProjection instanceof DirectorHistoryIntegrityError)
       return rawProjection;
-    const data = client.getQueryData<HistoryPages>(qk.directorMessages(canonicalProjectId));
+    const data = client.getQueryData<HistoryPages>(historyKey(canonicalProjectId, mode));
     try {
       const extra = new DirectorMessageIndex(evidence).merge(turnEvidence).messages;
-      return new DirectorHistory(data ?? { pages: [], pageParams: [] }, extra, data === undefined);
+      return new DirectorHistory(
+        data ?? { pages: [], pageParams: [] },
+        extra,
+        data === undefined,
+        mode === "workspace"
+      );
     } catch (error: unknown) {
       if (error instanceof DirectorHistoryIntegrityError) return error;
       throw error;
     }
-  }, [canonicalProjectId, client, evidence, rawProjection, turnEvidence]);
+  }, [canonicalProjectId, client, mode, evidence, rawProjection, turnEvidence]);
   useEffect(() => {
     try {
-      releaseDirectorMessageEvidence(client, canonicalProjectId);
+      releaseDirectorMessageEvidence(client, canonicalProjectId, mode === "workspace");
     } catch (error: unknown) {
       // 投影继续报告坏缓存；不能在 effect 中把冲突证据静默删除。
       if (!(error instanceof DirectorHistoryIntegrityError)) throw error;
     }
-  }, [canonicalProjectId, client, evidence, rawProjection]);
+  }, [canonicalProjectId, client, mode, evidence, rawProjection]);
   const damaged = projection instanceof DirectorHistoryIntegrityError;
   return {
     history: damaged ? undefined : projection,

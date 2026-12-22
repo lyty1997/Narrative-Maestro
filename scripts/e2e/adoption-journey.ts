@@ -94,7 +94,7 @@ async function race(page: Page, b: Book, env: Env, question: string, id: string,
   try {
     await late.goto("/");
     await loginAuthor(late, env);
-    await late.getByRole("form", { name: "创建项目" }).waitFor();
+    await late.getByRole("form", { name: "创建作品" }).waitFor();
     await late.goto(b.url);
     await button(late, "继续编辑").click();
     await button(late, "和 Director 商量").click();
@@ -239,7 +239,7 @@ export async function verifyAdoptionJourney(page: Page, env: Env, title: string,
   await b.source.fill(repeat);
   assert.ok(await button(page, "改写选段").isDisabled());
   await submit(page, button(page, "保存工作稿"), b.api + "/draft", "PATCH");
-  await b.editor.getByText(/草稿已保存到云端/u).waitFor();
+  await b.editor.getByText(/草稿已保存到作品/u).waitFor();
   await openTurn(page, question);
   await b.editor.getByText(/针对之前的稿子/u).waitFor();
   assert.equal(await button(page, "对比原稿").count(), 0);

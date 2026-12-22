@@ -32,7 +32,7 @@ import { CHAPTER, EVENT, SHA } from "../helpers/writer-fixture.ts";
 import { writerFailure } from "../helpers/writer-stream.ts";
 import { draft, revertServer } from "../helpers/revert.ts";
 import { BASE } from "../helpers/versions.ts";
-import { mountChapterWorkspace } from "../helpers/chapter-workspace.ts";
+import { openVersionText, mountChapterWorkspace } from "../helpers/chapter-workspace.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
 setupEditorRoute();
 
@@ -46,7 +46,7 @@ async function editing(cloud = false) {
   const t = editorFixture(cloud ? d.known : d.absent);
   const app = await t.open();
   await click(cloud ? "继续编辑" : entry);
-  await click("查看源码");
+  await click("显示格式标记");
   change(work);
   return { t, app };
 }
@@ -77,7 +77,7 @@ describe("#214 编辑与审核共用一份持有权", () => {
   it.each([
     ["APPROVED", approve, accept],
     ["REVISING", "修改章节", "提交决定 · 修改章节"],
-    ["BLOCKED", "阻塞并修复上游", "提交决定 · 阻塞并修复上游"]
+    ["BLOCKED", "暂停自动生成", "提交决定 · 暂停自动生成"]
   ] as const)("批准或暂停 %s 只推进 A，旧工作稿重新核对", async (status, select, submit) => {
     const { t } = await editing(true);
     await click(prepare);
@@ -87,7 +87,9 @@ describe("#214 编辑与审核共用一份持有权", () => {
     expect(savedLocal()?.working?.content).toBe(work);
     const stale = button("保存版本");
     await click(submit);
-    await screen.findByText(/本次决定已确认/u);
+    await screen.findByText(
+      /正式版已通过。|本章已退回修改。|本章已暂停自动生成，你仍可以自己写。|决定已提交。本章又有了变化/u
+    );
     await waitFor(() => {
       expect(t.locks.held.size).toBe(0);
     });
@@ -108,7 +110,7 @@ describe("#214 编辑与审核共用一份持有权", () => {
     await click("基于当前版本继续编辑");
     expect(t.writes).toHaveLength(1);
     await click("确认采用这份正文");
-    await click("查看源码");
+    await click("显示格式标记");
     expect(source()).toHaveValue(work);
     expect(t.writes.slice(1)).toMatchObject([
       {
@@ -121,7 +123,7 @@ describe("#214 编辑与审核共用一份持有权", () => {
     const t = editorFixture(d.known);
     await t.open();
     await click("继续编辑");
-    await click("查看源码");
+    await click("显示格式标记");
     const pending = delayedRead<undefined>();
     vi.useFakeTimers();
     try {
@@ -143,7 +145,11 @@ describe("#214 编辑与审核共用一份持有权", () => {
       pending.resolve(undefined);
       await act(() => vi.advanceTimersByTimeAsync(100));
       expect([t.metadata.mock.calls.length, t.chapter.mock.calls.length]).toEqual([1, 1]);
-      expect(screen.getByText(/本次决定已确认/u)).toBeVisible();
+      expect(
+        screen.getByText(
+          /正式版已通过。|本章已退回修改。|本章已暂停自动生成，你仍可以自己写。|决定已提交。本章又有了变化/u
+        )
+      ).toBeVisible();
       expect(t.writes).toMatchObject([{ path: decide }]);
       expect(t.locks.held.size).toBe(0);
       expect(savedLocal()?.working?.content).toBe(work);
@@ -158,7 +164,7 @@ describe("#214 编辑与审核共用一份持有权", () => {
     denyBackup();
     await click(prepare);
     await screen.findByText(/请先回到编辑器/u);
-    for (const name of [approve, "修改章节", "阻塞并修复上游"]) expect(action(name)).toBeNull();
+    for (const name of [approve, "修改章节", "暂停自动生成"]) expect(action(name)).toBeNull();
     expect(t.locks.held.size).toBe(1);
     expect(source()).toHaveValue(work);
     expect(t.writes).toEqual([]);
@@ -213,16 +219,16 @@ describe("#214 恢复版本时保留本页修改", () => {
       "OUTLINE"
     );
     await click("继续编辑");
-    await click("查看源码");
+    await click("显示格式标记");
     change(work);
     await click("查看版本历史");
-    await click("查看正文 " + sha);
+    await openVersionText(sha);
     return { t, app, server };
   }
   async function sameVersion() {
     const page = await openHistory(SHA);
-    await click("回退到此版本");
-    await screen.findByRole("dialog", { name: "确认回退版本" });
+    await click("恢复此版本");
+    await screen.findByRole("dialog", { name: "恢复到这个版本？" });
     fireEvent.click(screen.getByRole("checkbox", { name: "恢复后重新提交审核" }));
     fireEvent.change(screen.getByRole("textbox", { name: "恢复说明" }), {
       target: { value: "恢复渡口" }
@@ -239,7 +245,7 @@ describe("#214 恢复版本时保留本页修改", () => {
     });
     vi.useFakeTimers();
     try {
-      fireEvent.click(button("确认回退"));
+      fireEvent.click(button("确认恢复"));
       // 读回慢于自动保存的剩余时间。原编辑器不能抢占本轮读取或提前提交草稿。
       await act(() => vi.advanceTimersByTimeAsync(5_500));
       expect(server.server.draft).toHaveBeenCalledOnce();
@@ -251,7 +257,7 @@ describe("#214 恢复版本时保留本页修改", () => {
       });
       vi.useRealTimers();
     }
-    await screen.findByText(/草稿来源仍匹配当前正式版/u);
+    await screen.findByText(/草稿仍然对应当前正式版/u);
     expect(button("保存版本")).toBeEnabled();
     expect(app.client.getQueryState(qk.chapterDraft(CHAPTER))?.isInvalidated).toBe(false);
     expect(t.locks.claims).toHaveLength(1);
@@ -267,8 +273,8 @@ describe("#214 恢复版本时保留本页修改", () => {
     const { t, server } = await sameVersion();
     const read = server.server.draft;
     server.server.draft = () => writerFailure("system.dependency_unavailable", 503);
-    await click("确认回退");
-    await screen.findByRole("button", { name: "重新读取回退结果" });
+    await click("确认恢复");
+    await screen.findByRole("button", { name: "重新加载恢复结果" });
     expect(button("保存版本")).toBeDisabled();
     const pending = delayedRead<undefined>();
     server.server.draft = vi.fn(async () => {
@@ -276,10 +282,10 @@ describe("#214 恢复版本时保留本页修改", () => {
       return read();
     });
     try {
-      await click("重新读取回退结果");
+      await click("重新加载恢复结果");
       await waitFor(() => {
         expect(server.server.draft).toHaveBeenCalledOnce();
-        expect(screen.getByText(/本页依据已变化/u)).toBeVisible();
+        expect(screen.getByText(/章节已有变化，编辑已暂停/u)).toBeVisible();
       });
     } finally {
       await act(async () => {
@@ -287,7 +293,7 @@ describe("#214 恢复版本时保留本页修改", () => {
         await pending.promise;
       });
     }
-    await screen.findByText(/草稿来源仍匹配当前正式版/u);
+    await screen.findByText(/草稿仍然对应当前正式版/u);
     expect(button("保存版本")).toBeEnabled();
     expect(t.locks.claims).toHaveLength(1);
     expect(server.posts).toHaveLength(1);
@@ -298,27 +304,27 @@ describe("#214 恢复版本时保留本页修改", () => {
     async (mode) => {
       const { t, app, server } = await openHistory(BASE);
       if (mode === "无备份") denyBackup();
-      await click("回退到此版本");
+      await click("恢复此版本");
       if (mode === "无备份") {
         await screen.findByText(/请先回到编辑器/u);
-        expect(action("确认回退")).toBeNull();
+        expect(action("确认恢复")).toBeNull();
         expect(source()).toHaveValue(work);
         expect(t.locks.held.size).toBe(1);
       } else {
-        const dialog = await screen.findByRole("dialog", { name: "确认回退版本" });
+        const dialog = await screen.findByRole("dialog", { name: "恢复到这个版本？" });
         expect(dialog).toBeVisible();
         expect(button("保存版本")).toBeDisabled();
         expect(t.locks.claims).toHaveLength(1);
         const raw = localStorage.getItem(storageKey);
         expect(savedLocal()?.working?.content).toBe(work);
-        const submit = button("确认回退");
+        const submit = button("确认恢复");
         if (mode === "提交") {
           fireEvent.click(screen.getByRole("checkbox", { name: "恢复后重新提交审核" }));
           fireEvent.change(screen.getByRole("textbox", { name: "恢复说明" }), {
             target: { value: "恢复渡口" }
           });
-          await click("确认回退");
-          await screen.findByText(/回退已确认，已记录新版本/u);
+          await click("确认恢复");
+          await screen.findByText(/已恢复正文并保存为新版本/u);
           await waitFor(() => {
             expect(t.locks.held.size).toBe(0);
           });
@@ -334,7 +340,7 @@ describe("#214 恢复版本时保留本页修改", () => {
           await screen.findByText(/本章编辑权已中断/u);
           fireEvent.click(submit);
         } else {
-          await click("取消回退");
+          await click("取消恢复");
           await waitFor(() => {
             expect(button("保存版本")).toBeEnabled();
           });

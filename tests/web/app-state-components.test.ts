@@ -66,14 +66,14 @@ describe("AppState", () => {
       createElement(AppState, {
         model: {
           kind: "loading",
-          title: "正在读取章节",
+          title: "正在加载章节",
           description: "正在同步服务端状态，请稍候。",
           skeletonRows: 3
         }
       })
     );
 
-    expect(screen.getByRole("status")).toHaveTextContent("正在读取章节");
+    expect(screen.getByRole("status")).toHaveTextContent("正在加载章节");
     expect(view.container.querySelectorAll("[aria-busy='true'] span")).toHaveLength(3);
     expect(screen.queryAllByRole("button")).toHaveLength(0);
   });
@@ -104,12 +104,12 @@ describe("AppState", () => {
     expect(onCreate).toHaveBeenCalledTimes(1);
   });
 
-  it("error 展示常量文案、错误码与真实短编号", () => {
+  it("error 只显示作者能读的文案，真实短编号按需展开", () => {
     render(
       createElement(AppState, {
         model: {
           kind: "error",
-          title: "章节读取失败",
+          title: "未能打开章节",
           error: new ApiError({
             errorCode: "chapter.not_found",
             params: {},
@@ -124,7 +124,9 @@ describe("AppState", () => {
 
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent("章节不存在或已不可访问。");
-    expect(alert).toHaveTextContent("chapter.not_found");
+    expect(alert).not.toHaveTextContent("chapter.not_found");
+    expect(alert.querySelector("details")).not.toHaveAttribute("open");
+    expect(alert.querySelector("summary")).toHaveTextContent("查看问题编号");
     expect(alert).toHaveTextContent("018f0000…0191");
     expect(alert).toHaveTextContent("018f0000…0192");
     expect(screen.queryAllByRole("button")).toHaveLength(0);
@@ -148,7 +150,7 @@ describe("AppState", () => {
       createElement(AppState, {
         model: {
           kind: "not_found",
-          title: "找不到该项目",
+          title: "找不到这本书",
           description: "项目可能已删除或不可访问。",
           actions: []
         }
@@ -261,7 +263,7 @@ describe("AppState", () => {
     };
     const rawModel: AppErrorStateModel = {
       kind: "error",
-      title: "章节读取失败",
+      title: "未能打开章节",
       error: getterBackedError,
       actions: []
     };
@@ -270,14 +272,14 @@ describe("AppState", () => {
 
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent("章节不存在或已不可访问。");
-    expect(alert).not.toHaveTextContent("发生未预期错误");
+    expect(alert).not.toHaveTextContent("暂时无法完成操作，请稍后再试");
     expect(errorCodeReads).toBe(1);
   });
 
   it("页面状态 normalizer 对自己产生的快照幂等，公共 raw 入口仍拒绝伪造 presentation", () => {
     const normalized = normalizeAppStateModel({
       kind: "error",
-      title: "章节读取失败",
+      title: "未能打开章节",
       error: new ApiError({
         errorCode: "chapter.not_found",
         params: {},
@@ -313,7 +315,7 @@ describe("AppState", () => {
       })
     );
 
-    expect(screen.getByRole("alert")).toHaveTextContent("发生未预期错误");
+    expect(screen.getByRole("alert")).toHaveTextContent("暂时无法完成操作，请稍后再试");
     expect(screen.getByRole("alert")).not.toHaveTextContent("伪造的已验证文案");
   });
 });
@@ -351,7 +353,7 @@ describe("ConflictDialog", () => {
     description: "请比较服务端版本与当前本地快照。",
     serverSnapshot: {
       kind: "text",
-      label: "服务端版本",
+      label: "云端版本",
       content: "服务端第二版"
     },
     localSnapshot: {
@@ -367,10 +369,10 @@ describe("ConflictDialog", () => {
     const dialog = screen.getByRole("dialog");
     expect(dialog).toHaveTextContent("服务端第二版");
     expect(dialog).toHaveTextContent("本地尚未保存的内容");
-    expect(dialog).toHaveTextContent("当前为只读视图");
+    expect(dialog).toHaveTextContent("当前只能查看，无法修改");
     expect(screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual([
       "本地版本",
-      "服务端版本"
+      "云端版本"
     ]);
     expect(screen.getAllByRole("button")).toHaveLength(1);
     const dismissButton = screen.getByRole("button", { name: "关闭冲突对话框" });
@@ -391,7 +393,7 @@ describe("ConflictDialog", () => {
             {
               kind: "action",
               id: "load-server",
-              label: "加载服务端版本",
+              label: "打开最新版本",
               intent: "secondary",
               onSelect: onLoadServer
             }
@@ -401,7 +403,7 @@ describe("ConflictDialog", () => {
     );
 
     expect(screen.getAllByRole("button")).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开最新版本" }));
     expect(onLoadServer).toHaveBeenCalledTimes(1);
   });
 
@@ -419,7 +421,7 @@ describe("ConflictDialog", () => {
             {
               kind: "action",
               id: "load-server",
-              label: "加载服务端版本",
+              label: "打开最新版本",
               intent: "secondary",
               onSelect: onLoadServer
             }
@@ -434,7 +436,7 @@ describe("ConflictDialog", () => {
     expect(snapshots).toHaveLength(2);
     expect(snapshots[0]?.textContent).toHaveLength(draftSnapshot.length);
     expect(snapshots[1]?.textContent).toHaveLength(ruleSnapshot.length);
-    expect(screen.getByRole("button", { name: "加载服务端版本" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "打开最新版本" })).toBeEnabled();
   });
 
   it("用 native modal 打开，移动焦点，并在 Escape 关闭后恢复触发点", () => {
@@ -490,7 +492,7 @@ describe("ConflictDialog", () => {
     first.unmount();
 
     render(createElement(ConflictDialog, { model: malformedSnapshot as ConflictDialogModel }));
-    expect(screen.getByRole("dialog")).toHaveTextContent("无法安全读取冲突详情");
+    expect(screen.getByRole("dialog")).toHaveTextContent("暂时无法对比这两份内容");
     expect(screen.queryByRole("button", { name: "覆盖" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "关闭冲突对话框" })).toBeEnabled();
   });

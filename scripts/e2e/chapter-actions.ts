@@ -5,6 +5,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import type { Page, Locator, Request } from "playwright-core";
 import {
   ChapterGenerateRequestSchema,
@@ -23,7 +24,7 @@ import { captureWriter } from "./writer-capture.ts";
 type Traffic = ReturnType<typeof observe>;
 const editor = (page: Page) => page.getByRole("region", { name: "作者编辑", exact: true });
 const reviewer = (page: Page) => page.getByRole("region", { name: "章节审核" });
-const source = (page: Page) => editor(page).getByRole("textbox", { name: "Markdown 源码" });
+const source = (page: Page) => editor(page).getByRole("textbox", { name: "正文与格式标记" });
 const prepare = "准备审核决定";
 const submit = "提交决定 · 确认通过";
 
@@ -68,7 +69,7 @@ export async function expectReview(page: Page, fixture: ChapterFixture): Promise
   assert.equal(row.latest_review.reviewed_rule_revision, fixture.rule.revision);
   const panel = reviewer(page);
   await panel.getByText(/审核结论 · /u).waitFor();
-  const basis = panel.getByText("查看审核依据", { exact: true });
+  const basis = panel.getByText("查看审核版本和编号", { exact: true });
   const reportId = panel.getByText(row.latest_review.id, { exact: true });
   await reportId.waitFor({ state: "attached" });
   assert.equal(await reportId.isVisible(), false, "报告默认先呈现审核意见");
@@ -154,7 +155,7 @@ export async function publish(
   const start = traffic.writes.length;
   await edit(page);
   if (change !== undefined) {
-    await button(page, "查看源码").click();
+    await button(page, "显示格式标记").click();
     await source(page).fill(change);
   }
   await button(page, "保存版本").click();
@@ -163,15 +164,17 @@ export async function publish(
   const resubmit = change === undefined;
   await on.waitFor();
   assert.ok(before.git_ref && !(await dialog.innerText()).includes(before.git_ref));
-  const details = dialog.getByText("查看保存依据", { exact: true });
+  const details = dialog.getByText("查看本次保存的版本", { exact: true });
   await details.click();
-  assert.ok((await dialog.innerText()).includes(before.git_ref));
+  assert.ok(!(await dialog.innerText()).includes(before.git_ref));
+  assert.match(await dialog.innerText(), /章节第 \d+ 版 · 草稿第 \d+ 版 · 本章安排第 \d+ 版/u);
   await details.click();
   const remark = dialog.getByRole("textbox", { name: "版本备注（可选）" });
   assert.equal(await remark.isVisible(), false);
   const optional = dialog.getByText("填写版本备注（可选）", { exact: true });
   await optional.click();
-  assert.match(await remark.inputValue(), /^Manual edit at \d\d:\d\d$/u);
+  assert.equal(await remark.inputValue(), "");
+  assert.equal(await remark.getAttribute("placeholder"), "留空使用默认备注");
   await optional.click();
   assert.ok(await on.isEnabled());
   await on.setChecked(resubmit);
@@ -215,6 +218,16 @@ export async function publish(
   return after;
 }
 
+async function checkExport(page: Page, name: string, content: string): Promise<void> {
+  const [download] = await Promise.all([page.waitForEvent("download"), button(page, name).click()]);
+  try {
+    if (name === "导出差异") assert.equal(download.suggestedFilename(), "正文变化.txt");
+    assert.equal(await readFile(await download.path(), "utf8"), content);
+  } finally {
+    await download.delete();
+  }
+}
+
 export async function checkHistory(
   page: Page,
   first: ChapterResource,
@@ -231,9 +244,9 @@ export async function checkHistory(
   assert.doesNotMatch(await list.innerText(), /NM-Task-Id|NM-Content-SHA256|Manual edit at|[0-9a-f]{40}/u);
   await summary.click();
   const record = await row.innerText();
-  assert.ok(
-    record.includes(first.git_ref) && record.includes("NM-Task-Id") && record.includes("NM-Content-SHA256")
-  );
+  assert.ok(record.includes(first.git_ref) && record.includes("复制原始记录"));
+  assert.doesNotMatch(record, /NM-Task-Id|NM-Content-SHA256|Manual edit at|\[writer\]/u);
+  assert.equal(await row.getByRole("button", { name: /查看正文.*[a-f0-9]{40}/u }).count(), 0);
   await summary.click();
   await row.getByRole("button", { name: /查看正文/u }).click();
   const history = page.getByRole("region", { name: "历史正文" });
@@ -247,7 +260,16 @@ export async function checkHistory(
     const diff = page.getByRole("region", { name: "历史版本差异" });
     await diff.getByText("查看对比的版本编号", { exact: true }).click();
     assert.equal(await diff.locator("code").textContent(), first.git_ref + " → " + current.git_ref);
-    assert.match(await diff.locator("pre").innerText(), /钟声惊动了旅人/u);
+    const visible = await diff.locator("pre").textContent();
+    assert.ok(visible);
+    assert.match(visible, /钟声惊动了旅人/u);
+    assert.doesNotMatch(visible, /[0-9a-f]{40}|^@@ /mu);
+    await checkExport(page, "导出差异", visible);
+    await button(page, "查看原始差异").click();
+    const original = await diff.locator("pre").textContent();
+    assert.ok(original);
+    assert.ok(original.includes("--- " + first.git_ref) && original.includes("+++ " + current.git_ref));
+    await checkExport(page, "导出原始差异", first.git_ref + " → " + current.git_ref + "\n" + original);
   }
   await button(page, "收起版本历史").click();
   return first.git_ref === current.git_ref ? undefined : { base: first.git_ref, head: current.git_ref };
@@ -255,7 +277,7 @@ export async function checkHistory(
 
 async function stale(page: Page, fixture: ChapterFixture): Promise<ChapterResource> {
   await reviewer(page)
-    .getByText(/本次审核对应旧版本/u)
+    .getByText(/这份报告对应旧版/u)
     .waitFor();
   assert.equal(await button(page, prepare).count(), 0);
   const row = await fixture.read();
@@ -294,7 +316,11 @@ export async function approve(
   assert.equal(traffic.writes.length, count);
   const refresh = traffic.reads.length;
   await button(page, confirmation).click();
-  await page.getByText(/本次决定已确认/u).waitFor();
+  await page
+    .getByText(
+      /正式版已通过。|本章已退回修改。|本章已暂停自动生成，你仍可以自己写。|决定已提交。本章又有了变化/u
+    )
+    .waitFor();
   assert.equal(traffic.writes.length, count + 1);
   assert.ok(traffic.writes.at(-1)?.frame().page() === page, "决定必须由本次明确确认的页面发送");
   traffic.expectRead(page, refresh, "metadata");
@@ -314,10 +340,10 @@ export async function keepWorkingDraft(
 ): Promise<Page> {
   const text = "渡口又亮起一盏灯。𠮷\n";
   await edit(page);
-  await button(page, "查看源码").click();
+  await button(page, "显示格式标记").click();
   await source(page).fill(text);
   await editor(page)
-    .getByText(/草稿已保存到云端/u)
+    .getByText(/草稿已保存到作品/u)
     .waitFor();
   await button(page, "退出编辑").click();
   await button(page, "保留草稿稍后再编").click();
@@ -342,7 +368,7 @@ export async function keepWorkingDraft(
   await button(page, prepare).click();
   await button(page, "修改章节").click();
   await reviewer(page)
-    .getByText(/继续编辑前请核对变化/u)
+    .getByText(/工作稿会保留，继续编辑时可以查看变化/u)
     .waitFor();
   await button(other, prepare).click();
   await button(other, "接手并重新核对").waitFor();
@@ -374,10 +400,10 @@ export async function verifyAdoption(page: Page, fixture: ChapterFixture, traffi
   assert.equal(after.draft_base_git_ref, before.draft_base_git_ref);
   assert.equal(after.draft_revision, 5);
   assert.ok(after.draft_content_temp === before.draft_content_temp);
-  await button(page, "查看源码").click();
+  await button(page, "显示格式标记").click();
   await source(page).fill(before.draft_content_temp + "再写一句。");
   await editor(page)
-    .getByText(/草稿已保存到云端/u)
+    .getByText(/草稿已保存到作品/u)
     .waitFor();
   const next = DraftPatchRequestSchema.parse(payload(traffic.writes[sent + 1]));
   assert.equal(next.adopt_current_base, undefined);

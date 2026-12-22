@@ -15,7 +15,7 @@ import {
 } from "@narrative-maestro/shared";
 import { z } from "zod";
 
-import { defineEndpoint, requestJson, type OperationIdentity } from "../../api/client.ts";
+import { defineEndpoint, requestJson, type OperationIdentity, type RequestGuard } from "../../api/client.ts";
 import { validateCursorPageMeta } from "../../api/cursor-page.ts";
 import type { QueryOperationContext } from "../../api/query-options.ts";
 
@@ -128,7 +128,7 @@ export async function sendDirectorMessage(
   projectId: string,
   body: Readonly<DirectorMessageCreateRequest>,
   identity: OperationIdentity,
-  assertActive?: () => void
+  assertActive?: RequestGuard
 ): Promise<unknown> {
   const response = await requestJson(sendEndpoint, {
     input: { project_id: projectId, body },

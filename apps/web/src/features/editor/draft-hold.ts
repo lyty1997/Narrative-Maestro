@@ -120,7 +120,7 @@ export class DraftHold {
   }
 
   /** 仅清理已展示的工作稿。发布备份从当前磁盘原样保留，不用确认前的旧备份覆盖。 */
-  discard(receipt: Readonly<DraftDiscardResponse>, fresh: EditorSnapshot): boolean {
+  discard(receipt: Readonly<DraftDiscardResponse>, fresh: EditorSnapshot, undo = false): boolean {
     const local = this.seen.local;
     if (
       !local ||
@@ -128,6 +128,10 @@ export class DraftHold {
       !confirmsDiscard(this.seen, receipt) ||
       fresh.draft.has_unpublished_draft ||
       fresh.baseline.draft_revision !== receipt.draft_revision ||
+      (undo &&
+        (fresh.baseline.chapter_revision !== this.seen.baseline.chapter_revision ||
+          fresh.baseline.base_git_ref !== this.seen.baseline.base_git_ref ||
+          fresh.published !== this.seen.published)) ||
       !this.current(fresh) ||
       !this.exact()
     )

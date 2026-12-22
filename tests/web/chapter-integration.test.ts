@@ -46,7 +46,7 @@ describe("#162 编辑、审核与读回的组合", () => {
     seedLocal(null, true);
     await t.open();
     await click(saving ? entry : "继续编辑");
-    await click("查看源码");
+    await click("显示格式标记");
     change(text);
     const backup = savedLocal()?.backup;
     const history = localStorage.getItem(storageKey);
@@ -54,7 +54,7 @@ describe("#162 编辑、审核与读回的组合", () => {
     t.read.mockImplementationOnce(() => writerFailure("system.dependency_unavailable", 503));
     await click(saving ? "保存版本" : "丢弃");
     await click(saving ? "确认保存" : "确认丢弃");
-    await screen.findByText(/已收到成功回执/u);
+    await screen.findByText(/保存已完成，还需确认|丢弃已处理，还需确认/u);
     expect(savedLocal()?.backup).toEqual(backup);
     if (saving) expect(savedLocal()?.working?.content).toBe(text);
     else expect(localStorage.getItem(storageKey)).toBe(history);
@@ -65,7 +65,7 @@ describe("#162 编辑、审核与读回的组合", () => {
     missing("继续核对丢弃结果");
     await click("退出编辑");
     await click("继续编辑");
-    await click(saving ? "重新读取版本" : "重新读取草稿");
+    await click(saving ? "刷新版本" : "重新查看草稿");
     await waitFor(() => {
       expect(t.writes.map((w) => w.path)).toEqual(after);
       expect(t.locks.held.size).toBe(0);
@@ -80,7 +80,7 @@ describe("#162 编辑、审核与读回的组合", () => {
     t.f.fast = true;
     await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     change(text);
     await click("保存版本");
     await screen.findByRole("button", { name: "确认保存" });
@@ -95,7 +95,7 @@ describe("#162 编辑、审核与读回的组合", () => {
     await click("确认保存");
     await waitFor(() => {
       expect(t.writes.map((w) => w.path)).toEqual([draft]);
-      expect(screen.getByText(/未完成保存版本/u)).toBeVisible();
+      expect(screen.getByText(/未能保存正式版/u)).toBeVisible();
     });
     expect(savedLocal()?.working?.content).toBe(text);
     expect(source()).toHaveValue(text);
@@ -118,7 +118,7 @@ describe("#162 编辑、审核与读回的组合", () => {
     const t = editorFixture();
     await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     change(text);
     await click("准备审核决定");
     await click("确认通过");
@@ -155,11 +155,11 @@ function savedWork(changes: Partial<WorkingCopy> = {}, previous = false): string
 describe("#162 退出编辑后决定的依据", () => {
   const prepare = "准备审核决定";
   const accept = "通过并保留草稿";
-  const forbidden = /工作稿尚未确认得到保全/u;
+  const forbidden = /还不确定最新的修改有没有备份/u;
   it.each([
     ["APPROVED", "确认通过", accept],
     ["REVISING", "修改章节", "提交决定 · 修改章节"],
-    ["BLOCKED", "阻塞并修复上游", "提交决定 · 阻塞并修复上游"]
+    ["BLOCKED", "暂停自动生成", "提交决定 · 暂停自动生成"]
   ] as const)("本机与云端一致，重进工作台可选 %s，保留两层原件", async (status, label, submit) => {
     const t = editorFixture(draftSamples.known);
     const raw = savedWork();
@@ -170,9 +170,11 @@ describe("#162 退出编辑后决定的依据", () => {
     expect(t.writes).toEqual([]);
     await click(prepare);
     await click(label);
-    if (status !== "APPROVED") await screen.findByText(/继续编辑前请核对变化/u);
+    if (status !== "APPROVED") await screen.findByText(/工作稿会保留，继续编辑时可以查看变化/u);
     await click(submit);
-    await screen.findByText(/本次决定已确认/u);
+    await screen.findByText(
+      /正式版已通过。|本章已退回修改。|本章已暂停自动生成，你仍可以自己写。|决定已提交。本章又有了变化/u
+    );
     expect(t.writes).toMatchObject([
       { path: decide, data: { decision: status, review_report_id: EVENT, chapter_revision: 7 } }
     ]);
@@ -208,7 +210,7 @@ describe("#162 退出编辑后决定的依据", () => {
       missing("确认通过");
       expect(screen.getByText(forbidden)).toBeVisible();
     });
-    for (const name of ["确认通过", "修改章节", "阻塞并修复上游"]) missing(name);
+    for (const name of ["确认通过", "修改章节", "暂停自动生成"]) missing(name);
     expect(t.locks.held.size).toBe(0);
     expect(key).not.toHaveBeenCalled();
     expect(t.writes).toHaveLength(0);
@@ -254,7 +256,9 @@ describe("#162 退出编辑后决定的依据", () => {
     await click("确认通过");
     missing("提交决定 · 确认通过");
     await click(accept);
-    await screen.findByText(/本次决定已确认/u);
+    await screen.findByText(
+      /正式版已通过。|本章已退回修改。|本章已暂停自动生成，你仍可以自己写。|决定已提交。本章又有了变化/u
+    );
     expect(t.writes.map((w) => w.path)).toEqual([decide]);
     expect(localStorage.getItem(storageKey)).toBe(raw);
     expect(t.f.draft).toEqual(draftSamples.empty);
@@ -282,7 +286,7 @@ describe("#162 退出编辑后决定的依据", () => {
     });
     expect(key).toHaveBeenCalledExactlyOnceWith("chapter.review.decision.create");
     expect(localStorage.getItem(storageKey)).toBe(raw);
-    await screen.findByText(/本次依据或编辑权已变化/u);
+    await screen.findByText(/本章内容或编辑权限已变化/u);
     missing("继续确认");
   });
 
@@ -296,7 +300,7 @@ describe("#162 退出编辑后决定的依据", () => {
     const stale = button(accept);
     const raw = savedWork({ generation: TASK });
     fireEvent.click(stale);
-    await screen.findByText(/本次依据或编辑权已变化/u);
+    await screen.findByText(/本章内容或编辑权限已变化/u);
     expect(t.writes).toHaveLength(0);
     expect(key).not.toHaveBeenCalled();
     expect(localStorage.getItem(storageKey)).toBe(raw);

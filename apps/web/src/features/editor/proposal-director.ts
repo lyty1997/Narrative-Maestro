@@ -4,22 +4,21 @@
  * 文件摘要：复用本书主会话，按原章配对委托与回复，查看建议不重复发起写作。
  */
 
+import type { ChapterWorkspace, DirectorMessageResource, TextRange } from "@narrative-maestro/shared";
+import { useMemo } from "react";
 import {
-  createUuidV7,
-  DirectorMessageCreateResponseSchema,
-  type ChapterWorkspace,
-  type DirectorMessageResource,
-  type TextRange
-} from "@narrative-maestro/shared";
-import { createIdempotencyKey } from "../../api/idempotency.ts";
-import { equalOperationJson, waitForWriteOperation } from "../../api/operation-utils.ts";
-import { withQueryReadTimeout } from "../../api/query-cache.ts";
-import type { ChapterRoute } from "../chapters/use-chapter-detail.ts";
+  canSendDirectorTurn,
+  canStartExplicitDirectorTurn,
+  hasUnownedPendingDirectorMessage,
+  visibleDirectorTurns
+} from "../director/chat-model.ts";
+import { DirectorMessageIndex } from "../director/message-index.ts";
 import {
-  DIRECTOR_HISTORY_PAGE_SIZE,
-  fetchDirectorMessagesPage,
-  sendDirectorMessage
-} from "../director/api.ts";
+  useProjectTurn,
+  useSessionDirectorDraft,
+  useSettleDirectorInput
+} from "../director/use-project-turn.ts";
+import { useDirectorHistory } from "../director/use-director-history.ts";
 import type { EditorSnapshot } from "./startup.ts";
 
 export const requests = {
@@ -31,62 +30,64 @@ export const requests = {
 export type RequestAction = keyof typeof requests;
 
 export function chapterTurns(rows: readonly DirectorMessageResource[], chapterId: string) {
-  const user = new Map(
-    rows
-      .filter((m) => m.role === "user" && m.workspace?.chapter_id.toLowerCase() === chapterId)
-      .map((m) => [m.id, m])
-  );
-  return rows.flatMap((m) => {
-    if (m.role !== "director") return [];
-    const question = user.get(m.reply_to_message_id);
-    return question?.task_id === m.task_id && question.sequence < m.sequence ? [{ question, reply: m }] : [];
+  const index = new DirectorMessageIndex(rows);
+  return index.messages.flatMap((question) => {
+    if (question.role !== "user" || question.workspace?.chapter_id.toLowerCase() !== chapterId) return [];
+    return [{ question, reply: index.replyToUser(question.id) }];
   });
 }
 
-export async function readTurns({ projectId }: ChapterRoute, owner: AbortSignal, cursor?: string) {
-  return withQueryReadTimeout(owner, (signal) =>
-    fetchDirectorMessagesPage(
-      { project_id: projectId, limit: DIRECTOR_HISTORY_PAGE_SIZE, ...(cursor ? { cursor } : {}) },
-      { signal, traceId: createUuidV7() },
-      undefined,
-      false,
-      true
-    )
-  );
-}
-
-export async function askDirector(
+export function chapterWorkspace(
   snapshot: EditorSnapshot,
   action: RequestAction,
-  question: string,
-  selection: TextRange | undefined,
-  owner: AbortSignal,
-  guard: () => void
-) {
-  const workspace: ChapterWorkspace = {
+  selection: TextRange | null
+): ChapterWorkspace {
+  return {
     ...snapshot.baseline,
     kind: "chapter",
     chapter_id: snapshot.scope.chapterId,
     action,
     ...(selection ? { selection, scope: "selection" } : { scope: "chapter" })
   };
-  const client_message_id = createUuidV7();
-  const content = question.trim() || requests[action];
-  const body = { client_message_id, workspace, content, response_mode: "sync" as const };
-  const traceId = createUuidV7(),
-    idempotencyKey = createIdempotencyKey("director.message.create");
-  const raw = await waitForWriteOperation(
-    (signal, active) =>
-      sendDirectorMessage(snapshot.scope.projectId, body, { traceId, idempotencyKey, signal }, active),
-    owner,
-    guard
+}
+
+export function useChapterDirector({ projectId, chapterId }: EditorSnapshot["scope"]) {
+  const { controller, snapshot } = useProjectTurn(projectId);
+  const { value, update } = useSessionDirectorDraft(projectId, chapterId);
+  useSettleDirectorInput(snapshot, value, update, chapterId);
+  const history = useDirectorHistory(projectId, snapshot, "workspace");
+  const turns = useMemo(
+    () => chapterTurns(history.history?.messages ?? [], chapterId),
+    [history.history, chapterId]
   );
-  const { user_message, assistant_message } = DirectorMessageCreateResponseSchema.parse(raw);
-  if (
-    user_message.id !== client_message_id ||
-    user_message.content !== content ||
-    !equalOperationJson(user_message.workspace, workspace)
-  )
-    throw new Error("回信不属于这次请求");
-  return [assistant_message, user_message];
+  const local = visibleDirectorTurns(snapshot).filter(
+    ({ turn }) => turn.intent.body.workspace?.chapter_id === chapterId
+  );
+  const pending = hasUnownedPendingDirectorMessage(history.history, snapshot);
+  const explicitId = canStartExplicitDirectorTurn(snapshot)
+    ? snapshot.turn?.intent.body.client_message_id
+    : pending && canSendDirectorTurn(snapshot)
+      ? history.history?.messages.findLast((m) => m.role === "user")?.id
+      : undefined;
+  return {
+    controller,
+    snapshot,
+    history,
+    turns,
+    local,
+    ordinary: !pending && canSendDirectorTurn(snapshot),
+    // 仅本次待确认的提问可以复用一次“另开一轮”的明确选择。
+    explicitId,
+    content: value?.value ?? "",
+    write: (content: string) => {
+      update((previous) => ({ value: content, submitted: previous?.submitted ?? null }));
+    },
+    submitted: (key: NonNullable<typeof snapshot.turn>["intent"]["key"]) => {
+      update((previous) => {
+        const content = value?.value ?? "";
+        const actual = previous ?? { value: "", submitted: null };
+        return actual.value === content ? { ...actual, submitted: { key, original: content } } : actual;
+      });
+    }
+  };
 }

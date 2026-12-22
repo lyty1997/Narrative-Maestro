@@ -20,7 +20,7 @@ const titles = {
 } as const;
 
 const progressText = {
-  loading: "正在读取审核状态…",
+  loading: "正在查看审核进度…",
   active: "本页会自动更新审核状态。",
   error: "暂时无法更新审核状态，本页会继续尝试。",
   hidden: "页面已隐藏，自动刷新已暂停。",
@@ -46,7 +46,7 @@ export function AutoReviewPanel(slot: ChapterDetailSlotProps): React.ReactElemen
   if (state.kind === "legacy_unresolved")
     return (
       <p className={styles["notice"]} role="status">
-        历史审核依据缺失，需后续人工处理。
+        这份旧审核缺少版本记录，暂时无法确认审核进度。
       </p>
     );
   if (!("requestId" in state))
@@ -84,26 +84,26 @@ export function AutoReviewPanel(slot: ChapterDetailSlotProps): React.ReactElemen
       ) : progress ? (
         <p className={styles["note"]}>
           {progress.phase === "refresh_paused" && progress.error !== undefined
-            ? "本次刷新未成功，仍显示上次读取的状态。"
+            ? "刷新失败，当前显示的是上次的审核进度。"
             : progressText[progress.phase]}
         </p>
       ) : null}
-      <dl className={styles["facts"]}>
-        <div>
-          <dt>来源</dt>
-          <dd>{state.sourceLabel}</dd>
-        </div>
-        <div>
-          <dt>请求编号</dt>
-          <dd>{shortenErrorReference(state.requestId)}</dd>
-        </div>
-        {"taskId" in state ? (
+      <p className={styles["note"]}>{state.sourceLabel}后发起的审核</p>
+      <details>
+        <summary>查看审核编号</summary>
+        <dl className={styles["facts"]}>
           <div>
-            <dt>任务编号</dt>
-            <dd>{shortenErrorReference(state.taskId)}</dd>
+            <dt>请求编号</dt>
+            <dd>{shortenErrorReference(state.requestId)}</dd>
           </div>
-        ) : null}
-      </dl>
+          {"taskId" in state ? (
+            <div>
+              <dt>任务编号</dt>
+              <dd>{shortenErrorReference(state.taskId)}</dd>
+            </div>
+          ) : null}
+        </dl>
+      </details>
     </div>
   );
 }

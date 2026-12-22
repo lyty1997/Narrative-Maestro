@@ -78,7 +78,7 @@ describe("#207 D7 草稿共享校验", () => {
     for (const extra of ["𠮷", content]) {
       const original = content + extra;
       expect(DraftPatchRequestSchema.shape.draft_content_temp.safeParse(original).success).toBe(false);
-      expect(checkDraftText(original)).toMatch(/500,000/u);
+      expect(checkDraftText(original)).toMatch(/50 万个字符/u);
       expect(openMarkdown(original)).toMatchObject({ kind: "read-only", source: original });
     }
   });

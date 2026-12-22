@@ -81,7 +81,7 @@ function ChapterCard({ chapter }: Readonly<{ chapter: ChapterListItem }>): React
         <span className={styles["details"]}>
           {chapter.draft_substate === null ? null : <span>{draft.label}</span>}
           <span>{chapter.git_ref === null ? "暂无版本" : "已有版本"}</span>
-          {chapter.has_unpublished_draft ? <span>有未发布草稿</span> : null}
+          {chapter.has_unpublished_draft ? <span>有工作稿</span> : null}
         </span>
         {chapter.draft_updated_at === null ? null : (
           <span className={styles["draftTime"]}>
@@ -103,8 +103,8 @@ function ChapterList({
       <AppState
         model={{
           kind: "loading",
-          title: "正在读取章节",
-          description: "正在加载当前项目的章节列表。",
+          title: "正在加载章节",
+          description: "正在加载这本书的章节。",
           skeletonRows: 3
         }}
       />
@@ -120,7 +120,7 @@ function ChapterList({
             {
               kind: "action",
               id: "retry-chapters",
-              label: "重新读取",
+              label: "刷新",
               intent: "primary",
               onSelect: () => {
                 observe(query.refetch());
@@ -171,7 +171,7 @@ function ChapterList({
               {
                 kind: "action",
                 id: "retry-chapter-continuation",
-                label: query.isFetchNextPageError ? "重试加载更多" : "重新读取",
+                label: query.isFetchNextPageError ? "重试加载更多" : "刷新",
                 intent: "secondary",
                 onSelect: () => {
                   observe(query.isFetchNextPageError ? query.loadMore() : query.refetch());
@@ -288,14 +288,14 @@ function AvailableProjectChapters({
           tabIndex={-1}
         >
           <h2 id="chapter-create-title">创建章节</h2>
-          <p className={styles["hint"]}>先填章节号和标题。写过本章安排时，请用相同的章节号。</p>
+          <p className={styles["hint"]}>输入章号和标题。如果写过本章安排，可在下方选择。</p>
           {destination !== null ? (
             <div className={styles["confirmed"]} role="status">
               <p>章节已创建，正在进入详情。</p>
               <Link href={destination}>进入已创建章节</Link>
             </div>
           ) : owner === null ? (
-            <p>正在准备创建表单…</p>
+            <p>正在准备新章节…</p>
           ) : (
             <ChapterCreateFormView controller={owner} />
           )}
@@ -324,8 +324,8 @@ function ProjectChapterIndex({ projectId }: Readonly<{ projectId: string }>): Re
     return (
       <AppStateFrame
         eyebrow="未找到内容"
-        title="找不到该项目"
-        description="项目可能已删除，或不属于当前工作区。"
+        title="找不到这本书"
+        description="这本书可能已删除，或不在当前账号下。"
         role="status"
         tone="neutral"
         actions={[]}

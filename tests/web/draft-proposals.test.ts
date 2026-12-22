@@ -14,8 +14,14 @@ import { it, expect, vi } from "vitest";
 import { AdoptionHistory } from "../../apps/web/src/features/editor/adoption-history.tsx";
 import { adoptedDraft } from "../../apps/web/src/features/cli/history-api.ts";
 import { readLatest, readCandidate } from "../../apps/web/src/features/editor/proposal-api.ts";
-import { createUuidV7 as uuid, ChapterWorkbenchSchema, SavedMaterialSchema } from "@narrative-maestro/shared";
 import {
+  createUuidV7 as uuid,
+  ChapterWorkbenchSchema,
+  SavedMaterialSchema,
+  WritingResourceSchema
+} from "@narrative-maestro/shared";
+import {
+  asCandidate,
   canUndo,
   readOriginal,
   compareCandidate,
@@ -200,6 +206,79 @@ it("校验同一原件身份与采纳依据，防止混用其它历史条目、�
   ).toBe("采纳之前。");
 });
 
+it.each(["continue", "auto"] as const)("选段取材的 %s 续写只向章末插入，保留原选段和换行", async (action) => {
+  const f = new DraftFixture();
+  try {
+    const text = "门🔑后\r\n";
+    await f.open({ ...d.known, draft_content_temp: text });
+    const selection = { start: 1, end: 2 };
+    const chapter_id = partition.chapterId;
+    const candidate = asCandidate(
+      WritingResourceSchema.parse({
+        writing_id: uuid(),
+        chapter_id,
+        action: "continue",
+        basis: {
+          workspace: {
+            kind: "chapter",
+            chapter_id,
+            action,
+            scope: "selection",
+            selection,
+            ...f.state.snapshot.baseline
+          },
+          stage: "OUTLINE",
+          current_version_id: uuid(),
+          has_draft: true,
+          story_order_revision: null,
+          plan: null,
+          outlines: [],
+          previous: [],
+          report_id: null
+        },
+        status: "ready",
+        usage_mode: "apply",
+        text: "雪🦊影"
+      })
+    );
+    if (!candidate) throw new Error("缺少续写候选");
+    const end = { start: 5, end: 5 };
+    expect(compareCandidate(f.state, candidate, selection, end)).toMatchObject({
+      action: "insert",
+      target: end,
+      content: text + "🦊"
+    });
+    expect(compareCandidate(f.state, candidate, selection, selection)).toBeNull();
+    expect(compareCandidate(f.state, candidate, selection, { start: 1, end: 1 })).toBeNull();
+    const accept = vi.fn();
+    const view = render(
+      createElement(ProposalPreview, {
+        candidate,
+        state: f.state,
+        enabled: true,
+        current: () => true,
+        dismiss: vi.fn(),
+        accept
+      })
+    );
+    try {
+      fireEvent.click(view.getByRole("button", { name: "对比原稿" }));
+      fireEvent.click(view.getByRole("button", { name: "采用到工作稿" }));
+      expect(accept).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "insert",
+          target: end,
+          content: text + "雪🦊影"
+        })
+      );
+    } finally {
+      view.unmount();
+    }
+  } finally {
+    f.close();
+  }
+});
+
 it("只按委托时的原区间替换。异章、过期、仅可对比、续写不在末尾均不可用", async () => {
   const f = new DraftFixture();
   try {
@@ -289,7 +368,7 @@ it("关闭本机协作后仍能找回原稿且不向站内或外部请求建议�
       createElement(AdoptionHistory, { state: f.state, owner: sync.signal, enabled: true, undo })
     );
     try {
-      await view.findByText(/本机协作关闭/u);
+      await view.findByText(/重新开启外部助手/u);
       expect(readCandidate).not.toHaveBeenCalled();
       expect(adoptedDraft).not.toHaveBeenCalled();
       expect(view.queryByText("当时选用的建议")).toBeNull();

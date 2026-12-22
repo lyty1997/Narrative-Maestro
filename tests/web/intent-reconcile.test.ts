@@ -11,10 +11,9 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { delayedRead } from "../helpers/browser-chapter-locks.ts";
-import { pageReply } from "../helpers/chapter-workspace.ts";
 import { editorAuth, setupEditorRoute, click, button, source, change } from "../helpers/editor-session.ts";
-import { PROJECT, OTHER, EVENT, TASK, writerRule } from "../helpers/writer-fixture.ts";
-import { writerFailure, writerJson } from "../helpers/writer-stream.ts";
+import { PROJECT, OTHER, EVENT, TASK, CHAPTER, writerRule } from "../helpers/writer-fixture.ts";
+import { planReply, writerFailure, writerJson } from "../helpers/writer-stream.ts";
 import {
   intentFixture,
   localText,
@@ -43,12 +42,12 @@ const unresolved = "重新核对意图";
 const retry = "核对后再次保存意图";
 
 describe("#188 冻结意图与手工重做", () => {
-  it.each(["409", "未知后服务端已变"] as const)("%s 只允许从冲突证据加载服务端版本", async (why) => {
+  it.each(["409", "未知后服务端已变"] as const)("%s 只允许从冲突证据打开最新版本", async (why) => {
     const t = intentFixture();
     const app = await t.start();
     const key = qk.rules(PROJECT);
     app.client.setQueryData(key, { pages: [], pageParams: [] });
-    await click("查看源码");
+    await click("显示格式标记");
     change("保留本页正文。");
     const copy = vi.fn(() => Promise.resolve());
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } });
@@ -83,7 +82,7 @@ describe("#188 冻结意图与手工重做", () => {
       expect(t.patches).toHaveLength(1);
       expect(button(saveIntent)).toBeDisabled();
       expect(button("保存版本")).toBeEnabled();
-      expect(panel().getByText(/当前规则第 8 版/u)).toBeVisible();
+      expect(panel().getByText(/当前安排第 8 版/u)).toBeVisible();
       fill(summary(), localText);
       await click(saveIntent);
       await panel().findByText(updated);
@@ -112,7 +111,7 @@ describe("#188 冻结意图与手工重做", () => {
         throw new Error("网络错误");
       });
       await click(saveIntent);
-      await panel().findByText(/已停止保存/u);
+      await panel().findByText(/保存已暂停/u);
       retained();
       expect(summary()).toBeDisabled();
       expect(t.patches).toHaveLength(1);
@@ -164,7 +163,7 @@ describe("#188 冻结意图与手工重做", () => {
     fill(summary(), localText);
     t.patch.mockRejectedValueOnce(new Error("未收到响应"));
     await click(saveIntent);
-    const previous = await panel().findByRole("region", { name: "服务端意图对账" });
+    const previous = await panel().findByRole("region", { name: "已保存的创作意图" });
     expect(previous).toHaveTextContent(alternate);
     expect(previous).not.toHaveTextContent(localText);
     retained();
@@ -174,7 +173,7 @@ describe("#188 冻结意图与手工重做", () => {
     await panel().findByText(updated);
     expect(t.patches).toHaveLength(2);
     expect(t.patches[1]?.body).toEqual(t.patches[0]?.body);
-    expect(panel().queryByRole("region", { name: "服务端意图对账" })).toBeNull();
+    expect(panel().queryByRole("region", { name: "已保存的创作意图" })).toBeNull();
   });
 
   it("实际已提交但未收到回执，以推进后的完整权威规则结束对账", async () => {
@@ -192,7 +191,7 @@ describe("#188 冻结意图与手工重做", () => {
     expect(app.client.getQueryState(key)?.isInvalidated).toBe(true);
     expect(button("保存版本")).toBeEnabled();
     expect(summary()).toHaveValue(localText);
-    expect(panel().getByText(/当前规则第 8 版/u)).toBeVisible();
+    expect(panel().getByText(/当前安排第 8 版/u)).toBeVisible();
   });
   it.each(["对账未达", "提交后读回失败"] as const)("%s 时只允许明确补读，保留本机输入", async (why) => {
     const t = intentFixture();
@@ -205,11 +204,11 @@ describe("#188 冻结意图与手工重做", () => {
     });
     await click(saveIntent);
     if (why === "对账未达") await screen.findByRole("button", { name: unresolved });
-    else await panel().findByText(/保存已获确认/u);
+    else await panel().findByText(/意图已保存/u);
     retained();
     expect(screen.queryByRole("button", { name: retry })).toBeNull();
-    t.rules.mockImplementation(() => pageReply([t.f.rule]));
-    await click(why === "对账未达" ? unresolved : "重新读取规则");
+    t.rules.mockImplementation(() => planReply(t.f.rule));
+    await click(why === "对账未达" ? unresolved : "刷新本章安排");
     await panel().findByText(updated);
     expect(button("保存版本")).toBeEnabled();
     expect(t.patches).toHaveLength(1);
@@ -220,17 +219,17 @@ describe("#188 冻结意图与手工重做", () => {
       const t = intentFixture();
       await t.start();
       t.rules.mockImplementationOnce(() => {
-        if (why === "过期版") return pageReply([writerRule({ hook_design: hook })]);
+        if (why === "过期版") return planReply(writerRule({ hook_design: hook }));
         const [actual] = AuthorIntentListSchema.parse(t.f.rule?.hook_design["author_intents"]);
         if (!actual) throw Error("缺少保存后的意图");
         const divergent = why === "同版异文" ? { ...actual, summary: alternate } : { ...actual, id: EVENT };
-        return pageReply([{ ...t.f.rule, hook_design: { ...hook, author_intents: [divergent] } }]);
+        return planReply({ ...t.f.rule, hook_design: { ...hook, author_intents: [divergent] } });
       });
       await click(saveIntent);
-      await panel().findByText(/尚未核实规则列表/u);
+      await panel().findByText(/重新打开本章安排即可查看/u);
       retained();
       expect(summary()).toBeDisabled();
-      await click("重新读取规则");
+      await click("刷新本章安排");
       await panel().findByText(updated);
       expect(button("保存版本")).toBeEnabled();
       expect(t.patches).toHaveLength(1);
@@ -240,11 +239,11 @@ describe("#188 冻结意图与手工重做", () => {
     const t = intentFixture();
     await t.start();
     t.f.rule = ruleWith(alternate);
-    await click("重新读取规则");
+    await click("刷新本章安排");
     await panel().findByText(/仍保留第 7 版/u);
     retained();
     expect(button(saveIntent)).toBeDisabled();
-    await click("放弃本地修改并加载当前规则");
+    await click("放弃我的修改，打开最新安排");
     expect(summary()).toHaveValue(alternate);
     expect(t.patches).toHaveLength(0);
     expect(button("保存版本")).toBeEnabled();
@@ -266,8 +265,8 @@ describe("#188 冻结意图与手工重做", () => {
     expect(outline()).toHaveValue(TASK);
     if (why === "关联已删除") {
       t.outlineRead.mockImplementation(() => writerJson({ project_id: PROJECT, nodes: [] }));
-      await click("重新读取大纲");
-      await panel().findByText(/不在本项目当前大纲中/u);
+      await click("刷新大纲");
+      await panel().findByText(/找不到原来关联的大纲段落/u);
       expect(button(saveIntent)).toBeDisabled();
       fill(outline(), "");
     } else fill(summary(), "修改后");
@@ -290,7 +289,7 @@ describe("#188 规则与大纲的在途交接", () => {
     await act(async () => {
       await app.client.invalidateQueries({ queryKey: qk.outlineTree(PROJECT) });
     });
-    await panel().findByText(/不在本项目当前大纲中/u);
+    await panel().findByText(/找不到原来关联的大纲段落/u);
     expect(button(retry)).toBeDisabled();
     fireEvent.click(button(retry));
     expect(screen.getByRole("button", { name: unresolved })).toBeEnabled();
@@ -300,7 +299,7 @@ describe("#188 规则与大纲的在途交接", () => {
   it("正文同步刷新章节时，正在填写的意图可续写，仍不能发出规则保存", async () => {
     const t = intentFixture();
     await t.start();
-    await click("查看源码");
+    await click("显示格式标记");
     const content = "请在本页核对正文。";
     const original = t.metadata.getMockImplementation();
     if (!original) throw Error("缺少原元数据读取");
@@ -344,7 +343,7 @@ describe("#188 规则与大纲的在途交接", () => {
     async (which) => {
       const t = intentFixture();
       await t.open();
-      await click("查看源码");
+      await click("显示格式标记");
       const content = "正文首段。";
       const both = content + "作者没有停笔。";
       const original = t[which].getMockImplementation();
@@ -395,7 +394,7 @@ describe("#188 规则与大纲的在途交接", () => {
     await waitFor(() => {
       expect(button("保存版本")).toBeEnabled();
     });
-    expect(t.patches[0]?.body).toEqual({ revision: 7 });
+    expect(t.patches[0]?.body).toEqual({ chapter_id: CHAPTER, revision: 7 });
     expect(panel().queryByText(updated)).toBeNull();
     expect(panel().getByText(/意图未变化/u)).toBeVisible();
     expect(summary()).toHaveValue("一致的意图。");

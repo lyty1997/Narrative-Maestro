@@ -37,7 +37,7 @@ describe("#214 码点上限和原文读取", () => {
     const raw = seedLocal(null, true, true);
     await t.open();
     await click("准备审核决定");
-    await screen.findByText(/工作稿尚未确认/u);
+    await screen.findByText(/还不确定最新的修改有没有备份/u);
     expect(action("确认通过")).toBeNull();
     const claims = t.locks.claims.length;
     await click(cloud ? "对比当前版本" : "查看只读原文");
@@ -50,7 +50,7 @@ describe("#214 码点上限和原文读取", () => {
     expect(document.body).not.toHaveTextContent(backup.content);
     await click("允许检查本机副本");
     await shell().findByRole("region", { name });
-    expect(shell().getByText(/已核对本机副本/u)).toBeVisible();
+    expect(shell().getByText(/本机副本已检查/u)).toBeVisible();
     expect(t.locks.held.size).toBe(0);
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(action("保存版本")).toBeNull();
@@ -58,7 +58,9 @@ describe("#214 码点上限和原文读取", () => {
     await click("准备审核决定");
     await click("确认通过");
     await click(cloud ? "通过并保留草稿" : "提交决定 · 确认通过");
-    await screen.findByText(/本次决定已确认/u);
+    await screen.findByText(
+      /正式版已通过。|本章已退回修改。|本章已暂停自动生成，你仍可以自己写。|决定已提交。本章又有了变化/u
+    );
     expect(t.writes.map((r) => r.path)).toEqual([decide]);
     expect(localStorage.getItem(storageKey)).toBe(raw);
     expect(t.locks.held.size).toBe(0);
@@ -73,7 +75,7 @@ describe("#214 码点上限和原文读取", () => {
       t.locks.state.busy = mode === "锁忙";
       await click("核对本机副本");
       if (mode === "锁忙") {
-        await screen.findByText(/本章正在其他页面编辑/u);
+        await screen.findByText(/本章已在另一页打开/u);
         expect(action("接手编辑")).toBeNull();
         expect(action("允许检查本机副本")).toBeNull();
         t.locks.state.busy = false;
@@ -88,7 +90,7 @@ describe("#214 码点上限和原文读取", () => {
         expect(t.locks.held.size).toBe(0);
       });
       await click("准备审核决定");
-      await screen.findByText(/工作稿尚未确认/u);
+      await screen.findByText(/还不确定最新的修改有没有备份/u);
       expect(action("确认通过")).toBeNull();
       expect(screen.queryByRole("textbox")).toBeNull();
       expect(localStorage.getItem(storageKey)).toBe(raw);
@@ -114,11 +116,11 @@ describe("#214 码点上限和原文读取", () => {
     await t.open();
     await click(entry);
     await screen.findByRole("button", { name: "保存版本" });
-    if (action("查看源码")) await click("查看源码");
+    if (action("显示格式标记")) await click("显示格式标记");
     expect((source() as HTMLTextAreaElement).value === exact).toBe(true);
     expect(button("保存版本")).toBeEnabled();
     change(excess);
-    expect(shell().getByRole("alert")).toHaveTextContent("500,000");
+    expect(shell().getByRole("alert")).toHaveTextContent("50 万个字符");
     expect((source() as HTMLTextAreaElement).value === exact).toBe(true);
     const next = "城" + exact.slice(1);
     change(next);
@@ -131,7 +133,7 @@ describe("#214 码点上限和原文读取", () => {
     const t = editorFixture(cloud ? d.known : d.absent, { content_markdown: excess });
     const app = await t.open();
     await screen.findByRole("button", { name: "准备审核决定" });
-    expect(shell().getByText(/500,000/u)).toBeVisible();
+    expect(shell().getByText(/50 万个字符/u)).toBeVisible();
     expect(action(entry)).toBeNull();
     if (cloud) {
       expect(button("继续编辑")).toBeDisabled();
@@ -144,7 +146,8 @@ describe("#214 码点上限和原文读取", () => {
     fireEvent.keyDown(panel, { key: "Enter", ctrlKey: true });
     fireEvent.paste(panel, { clipboardData: { getData: () => "绕过长度" } });
     expect(screen.queryByRole("textbox")).toBeNull();
-    for (const name of ["查看源码", "保存版本", "切换到富文本", "确认保存"]) expect(action(name)).toBeNull();
+    for (const name of ["显示格式标记", "保存版本", "返回排版视图", "确认保存"])
+      expect(action(name)).toBeNull();
     expect(t.writes).toHaveLength(0);
     expect(t.locks.held.size).toBe(0);
     expect(app.requests.some((r) => r.path.includes("diff"))).toBe(false);
@@ -152,7 +155,9 @@ describe("#214 码点上限和原文读取", () => {
     await click("确认通过");
     expect(t.writes).toHaveLength(0);
     await click(cloud ? "通过并保留草稿" : "提交决定 · 确认通过");
-    await screen.findByText(/本次决定已确认/u);
+    await screen.findByText(
+      /正式版已通过。|本章已退回修改。|本章已暂停自动生成，你仍可以自己写。|决定已提交。本章又有了变化/u
+    );
     await waitFor(() => {
       expect(t.locks.held.size).toBe(0);
     });

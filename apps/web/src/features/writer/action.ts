@@ -6,7 +6,7 @@
 
 import {
   ChapterGenerateRequestSchema,
-  RuleResourceSchema,
+  ChapterPlanSchema,
   createUuidV7,
   type ChapterGenerateRequest,
   type ChapterResource
@@ -15,13 +15,14 @@ import {
 import type { OperationIdentity } from "../../api/client.ts";
 import { createIdempotencyKey } from "../../api/idempotency.ts";
 import { ChapterDetailContractError, validateChapterDetail } from "../chapters/detail-api.ts";
+import { matchesChapterPlan } from "../rules/chapter-plan.ts";
 
 export interface WriterActionSource {
   readonly projectId: string;
   readonly chapterId: string;
   readonly chapter: unknown;
-  // 来自 useExactRule，点击时使用 readCurrentRules() 重读，未就绪或已失效为 undefined。
-  readonly rules: readonly unknown[] | undefined;
+  // 只接受属于原章的完整响应。缺少确认或未关联判据时不能从列表行推断归属。
+  readonly plan: unknown;
   readonly interactive: boolean;
 }
 
@@ -98,18 +99,13 @@ export function deriveWriterAction(source: WriterActionSource): WriterAction {
   const entry = writerEntry(chapter);
   if (entry === "hidden" || entry === "streaming") return { kind: entry };
   if (chapter.has_unpublished_draft) return { kind: "hidden" };
-  if (source.rules?.length !== 1) return { kind: "unavailable", reason: "rule" };
-  const rule = RuleResourceSchema.safeParse(source.rules[0]);
+  const plan = ChapterPlanSchema.safeParse(source.plan);
   const volumeId = chapter.volume_id.toLowerCase();
-  if (
-    !rule.success ||
-    rule.data.project_id.toLowerCase() !== source.projectId ||
-    rule.data.volume_id.toLowerCase() !== volumeId ||
-    rule.data.chapter_number !== chapter.chapter_number
-  ) {
+  if (!plan.success || !plan.data.rule || !matchesChapterPlan(plan.data, chapter)) {
     return { kind: "unavailable", reason: "rule" };
   }
-  if (!rule.data.detailed_outline.trim()) return { kind: "unavailable", reason: "empty_outline" };
+  const { rule } = plan.data;
+  if (!rule.detailed_outline.trim()) return { kind: "unavailable", reason: "empty_outline" };
   return Object.freeze({
     kind: "ready",
     entry,
@@ -121,8 +117,8 @@ export function deriveWriterAction(source: WriterActionSource): WriterAction {
       chapterNumber: chapter.chapter_number,
       chapterRevision: chapter.revision,
       gitRef: chapter.git_ref,
-      ruleId: rule.data.id.toLowerCase(),
-      ruleRevision: rule.data.revision
+      ruleId: rule.id.toLowerCase(),
+      ruleRevision: rule.revision
     })
   });
 }

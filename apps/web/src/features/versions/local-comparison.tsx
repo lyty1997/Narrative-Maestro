@@ -129,10 +129,7 @@ export function LocalComparison({
             </label>
           ) : null}
           {marks ? (
-            <p className={styles["meta"]}>
-              仅在本机计算。行号从起点指向终点，· 表示空格，⇥ 表示制表符，␍
-              表示回车。原文中的这些符号和反斜线前加反斜线。
-            </p>
+            <p className={styles["meta"]}>· 表示空格，⇥ 表示制表符，␍ 表示回车。带反斜线的符号来自原文。</p>
           ) : null}
           <ol aria-label="逐行变化" className={styles["lines"]} tabIndex={0}>
             {comparison.lines.map((line) => (

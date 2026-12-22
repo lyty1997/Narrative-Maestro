@@ -36,14 +36,14 @@ setupEditorRoute();
 const text = "本页最后一份输入𠮷。";
 const keep = "保留草稿稍后再编";
 const cancel = "取消退出";
-const exit = "放弃未保全部分并退出登录";
+const exit = "放弃未备份的修改并退出登录";
 const question = () => screen.getByRole("dialog", { name: "离开正文编辑？" });
 async function edit(restore = false) {
   const t = editorFixture();
   if (restore) seedLocal("之前已保全的旧稿", true);
   const app = await t.open();
   await click(entry);
-  await click("查看源码");
+  await click("显示格式标记");
   change(text);
   const old = localStorage.getItem(storageKey);
   const go = vi.fn<() => void>();
@@ -110,7 +110,7 @@ describe("#214 站内离开", () => {
     const fault = denyBackup();
     ask();
     await click(keep);
-    expect(question()).toHaveTextContent("尚无可靠副本");
+    expect(question()).toHaveTextContent("最新修改还没有备份");
     expect(go).not.toHaveBeenCalled();
     expect(localStorage.getItem(storageKey)).toBe(old);
     expect(t.writes).toEqual([]);
@@ -169,7 +169,7 @@ describe("#214 站内离开", () => {
     t.drop.mockImplementation(() => writerFailure("internal_error", 500));
     await click("丢弃");
     await click("确认丢弃");
-    await screen.findByText(/丢弃结果未知/u);
+    await screen.findByText(/丢弃是否成功还不确定/u);
     ask();
     expect(question()).toBeVisible();
     expect(button("丢弃改动")).toBeDisabled();
@@ -196,7 +196,7 @@ describe("#214 身份交接", () => {
     const fault = denyBackup();
     ask("logout");
     expect(go).not.toHaveBeenCalled();
-    expect(screen.getByRole("dialog")).toHaveTextContent("尚无可靠副本");
+    expect(screen.getByRole("dialog")).toHaveTextContent("最新修改还没有备份");
     expect(localStorage.getItem(storageKey)).toBe(old);
     expect(t.locks.held.size).toBe(1);
     if (mode === "重试") {
@@ -232,7 +232,7 @@ describe("#214 身份交接", () => {
             expect(download).toHaveBeenCalledOnce();
             expect(revoke).toHaveBeenCalledWith("blob:editor");
             fault.mockRestore();
-            await click("我已核实导出文件，退出登录");
+            await click("已确认文件完整，退出登录");
             expect(go).toHaveBeenCalledOnce();
             expect(localStorage.getItem(storageKey)).toBe(old);
           } else {
@@ -266,7 +266,7 @@ describe("#214 身份交接", () => {
     t.save.mockRejectedValueOnce(Error("未取得响应"));
     await click("保存版本");
     await click("确认保存");
-    await screen.findByText("重新核实云端草稿");
+    await screen.findByText("查看保存结果");
     ask("logout");
     expect(go).not.toHaveBeenCalled();
     await click(cancel);

@@ -41,11 +41,11 @@ const choose = (source: string): void => {
 };
 const adopt = "基于当前版本继续编辑";
 const confirm = "确认采用这份正文";
-const accept = "接受服务端";
+const accept = "使用已保存的版本";
 const forget = "确认放弃本机工作稿";
 const later = "稍后处理";
 const again = "查看草稿冲突";
-const handoff = "丢弃云端草稿…";
+const handoff = "丢弃已保存的草稿…";
 const diff = "查看逐行对比";
 const popup = () => screen.getByRole("dialog");
 const tick = async (ms = 0): Promise<void> => {
@@ -91,7 +91,9 @@ describe("#211 查看和复制不会授权", () => {
       const onRequestDiscard = vi.fn();
       show(s, { onRequestDiscard });
       expect(button("关闭冲突对话框")).toHaveFocus();
-      expect(popup()).toHaveTextContent(draft === d.unknown ? "原始依据未知" : "正文未变，章节状态已更新");
+      expect(popup()).toHaveTextContent(
+        draft === d.unknown ? "无法确定已保存的草稿是从哪一版开始写的" : "正文未变，章节状态已更新"
+      );
       expect(popup()).toHaveTextContent("章节第 8 版");
       expect(popup().querySelector("time")).toHaveAttribute("datetime", draft.draft_updated_at);
       expect(popup()).toHaveTextContent(SHA);
@@ -103,9 +105,9 @@ describe("#211 查看和复制不会授权", () => {
       expect(screen.queryByRole("button", { name: adopt })).toBeNull();
       expect(screen.queryByRole("option", { name: "本机工作稿" })).toBeNull();
       click(diff);
-      expect(popup()).toHaveTextContent("正式版 → 云端草稿");
+      expect(popup()).toHaveTextContent("正式版 → 已保存的草稿");
       expect(screen.getByRole("list", { name: "逐行变化" })).toBeVisible();
-      click("复制云端草稿");
+      click("复制已保存的草稿");
       await tick();
       expect(writeText).toHaveBeenCalledWith(draft.draft_content_temp);
       click("复制正式版");
@@ -113,7 +115,7 @@ describe("#211 查看和复制不会授权", () => {
       expect(writeText).toHaveBeenLastCalledWith(official);
       choose("l2");
       click(adopt);
-      expect(popup()).toHaveTextContent("采用云端草稿？");
+      expect(popup()).toHaveTextContent("采用已保存的草稿？");
       click("返回比较");
       expect(screen.queryByRole("button", { name: adopt })).toBeNull();
       click(later);
@@ -148,9 +150,9 @@ describe("#211 查看和复制不会授权", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "比较方向" }), { target: { value: "2" } });
     expect(screen.queryByRole("button", { name: adopt })).toBeNull();
     click(diff);
-    expect(popup()).toHaveTextContent("本机工作稿 至 云端草稿");
+    expect(popup()).toHaveTextContent("本机工作稿 至 已保存的草稿");
     choose("l3");
-    expect(popup()).toHaveTextContent("正式版 A");
+    expect(popup()).toHaveTextContent("正式版");
     click(adopt);
     expect(popup()).toHaveTextContent("采用正式版？");
     click("关闭冲突对话框");
@@ -218,7 +220,7 @@ describe("#211 查看和复制不会授权", () => {
   it.each([{ compare: null }, { onRequestDiscard: 1 }])("调用方能力损坏 %# 拒绝显示和写入", async (input) => {
     const s = await f.open(d.known, pending, advance);
     show(s, input as unknown as Partial<DraftConflictPanelProps>);
-    expect(screen.getByRole("alert")).toHaveTextContent("写操作已关闭");
+    expect(screen.getByRole("alert")).toHaveTextContent("保存已暂停");
     expect(screen.queryByRole("button")).toBeNull();
     expect(document.body.textContent).not.toContain(pending.content);
   });
@@ -263,7 +265,7 @@ describe("#211 明确确认与竞态", () => {
     const prev = f.raw;
     show(s);
     click(accept);
-    expect(popup()).toHaveTextContent("会继续暂停保存");
+    expect(popup()).toHaveTextContent("才能继续保存");
     click("返回比较");
     expect(f.raw).toBe(prev);
     expect(f.reads).toBe(0);
@@ -274,7 +276,7 @@ describe("#211 明确确认与竞态", () => {
     expect(f.env.writes).toHaveLength(1);
     expect(f.copies.working).toBeNull();
     expect(f.copies.backup).toEqual(backup);
-    expect(popup()).toHaveTextContent("原始依据未知");
+    expect(popup()).toHaveTextContent("无法确定已保存的草稿是从哪一版开始写的");
     expect(screen.queryByRole("button", { name: accept })).toBeNull();
     expect(screen.queryByRole("button", { name: adopt })).toBeNull();
     expect(f.attempts).toHaveLength(0);
@@ -296,7 +298,7 @@ describe("#211 明确确认与竞态", () => {
     expect(screen.queryByRole("button", { name: adopt })).toBeNull();
     fireEvent.click(old);
     choose("original_l2");
-    click("复制冲突前的云端草稿");
+    click("复制冲突前的草稿");
     await tick();
     expect(writeText).toHaveBeenCalledWith(d.known.draft_content_temp);
     click(later);
@@ -432,7 +434,7 @@ describe("#211 首审 明确采用前精确副本已更换", () => {
     expect(f.copies).toEqual(replacement);
     expect(f.reads + f.attempts.length).toBe(0);
     expect(f.state.kind).toBe("conflict");
-    expect(popup()).toHaveTextContent("本机工作稿已变化");
+    expect(popup()).toHaveTextContent("暂时无法确认这份本机工作稿是否最新");
     expect(screen.queryByRole("button", { name: accept })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "选择要保留的正文" })).toBeNull();
     click(later);
@@ -469,7 +471,7 @@ describe("#211 二审 撤权与复制", () => {
     const s = await f.open(d.unknown, null, { content_markdown: text });
     const onRequestDiscard = vi.fn();
     show(s, { onRequestDiscard });
-    expect(popup()).toHaveTextContent("500,000");
+    expect(popup()).toHaveTextContent("50 万个字符");
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByRole("button", { name: handoff })).toBeNull();
     click(diff);

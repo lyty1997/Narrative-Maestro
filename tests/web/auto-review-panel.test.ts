@@ -13,7 +13,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ChapterResource } from "@narrative-maestro/shared";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { readCurrentChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
-import { mountChapterWorkspace, pageReply, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
+import { mountChapterWorkspace, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
 import {
   CHAPTER,
   OTHER,
@@ -25,7 +25,13 @@ import {
   writerReviewing,
   writerRule
 } from "../helpers/writer-fixture.ts";
-import { writerFailure, writerJson, writerStream, writerSuccess } from "../helpers/writer-stream.ts";
+import {
+  planReply,
+  writerFailure,
+  writerJson,
+  writerStream,
+  writerSuccess
+} from "../helpers/writer-stream.ts";
 
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({
   useAuthSession: () => ({
@@ -65,7 +71,7 @@ function setHidden(hidden: boolean): void {
 async function mountSavedChapter(read: (content: boolean) => Response | Promise<Response>) {
   let generated = false;
   const workspace = await mountChapterWorkspace((path, init) => {
-    if (path.includes("/rules?")) return pageReply([writerRule()]);
+    if (path.endsWith("/plan")) return planReply(writerRule());
     if (init.method === "POST") {
       const op = writerOperation();
       const traceId = new Headers(init.headers).get("x-trace-id");
@@ -84,8 +90,8 @@ async function mountSavedChapter(read: (content: boolean) => Response | Promise<
 describe("#250 真实路由只显示本章自动审核阶段", () => {
   describe.each([
     ["writer_generated", "章节生成"],
-    ["author_publish", "作者发布"],
-    ["chapter_revert", "版本回退"]
+    ["author_publish", "保存正式版"],
+    ["chapter_revert", "恢复旧版"]
   ] as const)("%s", (source, label) => {
     it.each([
       ["queued", "等待自动审核"],
@@ -111,7 +117,9 @@ describe("#250 真实路由只显示本章自动审核阶段", () => {
       await screen.findByRole("heading", { name: title });
       if (status !== "failed") await screen.findByText("本页会自动更新审核状态。");
       const region = within(panel());
-      expect(region.getByText(label)).toBeVisible();
+      expect(region.getByText(label + "后发起的审核")).toBeVisible();
+      expect(region.getByText("请求编号")).not.toBeVisible();
+      fireEvent.click(region.getByText("查看审核编号"));
       expect(region.getByText("请求编号")).toBeVisible();
       expect(region.getByText("018f0000…0105")).toBeVisible();
       expect(region.queryByText("任务编号") !== null).toBe(status !== "queued");
@@ -153,7 +161,7 @@ describe("#250 真实路由只显示本章自动审核阶段", () => {
   it("历史标记只提示缺失依据，没有任务编号和定时请求", async () => {
     const historical = writerReviewing({ auto_review: { status: "legacy_unresolved" } });
     const { requests } = await mountChapterWorkspace(() => writerJson(historical));
-    await screen.findByText("历史审核依据缺失，需后续人工处理。");
+    await screen.findByText("这份旧审核缺少版本记录，暂时无法确认审核进度。");
     expect(panel()).not.toHaveTextContent(/请求编号|任务编号|来源/u);
     expect(within(panel()).queryByRole("button")).toBeNull();
     assertReads(requests, 1);
@@ -167,8 +175,8 @@ describe("#250 真实路由只显示本章自动审核阶段", () => {
       }
       return writerJson({ ...queued, auto_review: { ...active, status: "private-unknown" } });
     });
-    await screen.findByText("章节读取失败");
-    expect(screen.getByRole("alert")).toHaveTextContent("章节数据格式不符合要求");
+    await screen.findByText("未能打开章节");
+    expect(screen.getByRole("alert")).toHaveTextContent("暂时无法显示这一章");
     expect(screen.queryByRole("button")).toBeNull();
     expect(document.body.textContent).not.toMatch(/private|等待自动审核|自动审核中|审核失败/u);
     assertReads(requests, when === "首次" ? 1 : 2);
@@ -201,7 +209,7 @@ describe("#250 自动刷新与交接", () => {
     });
     let n = 0;
     const { rendered, requests } = await mountChapterWorkspace(() => (++n === 2 ? slow : writerJson(queued)));
-    await screen.findByText("正在读取审核状态…");
+    await screen.findByText("正在查看审核进度…");
     expect(within(panel()).queryByRole("button")).toBeNull();
     vi.useFakeTimers();
     reply(writerFailure("system.dependency_unavailable", 503));
@@ -262,13 +270,13 @@ describe("#250 自动刷新与交接", () => {
     else fireEvent.click(refresh());
     try {
       await advance();
-      expect(panel()).toHaveTextContent("正在读取审核状态");
+      expect(panel()).toHaveTextContent("正在查看审核进度");
       const signal = requests.at(-1)?.init.signal;
       expect(signal?.aborted).toBe(false);
       await advance(30_000);
       expect(signal?.aborted).toBe(true);
       expect(client.getQueryState(qk.chapter(CHAPTER, false))?.fetchStatus).toBe("idle");
-      expect(panel()).toHaveTextContent("本次刷新未成功");
+      expect(panel()).toHaveTextContent("刷新失败，当前显示的是上次的审核进度");
       expect(refresh().closest("[inert]")).toBeNull();
       hold = false;
       fireEvent.click(refresh());
@@ -301,11 +309,11 @@ describe("#250 自动刷新与交接", () => {
     fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
     await advance();
     await advance(60_000);
-    expect(panel()).toHaveTextContent("本次刷新未成功，仍显示上次读取的状态。");
+    expect(panel()).toHaveTextContent("刷新失败，当前显示的是上次的审核进度。");
     expect(screen.queryByRole("button", { name: "刷新状态" })).toBeNull();
     assertReads(requests, 25);
     response = () => writerJson(failed);
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await advance();
     await advance(360_000);
     expect(panel()).toHaveTextContent("自动审核失败");
@@ -315,7 +323,7 @@ describe("#250 自动刷新与交接", () => {
       screen.getByRole("button", { name: "编辑章节正文" }),
       screen.getByRole("button", { name: "查看版本历史" })
     ]);
-    expect(document.body.textContent).not.toMatch(/本次刷新未成功|追踪编号|private/u);
+    expect(document.body.textContent).not.toMatch(/刷新失败，当前显示的是上次的审核进度|追踪编号|private/u);
     expect(panel()).not.toHaveTextContent(forbidden);
     assertReads(requests, 26);
   });
@@ -351,8 +359,8 @@ describe("#250 自动刷新与交接", () => {
     async (status) => {
       let current: ChapterResource = queued;
       const { client, requests } = await mountChapterWorkspace((path) =>
-        path.includes("/rules?")
-          ? pageReply([writerRule()])
+        path.endsWith("/plan")
+          ? planReply(writerRule())
           : writerJson(path.endsWith("=true") ? { ...current, content_markdown: "权威送审正文" } : current)
       );
       await screen.findByText("本页会自动更新审核状态。");
@@ -368,15 +376,15 @@ describe("#250 自动刷新与交接", () => {
       expect(panel().textContent).not.toContain(current.latest_review?.id);
       if (status === "USER_REVIEW") {
         await screen.findByText("权威送审正文");
-        expect(screen.getByText("历史报告，审核基线不可验证")).toBeVisible();
+        expect(screen.getByText("旧报告没有记录当时审核的版本。")).toBeVisible();
         expect(screen.getByText(current.latest_review?.id ?? "缺少报告")).not.toBeVisible();
-        fireEvent.click(screen.getByText("查看审核依据"));
+        fireEvent.click(screen.getByText("查看审核版本和编号"));
         expect(screen.getByText(current.latest_review?.id ?? "缺少报告")).toBeVisible();
         expect(screen.getByRole("button", { name: "准备审核决定" })).toBeEnabled();
       } else expect(document.body.textContent).not.toMatch(/审核结论|准备审核决定/u);
       expect(document.body.textContent).not.toMatch(/确认通过|修改章节|阻塞并修复/u);
       assertReads(
-        requests.filter((r) => !r.path.includes("/rules?") && !r.path.endsWith("=true")),
+        requests.filter((r) => !r.path.endsWith("/plan") && !r.path.endsWith("=true")),
         3
       );
       // 审核轮询仍然只读元数据。交接后，审核区或只读正文区恰有一个读取者。
@@ -478,7 +486,7 @@ describe("#250 自动刷新与交接", () => {
     await screen.findByText(sameRef ? "待作者审核" : "已通过");
     expect(screen.queryByText("等待自动审核")).toBeNull();
     expect(screen.queryByText("渡口有一盏灯。") !== null).toBe(sameRef);
-    expect(screen.queryByText("重新读取正文") !== null).toBe(!sameRef);
+    expect(screen.queryByText("刷新正文") !== null).toBe(!sameRef);
     if (sameRef) await screen.findByText("准备审核决定");
     expect(client.getQueryState(qk.chapter(CHAPTER, true))?.isInvalidated).toBe(!sameRef);
     expect(
@@ -498,8 +506,8 @@ describe("#250 自动刷新与交接", () => {
       });
       expect(screen.queryByRole("region", { name: "当前已保存正文" })).toBeNull();
     } else {
-      expect(screen.getByRole("alert")).toHaveTextContent("章节版本已变化，请重新读取正文。");
-      fireEvent.click(screen.getByRole("button", { name: "重新读取正文" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("章节版本已变化，请刷新正文。");
+      fireEvent.click(screen.getByRole("button", { name: "刷新正文" }));
       await screen.findByText("江上有一叶舟。");
       expect(screen.queryByText("渡口有一盏灯。")).toBeNull();
     }

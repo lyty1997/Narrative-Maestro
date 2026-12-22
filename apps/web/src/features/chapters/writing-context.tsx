@@ -43,7 +43,7 @@ export function ChapterWritingProvider({
       <AppStateFrame
         eyebrow="章节详情"
         title="无法继续核实章节访问权限"
-        description="已停止本章操作，最新修改可能未保存。请重新核对登录状态和访问权限。"
+        description="本章已暂停编辑，最新修改可能还没保存。请确认你仍能打开这本书。"
         tone="warning"
         role="alert"
         actions={[

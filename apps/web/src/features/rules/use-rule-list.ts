@@ -6,7 +6,7 @@
  * 文件摘要：按完整项目与筛选身份读取 Rule 无限分页，投影权威列表与精确章节选择。
  */
 
-import { UuidSchema, type RuleResource, type ChapterResource } from "@narrative-maestro/shared";
+import { UuidSchema, type RuleResource } from "@narrative-maestro/shared";
 import { type Query, type QueryClient, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 
@@ -116,17 +116,6 @@ export function projectAuthoritativeRules(data: RulePages, scope: Readonly<RuleL
   return Object.freeze(chain.rows);
 }
 
-/** 回退、保存版本与侧栏只按当前章节的整组卷和章号读取规则。 */
-export function chapterRuleScope(
-  chapter: Readonly<ChapterResource>
-): RuleListScope & { chapterNumber: number } {
-  return {
-    projectId: chapter.project_id.toLowerCase(),
-    volumeId: chapter.volume_id.toLowerCase(),
-    chapterNumber: chapter.chapter_number
-  };
-}
-
 function ruleListKey(scope: Readonly<RuleListScope>) {
   return qk.rules(scope.projectId, { chapter_number: scope.chapterNumber, volume_id: scope.volumeId });
 }
@@ -139,16 +128,6 @@ function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {
     filters,
     withCursorChain(client, key, fetchRuleListPage, () => new RulePageChain(scope))
   );
-}
-
-/** 接手编辑前已经在途的精确列表仍属于旧操作。只等它结束，不能用它签发新编辑期。 */
-export function precedingChapterRuleRead(
-  client: QueryClient,
-  chapter: Readonly<ChapterResource>
-): Promise<unknown> | undefined {
-  const queryKey = ruleListKey(chapterRuleScope(chapter));
-  const entry = client.getQueryCache().find({ queryKey, exact: true });
-  return entry?.state.fetchStatus === "idle" ? undefined : entry?.promise;
 }
 
 /** 创建冲突和 PATCH 对账都要求重读唯一章节。离线暂停也归查询 owner 管理。 */
@@ -190,7 +169,7 @@ function selectRules(data: RulePages, scope: Readonly<RuleListScope>): RuleRows 
   }
 }
 
-/** 规则选择器随生成按钮卸载，发送前仍须核对同一会话中已提交的精确筛选。 */
+/** 安排列表操作只接受同一会话中已提交的精确筛选。 */
 export function readCurrentRuleList(
   client: QueryClient,
   scope: Readonly<RuleListScope>
@@ -257,7 +236,7 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
   return { ...result, rules: rows ?? EMPTY_RULES, readCurrentRules };
 }
 
-/** 供 Writer 与作者意图功能复用的精确 chapter + volume 选择，状态仍来自权威 list query。 */
+/** 按原位置筛选安排列表，不用来判断已建章的归属。 */
 export function useExactRule(
   projectId: string,
   chapterNumber: number,

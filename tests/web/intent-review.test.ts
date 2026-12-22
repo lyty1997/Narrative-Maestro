@@ -33,22 +33,23 @@ import {
 } from "../helpers/intent-sidebar.ts";
 import { draft, report, revertFailure } from "../helpers/revert.ts";
 import { BASE } from "../helpers/versions.ts";
+import { openVersionText } from "../helpers/chapter-workspace.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
 setupEditorRoute();
 
 const pub = "保存后重新提交审核";
 const rev = "恢复后重新提交审核";
 const must = /必须重新审核/u;
-const ready = "回退到此版本";
+const ready = "恢复此版本";
 const subject = "将渡船的线索写回桥下";
 const previous = async () => {
   await click("查看版本历史");
-  await click("查看正文 " + BASE);
+  await openVersionText(BASE);
   return screen.findByRole("button", { name: ready });
 };
 const send = async () => {
   fill(await screen.findByRole("textbox", { name: "恢复说明" }), subject);
-  await click("确认回退");
+  await click("确认恢复");
 };
 
 describe("#188 规则写入前后的章节动作", () => {
@@ -70,7 +71,7 @@ describe("#188 规则写入前后的章节动作", () => {
       await waitFor(() => {
         expect(screen.getByText(/先处理本章创作意图/u)).toBeVisible();
       });
-      await click("查看源码");
+      await click("显示格式标记");
       change("保留这段。");
       await click(saveIntent);
       await waitFor(() => {
@@ -119,7 +120,7 @@ describe("#188 规则写入前后的章节动作", () => {
         fireEvent.click(initial);
         expect(initial).not.toBeChecked();
       }
-      await click(saving ? "返回编辑" : "取消回退");
+      await click(saving ? "返回编辑" : "取消恢复");
       await add();
       await click(saveIntent);
       await panel().findByText(updated);
@@ -170,7 +171,7 @@ describe("#188 规则写入前后的章节动作", () => {
     const toggle = await screen.findByRole("checkbox", { name: rev });
     expect(toggle).toBeChecked();
     expect(toggle).toBeDisabled();
-    await click("取消回退");
+    await click("取消恢复");
     expect(t.patches).toEqual([]);
     expect(t.writes).toEqual([]);
     expect(t.versions.posts).toEqual([]);
@@ -178,7 +179,7 @@ describe("#188 规则写入前后的章节动作", () => {
   it.each(["发布", "回退"] as const)("%s 的 422 后核实规则和报告，保留正文并强制重审", async (operation) => {
     const t = intentFixture();
     await t.open();
-    await click("查看源码");
+    await click("显示格式标记");
     const text = "本地在修订的渡口。";
     change(text);
     const saving = operation === "发布";
@@ -221,9 +222,9 @@ describe("#188 规则写入前后的章节动作", () => {
     const t = intentFixture();
     await t.start();
     expect(summary()).toHaveValue(localText);
-    expect(panel().getByText(/当前意图 无/u)).toBeInTheDocument();
+    expect(panel().getByText(/当前意图编号 无/u)).toBeInTheDocument();
     expect(panel().queryByText(must)).toBeNull();
-    expect(panel().getByText(/本地修改尚未核实/u)).toBeVisible();
+    expect(panel().getByText(/创作意图还有改动/u)).toBeVisible();
     expect(button("保存版本")).toBeDisabled();
   });
 });

@@ -1167,8 +1167,8 @@ describe("Next.js real rewrite", () => {
       const projectsRouteResponse = await fetch(`${next.origin}/projects`);
       expect(projectsRouteResponse.status).toBe(200);
       const projectsRouteHtml = await projectsRouteResponse.text();
-      expect(projectsRouteHtml).toContain("正在验证登录状态");
-      expect(projectsRouteHtml).not.toContain("创作项目");
+      expect(projectsRouteHtml).toContain("正在检查登录状态");
+      expect(projectsRouteHtml).not.toContain("作品");
 
       const workspaceDefaultResponse = await fetch(`${next.origin}/projects/${PROJECT_ID.toUpperCase()}`, {
         redirect: "manual"
@@ -1184,7 +1184,7 @@ describe("Next.js real rewrite", () => {
       });
       expect(workspaceAnchorResponse.status).toBe(200);
       const workspaceAnchorHtml = await workspaceAnchorResponse.text();
-      expect(workspaceAnchorHtml).toContain("正在验证登录状态");
+      expect(workspaceAnchorHtml).toContain("正在检查登录状态");
       expect(workspaceAnchorHtml).toContain("InspirationWorkspace");
       expect(workspaceAnchorHtml).toContain("StageAdvanceWorkspace");
       expect(workspaceAnchorHtml).not.toContain("workspace-inspiration-title");
@@ -1218,13 +1218,13 @@ describe("Next.js real rewrite", () => {
 
       await waitFor(() => {
         expect(navigation.replace).toHaveBeenCalledWith("/login?next=%2Fprojects");
-        expect(screen.getByRole("heading", { name: "开发环境登录" })).toBeVisible();
+        expect(screen.getByRole("heading", { name: "登录创作工作台" })).toBeVisible();
       });
       expect(state.anonymousAuthMeRequests).toBeGreaterThan(0);
       expect(state.projectListRequests).toBe(0);
       expect(state.projectCreateRequests).toHaveLength(0);
       expect(state.projectDetailRequests).toHaveLength(0);
-      expect(screen.queryByRole("heading", { name: "创作项目" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "作品" })).not.toBeInTheDocument();
 
       const user = userEvent.setup();
       await user.type(screen.getByLabelText("邮箱"), "dev@example.test");
@@ -1238,17 +1238,17 @@ describe("Next.js real rewrite", () => {
       expect(state.loginRequests).toBe(1);
       expect(state.authenticatedAuthMeRequests).toBeGreaterThan(0);
       expect(state.projectListRequests).toBeGreaterThan(0);
-      expect(screen.queryByRole("list", { name: "项目列表" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("list", { name: "作品列表" })).not.toBeInTheDocument();
 
-      await user.type(screen.getByLabelText("项目标题"), PROJECT_TITLE);
-      await user.click(screen.getByRole("button", { name: "创建项目" }));
+      await user.type(screen.getByLabelText("书名"), PROJECT_TITLE);
+      await user.click(screen.getByRole("button", { name: "创建作品" }));
       await waitFor(() => {
         expect(state.projectCreateRequests).toHaveLength(1);
         expect(screen.getByRole("button", { name: "正在创建…" })).toBeDisabled();
       });
       expect(navigation.state.pathname).toBe("/projects");
       expect(navigation.push).not.toHaveBeenCalled();
-      expect(screen.queryByRole("link", { name: `进入项目：${PROJECT_TITLE}` })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: `打开作品：${PROJECT_TITLE}` })).not.toBeInTheDocument();
 
       const createRequest = state.projectCreateRequests[0];
       if (createRequest === undefined) throw new Error("Project create fixture 未捕获请求");
@@ -1307,12 +1307,12 @@ describe("Next.js real rewrite", () => {
       const freshOwner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
       owners.push(freshOwner);
       view = render(createElement(ProjectIntegrationApp, { owner: freshOwner }));
-      const projectList = await screen.findByRole("list", { name: "项目列表" });
+      const projectList = await screen.findByRole("list", { name: "作品列表" });
       await waitFor(() => {
         expect(within(projectList).getAllByRole("listitem")).toHaveLength(1);
       });
       expect(state.projectListRequests).toBeGreaterThan(listRequestsBeforeFreshRemount);
-      expect(within(projectList).getByRole("link", { name: `进入项目：${PROJECT_TITLE}` })).toHaveAttribute(
+      expect(within(projectList).getByRole("link", { name: `打开作品：${PROJECT_TITLE}` })).toHaveAttribute(
         "href",
         exactWorkspacePath
       );

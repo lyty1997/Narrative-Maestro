@@ -142,7 +142,7 @@ async function openWriter(
       context: { ...operation.identity, signal: requestSignal },
       assertActive: (stage) => {
         if (stage === "sending" && "dispatch" in scope && scope.isCurrent && !scope.isCurrent())
-          throw new WriterNotSentError("章节或规则已变更，请核对最新版本后重新操作。");
+          throw new WriterNotSentError("章节或本章安排已有变化，请先查看最新版本。");
         assertActive(stage);
       }
     });
@@ -165,7 +165,7 @@ async function openWriter(
     }
     if (error instanceof CsrfSessionEpochChangedError || error instanceof WriterNotSentError) throw error;
     if (!dispatch.mayHaveWritten || (error instanceof ApiError && error.errorCode === "auth.csrf_invalid"))
-      throw new WriterNotSentError("生成请求未发送，请检查网络后重试。", { cause: error });
+      throw new WriterNotSentError("还没开始生成，请检查网络后再试。", { cause: error });
     throw error;
   }
 }

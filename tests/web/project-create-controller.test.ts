@@ -112,7 +112,7 @@ afterEach(() => {
 });
 
 describe("useProjectCreate", () => {
-  it("double-click 共享唯一 pending attempt，成功只失效项目列表且不 optimistic 插行", async () => {
+  it("double-click 共享唯一 pending attempt，成功只失效作品列表且不 optimistic 插行", async () => {
     const result = deferred<Readonly<ProjectResource>>();
     const execute = vi.fn<ExecuteProjectCreate>(() => result.promise);
     const client = createTestQueryClient();

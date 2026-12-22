@@ -10,6 +10,6 @@ export function checkDraftText(source: string): string | null {
   const result = DraftPatchRequestSchema.shape.draft_content_temp.safeParse(source);
   if (result.success) return null;
   return result.error.issues.some((i) => i.code === "too_big")
-    ? "正文超过 500,000 个 Unicode 码点。"
+    ? "正文超过 50 万个字符，请缩短后再保存。"
     : "正文含有不能保存的字符。";
 }

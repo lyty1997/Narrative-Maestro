@@ -11,9 +11,9 @@ import styles from "./workspace-module-mount.module.css";
 
 const MODULE_DESCRIPTIONS = {
   inspiration: "围绕人物、冲突与故事方向展开灵感构思。",
-  outline: "在稳定项目上下文中组织故事结构与关键节点。",
-  rules: "维护章节细纲与创作约束，为正文生成建立边界。",
-  chapters: "进入章节创作链，衔接生成、审核与版本管理。"
+  outline: "安排故事的开场、转折和结局。",
+  rules: "写下每章的情节、叙述方式和结尾。",
+  chapters: "写正文、查看审核意见，或找回以前的版本。"
 } as const satisfies Readonly<Record<WorkspaceModule, string>>;
 
 export function WorkspaceModuleMount({ module }: Readonly<{ module: WorkspaceModule }>): React.ReactElement {
@@ -26,7 +26,6 @@ export function WorkspaceModuleMount({ module }: Readonly<{ module: WorkspaceMod
       data-workspace-module-mount={module}
       aria-labelledby={`workspace-${module}-title`}
     >
-      <p className={styles["eyebrow"]}>{item.technicalLabel}</p>
       <h2 className={styles["title"]} id={`workspace-${module}-title`}>
         {item.label}
       </h2>

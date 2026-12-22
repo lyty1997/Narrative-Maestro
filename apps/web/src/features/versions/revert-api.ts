@@ -52,7 +52,7 @@ export function revertMessage(subject: string): string {
   const message = "[author] revert: " + value;
   const parsed = messageSchema.safeParse(message);
   if (!value || /[\r\n]/u.test(value) || !parsed.success)
-    throw new RevertInputError("请填写一行有效的恢复说明，连同前缀最长 160 个字符。");
+    throw new RevertInputError("请填写一行恢复说明，最多 143 个字符。");
   return parsed.data;
 }
 

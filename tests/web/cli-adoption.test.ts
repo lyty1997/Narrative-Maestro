@@ -7,6 +7,7 @@
  */
 
 import { createElement } from "react";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render } from "@testing-library/react";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import {
@@ -15,6 +16,8 @@ import {
   type CliContributionDetail
 } from "@narrative-maestro/shared";
 import { LocalCliContext } from "../../apps/web/src/features/cli/local-context.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { contributionDetail, contributionPage } from "../../apps/web/src/features/cli/history-api.ts";
 import { DraftProposals } from "../../apps/web/src/features/editor/draft-proposals.tsx";
 import { blocked, DraftFixture } from "../helpers/draft-sync.ts";
@@ -43,11 +46,18 @@ function reply(row: CliContributionReceipt, text: string, stale = false): CliCon
   return { ...row, text, question: "另一稿", materials: [], stale };
 }
 let f: DraftFixture;
+let client: ReturnType<typeof createAppQueryClient>;
 beforeEach(() => {
+  client = createAppQueryClient("browser");
+  client.setQueryData(qk.directorWorkspaceMessages(partition.projectId), {
+    pages: [{ items: [], cursor: null, next_cursor: null }],
+    pageParams: [null]
+  });
   f = new DraftFixture();
 });
 afterEach(() => {
   f.close();
+  client.clear();
   vi.resetAllMocks();
 });
 async function open(enabled = true) {
@@ -64,7 +74,9 @@ async function open(enabled = true) {
         restoreEmpty: vi.fn()
       })
     );
-  const view = render(panel());
+  const view = render(panel(), {
+    wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children)
+  });
   return {
     ...view,
     sync,
@@ -125,6 +137,7 @@ it("本页只有意见时能查找较早候选。先点的一份晚到不回切�
     view.click(/^候选 1/u);
     expect(view.queryByDisplayValue("后来选择的稿子")).toBeNull();
     view.click("和 Director 商量");
+    expect(await view.findByLabelText(/想和 Director 商量/u)).toHaveValue("");
     await act(async () => {
       closing.finish(reply(first, "关闭了"));
       await closing.promise;

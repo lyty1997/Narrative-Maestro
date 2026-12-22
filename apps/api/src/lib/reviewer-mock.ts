@@ -45,28 +45,28 @@ export function deterministicReviewerMockContent(messages: readonly Readonly<Llm
       {
         dimension: "style",
         severity: "normal",
-        summary: "个别句式节奏略显重复。",
+        summary: "这几句话读起来节奏有些像。",
         evidence_refs: [evidenceRef],
-        reasoning_summary: "相邻句采用了相似的停顿结构。",
-        suggestion: "调整其中一句的长短与落点。",
+        reasoning_summary: "相邻的句子长短相近，停顿也在相似的位置。",
+        suggestion: "试着把最紧张的那一刻单独写成一句短句。",
         blocks_next_chapter: false
       },
       {
         dimension: "character_behavior",
         severity: "important",
-        summary: "人物行动动机需要更明确的文本铺垫。",
+        summary: "人物为什么突然改变主意？",
         evidence_refs: [evidenceRef],
-        reasoning_summary: "当前动作转折快于读者可见的动机变化。",
-        suggestion: "补充一个可观察的犹豫或触发细节。",
+        reasoning_summary: "读者看到了人物的决定，还不知道是什么让他下了决心。",
+        suggestion: "可以在他行动前，加一个让他犹豫或下定决心的细节。",
         blocks_next_chapter: false
       },
       {
         dimension: "consistency_textual",
         severity: "blocking",
-        summary: "关键线索的前后表述需要统一。",
+        summary: "这条线索究竟是猜测，还是已经证实了？",
         evidence_refs: [evidenceRef],
-        reasoning_summary: "同一线索在当前段落中的确定程度不一致。",
-        suggestion: "统一线索已确认与待验证的措辞。",
+        reasoning_summary: "前面用了肯定的语气，后面又像是人物的猜测。",
+        suggestion: "如果人物还在猜，可以在第一次提到这条线索时加上“也许”。",
         blocks_next_chapter: true
       }
     ]

@@ -12,6 +12,7 @@ import { scrollToPanel, usePanelFocus } from "../../ui/use-form-focus.ts";
 import { formatSessionDate, SessionDate } from "../auth/session-date.tsx";
 import { useAuthSession } from "../auth/provider.tsx";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
+import { CopyText } from "./copy-text.tsx";
 import { type HistoryItem } from "./api.ts";
 import {
   ReadFailure,
@@ -38,12 +39,14 @@ function VersionInfo({ item }: Readonly<{ item: HistoryItem }>): React.ReactElem
   const note = versionNote(item);
   return (
     <>
-      <p>{note || "未提供版本说明"}</p>
+      <p>{note || "未填写备注"}</p>
       <details className={styles["meta"]}>
         <summary>版本详情</summary>
-        <code>{item.sha}</code>
-        <p>作者 · {item.author_user_id ?? "未记录"}</p>
-        {note !== item.message ? <p>{item.message}</p> : null}
+        <p>
+          版本编号 · <code>{item.sha}</code>
+        </p>
+        <p>作者编号 · {item.author_user_id ?? "未记录"}</p>
+        {note !== item.message ? <CopyText text={item.message} label="复制原始记录" /> : null}
       </details>
     </>
   );
@@ -76,7 +79,7 @@ function ComparePicker({
     return { sha: item.sha, label };
   });
   const has = (sha: string): boolean => choices.some((version) => version.sha === sha);
-  if (changed?.from && !has(changed.from)) choices.push({ sha: changed.from, label: "回退前" });
+  if (changed?.from && !has(changed.from)) choices.push({ sha: changed.from, label: "恢复前" });
   if (changed && !has(changed.to)) choices.push({ sha: changed.to, label: "重新核对时" });
   const from = has(base) ? base : "";
   const to = has(head) ? head : "";
@@ -175,7 +178,7 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
           model={{
             kind: "empty",
             title: "暂无历史版本",
-            description: "本章生成或发布后，可以在这里查看历史正文。",
+            description: "保存为正式版后，就能在这里查看以前的稿子。",
             actions: []
           }}
         />
@@ -185,11 +188,11 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
   return (
     <>
       <div className={styles["header"]}>
-        <p className={styles["meta"]}>已加载 {versions.length} 个版本</p>
+        <p className={styles["meta"]}>已显示 {versions.length} 个版本</p>
         {refresh}
       </div>
       <ol aria-label="版本列表" className={styles["versions"]}>
-        {versions.map((item) => (
+        {versions.map((item, index) => (
           <li key={item.sha} data-picked={selected === item}>
             <div>
               <div className={styles["actions"]}>
@@ -202,7 +205,7 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
             <button
               type="button"
               aria-pressed={selected === item}
-              aria-label={`查看正文 ${item.sha}`}
+              aria-label={`查看正文 · ${sources[item.source]} · 列表第 ${index + 1} 条`}
               onClick={() => {
                 setPicked(item.sha);
                 reading.focus();

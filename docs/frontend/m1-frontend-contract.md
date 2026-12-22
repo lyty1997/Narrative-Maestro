@@ -282,10 +282,15 @@ export const qk = {
   projects: () => ["projects", "list"] as const,
   project: (projectId: string) => ["projects", "detail", projectId] as const,
   directorMessages: (projectId: string) => ["director", "messages", projectId] as const,
+  directorWorkspaceMessages: (projectId: string) => ["director", "workspace-messages", projectId] as const,
   directorInput: (projectId: string) => ["director", "input", projectId] as const,
+  directorChapterInput: (projectId: string, chapterId: string) =>
+    ["director", "input", projectId, chapterId] as const,
   outlineTree: (projectId: string) => ["outline", "tree", projectId] as const,
   // prefix only：用于失效同项目全部 Rule filter 变体，禁止拿它直接发 query。
   rulesRoot: ruleListRootKey,
+  chapterRule: (projectId: string, chapterId: string) =>
+    [...ruleListRootKey(projectId), "chapter", chapterId] as const,
   rules: (projectId: string, filters: RuleListFilters = {}) =>
     [...ruleListRootKey(projectId), canonicalizeRuleListFilters(filters)] as const,
   chapters: (projectId: string) => ["chapters", "list", projectId] as const,
@@ -577,7 +582,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 > §10.3–10.6 保留 M1 已交付基线。[作者工作台](director-and-author.md)定义后续交互。
 > 实施增量时以自然语言输入和对话预览取代下文的 JSON 文本框、内部状态导航及冲突对象直出。
 > 保留原来的校验、冲突、对账与恢复协议。新增写作、审核、历史和取材以[接口 §10.1–10.6](../backend/api/m1-api-contract.md)及[作者编辑规范](editor-and-author-mode.md)为准。
-> [外部助手 §3.1](director-and-author.md)与[接口 §10.7](../backend/api/m1-api-contract.md)限定 #348。本机网页使用站内会话分别管理书目、材料、历史和对话授权，按主会话序号展示已接受的问答与来源。待答问题按原轮核对，外部追问不走站内模型发送接口。读取建议和采纳保持分开。网页不持有 CLI 私密凭据。切书、登出或访问失效时清空旧作品预览，迟到响应不得显示在新作品中。
+> [外部助手 §3.1](director-and-author.md)与[接口 §10.7](../backend/api/m1-api-contract.md)限定 #348。本机网页使用站内会话分别管理书目、材料、历史和对话授权，按主会话序号展示已接受的问答与来源。待答问题按原轮核对，外部追问不走站内模型发送接口。读取建议和采纳保持分开。网页不持有 CLI 私密凭据。#525 按[多 Agent 署名增量](../backend/api/m1-api-contract.md#多-agent-署名增量)逐条映射声明，兼容缺少声明的旧贡献。不可用当前连接或最后一条消息代填。切书、登出或访问失效时清空旧作品预览，迟到响应不得显示在新作品中。
 
 > #529、#541、#542 交互契约见[单书交接](../backend/api/m1-api-contract.md#单书交接和委托绑定)。新版读取显式请求 v2，按原登录、作品和授权区分缓存。配对预览只留在当前表单，确认使用已显示的原授权 ID。交接提交中保留原键和预期值。遇 `cli.handoff_changed` 重新查询并由本人核对，禁止改成最新 ID 自动重发。成功或未知结果均回读当前授权，再决定是否显示交接完成。只对原页面已知的授权上报有效活动，切书、重登或交接后不重放旧队列。
 
@@ -595,6 +600,9 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 ### 10.4 Director
 
+- 在章节编辑器发起讨论、起草、续写和改写时，共用本书主会话的发送和对账流程。保留原章、版本、动作和选段，
+  以 `include_workspace=true` 读取并核对，独立分页缓存，避免把不带章节信息的普通历史或来源历史误认成委托回执。
+  输入按本书、原章保留。本章显示已送出但未收到回复的问题，其他章的问题不在这里展示。结果未知时可继续核对或明确另开一轮。
 - 消息列表按服务端 `sequence` 倒序分页，但 UI 展示为从旧到新；翻页加载更早消息。权威顺序不是客户端时间。
 - `reply_to_message_id` 指向的 user 可能位于尚未加载的更早页；当前已加载集合中暂时找不到 target 时保留 unresolved ref，
   不按相邻位置配对、也不提前报损坏。只有 `hasNextPage=false` 且全历史耗尽后 target 仍缺失，或 role/task/reply 形状不一致，
@@ -648,6 +656,12 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 ### 10.5 Outline / Rules
 
+**作者看到的内容。** 按[作者工作台 §4](director-and-author.md#4-把创作问题交给作者)和[手改与采纳共用的数据路径](../backend/api/m1-api-contract.md#手改与采纳共用的数据路径)呈现。以下历史基线中的节点、Rule、版本号和完整对象只描述数据与操作协议。页面称“大纲段落”和“章节安排”。创建、编辑、冲突对比、复制和重试都用作者能读的文字。填写过的代码、引号和换行照原文保留。
+
+- 大纲以标题、正文、上级段落和顺序表达结构。新段落沿用默认类型，补充数据默认留空，修改时不重写旧的补充数据。
+- 章节安排按章号、卷名和本章细纲辨认。分卷从现有作品目录取得，创建时默认卷和筛选时全部卷分开表示。未能读取分卷时保留作者原选项，不能猜测卷名或用另一卷替代。创建章节时，同号安排须能辨认分卷才可点选。分卷暂不可用仍可重试，或不选安排直接写。
+- 叙述要求和结尾各自用文字输入，沿用已有历史键。不能明确对应的项目提示保留原设置，其他项仍能保存。意图由现有创作意图编辑器维护，章节安排展示写下的用意。界面不要求填写、修改或解读数据对象。
+
 - 大纲和规则的待确认创建按登录会话和项目保留表单、请求体、trace 与幂等键。最后一个对应视图离开时停止本地等待，返回后由用户显式继续确认。会话轮换时清理这些内存记录。
 - Outline tree query 只使用 `qk.outlineTree(projectId)`；递归节点按服务端返回的 `children` 顺序展示，selection 只保存稳定 node ID，
   不把 `order_index` 当身份或在前端另造一套树缓存。项目切换不得沿用上一项目的节点或表单；refetch 后 selected ID 已不存在时
@@ -657,8 +671,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   key 或按 title/body 猜测已创建；用户继续确认只能 same-key、same-body replay。已知成功或 replay success 后以响应 ID 定位节点，
   再 invalidate/refetch 权威树，不向 cache 乐观插入临时节点。
   已确认排序冲突后，重读证明显式位置已空出，或留空时同级末尾仍可追加，才允许以原表单和新 key 手工创建。
-- Outline create/PATCH 表单允许 title/body/数字 `order_index` 与 metadata；metadata 在 M1 使用 JSON object 文本输入，非法 JSON、
-  array 或非 object 值在发请求前 fail loud，不引入复杂可视化 metadata editor。
+- Outline create/PATCH 表单沿用 title/body/数字 `order_index` 与 metadata 的校验，非法 JSON、array 或非 object 值在发请求前拒绝。
 - Outline PATCH 必须冻结 expected revision 与本次字段快照；M1 不允许改 `parent_id / node_type`，也不携 Idempotency-Key。字段 no-op
   采用服务端返回的同 revision。网络结果未知时先 refetch tree 对账：若节点 revision 已推进且冻结字段与 current 完全一致，则只
   收敛到该权威节点，不声称由哪次请求写入；若 revision 已推进但内容不同，则进入 reload-only conflict；若 revision 未推进，则
@@ -668,7 +681,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   `outline.delete:<uuidv7>`、trace、revision 与 body。删除不从 cache 乐观抹节点：成功后 invalidate/refetch；网络结果未知时先
   refetch，目标已不在 active tree 即视为删除目标达成，目标仍存在则保留原 identity，继续确认只能 same-key、same-body replay。
   `outline.has_children` 必须保留节点/表单、refetch 并提示自底向上删除，不得伪造级联确认。
-- 大纲和规则的 JSON 文本字段在创建和编辑时都须拒绝超出 JavaScript 安全整数范围的数字，提示长编号用字符串，避免发送已舍入的值。
+- 大纲和规则的结构化数据在创建和编辑时都须拒绝超出 JavaScript 安全整数范围的数字，避免发送已舍入的值。
 - Outline 的 revision 409 必须冻结本次本地表单/命令快照以及该响应的服务端 `current`；旧表单进入 conflict 状态并禁用保存，
   不自动改用 current revision 重试。用户可查看/复制本地修改；只有明确点击“加载服务端版本”后，表单才替换成 current 并恢复
   编辑，随后用户手工重做修改、以 current revision 发起新的 PATCH。M1 不提供“一键用本地覆盖”、自动 rebase/merge、三方
@@ -677,22 +690,23 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - Outline 三种 mutation 均以完整权威 tree refetch 收敛，不能由各 feature 分别维护 optimistic 树补丁；失效只命中当前项目的
   `qk.outlineTree(projectId)`，不得污染其它项目。
 - #427 打开已存安排，可查看关联或从目录按标题、位置选择原章。必须在选择后取得章节版本，由作者再点一次确认，不能默认选中同号章。安排未保存先保存。未知结果只查关系，旧窗口冲突须重新选择。关联后可看当时细纲，目录变化仍按原章查回。
-- Rule list 固定 20 条/页；完整 cache identity 是 project + 规范化 `chapter_number/volume_id`。Rules 页、Writer Rule 选择和作者意图
-  侧栏必须复用 `qk.rules()`，不得自己拼 key；cursor 只走 infinite pageParam。切换筛选时不展示旧 filter rows 冒充新结果。
+- Rule list 固定 20 条/页，按 project 和规范化 `chapter_number/volume_id` 复用 `qk.rules()`。cursor 只走 infinite pageParam。切换筛选时不展示旧 filter rows 冒充新结果。
+- 已建章的 Writer、发布、回退和意图侧栏统一读 [本章安排](../backend/api/m1-api-contract.md#103-目录历史与采纳)，用同一项目根键下的 `qk.chapterRule(projectId, chapterId)`。先核对原章与作品，只有位置匹配才比卷和章号。关联后失效本项目原章查询。侧栏保存附原章 ID，归属变化时保留输入并要求重新核对，不把旧输入套到另一份安排。
+- 外部助手授权的选择与确认均显示安排原位置的真实卷号、卷名、章号和版本，可预览本次会交出的梗概、叙述要求与结尾，不推测卷号或把新版本内容当成旧原文。
 - Rule create 一次点击冻结 `rule.create:<uuidv7>`、trace 与 request body；unknown 保留表单/identity，继续确认只允许
   same-key、same-body replay，不能按 chapter/内容猜测由本请求创建。create 的 `volume_id` 省略/null 表示让服务端解析默认卷，
   但 list filter 的 null 表示不过滤并在 HTTP query 省略该字段，两种 null 语义必须走不同 builder。已知 success/replay 后采用响应
   的真实 volume/Rule ID 并 prefix-invalidate；`rule.chapter_conflict` 没有 `current`，保留表单、按卷和章号精确重查。默认卷以服务端解析的卷为准。旧回执没有卷且查询不唯一时禁止猜测，只有结果唯一才
   展示已有行，不得误入 revision conflict dialog。create 允许空 `detailed_outline`，但页面明确提示该 Rule 尚不能用于 Writer。
-- Rules 页继续按完整字段保存：`writing_constraints` 与 `hook_design` 使用 JSON object 文本输入，非法 JSON、array/primitive、
+- Rules 页继续按完整字段保存。内部 `writing_constraints` 与 `hook_design` 使用 JSON object，非法 JSON、array/primitive、
   大小或 shared schema 不合法时零请求。二者在 PATCH 中都是完整字段替换，不是嵌套 merge；调用方必须从当前 Rule snapshot
   保留未编辑的受控 key，尤其不能在更新其它 hook 时擦除 `author_intents`。与当前 revision 逐字段相同的历史 intent 原样
   保留，包括已有摘要空白；新增或实际修改的 intent 仍按 shared 规则 trim，前后端共用目标规范化规则。
-  在规则页粘贴完整钩子对象时，省略 `author_intents` 表示未编辑该字段，表单从当前版本带回该列表后再校验完整请求。
+  处理完整钩子对象时，省略 `author_intents` 表示未编辑该字段，表单从当前版本带回该列表后再校验完整请求。
   显式提供列表时以输入为准，清空意图用空数组。若有既有意图 ID 被移除，保存前须确认，取消后保留输入且不写入。
   服务端仍完整替换 `hook_design`。
 - 结构化 AuthorIntent 专用交互只有 #188 编辑器侧栏拥有：六类 kind 表单、related Outline picker、payoff 条件与 review-basis 提示
-  不在 Rules 页复制。Rules 页只把完整 `hook_design` 当通用 JSON object 展示/编辑；两处都直接消费 #181 的 shared
+  不在 Rules 页复制。两处都直接消费 #181 的 shared
   `HookDesign/AuthorIntent` schema，不重建 DTO。
 - Rule PATCH 冻结 Rule ID、expected revision 与本次三个可变字段，不带 Idempotency-Key。success/no-op 采用响应 Rule 后
   prefix-invalidate，不 optimistic patch 任一 filter page。网络结果未知时以当前 Rule 的精确 chapter/volume filter refetch：
@@ -731,6 +745,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   入口，streaming/审核/终态禁用。成功后进入 REVIEWING，并以 `include_content=true` 刷新权威正文；已知失败后的 partial
   preview丢弃，未知结果按5分钟窗口只用原key对账；快速AutoReview或其它tab已推进时接受更高revision的合法current，不要求
   refetch瞬间仍为REVIEWING。
+  流内 `rule.not_found` 提示本次生成因安排归属变化已暂停，刷新本章安排。不得按旧安排自动重试或将预览当作正式版本。
 - M1 不显示“开始审核”按钮，也不从 React effect 调 `/review`。Writer/publish/revert 进入 REVIEWING 时后端已原子创建 durable
   auto request；AutoReview feature 全程只读 `ChapterResource`，不得创建 review task/key、调用 `/review` 或把状态复制进 Zustand。
 - AutoReview 状态模型只接受 shared 判别联合：legacy_unresolved 不带 request/source/task，仅提示历史依据缺失并停止轮询；
@@ -769,7 +784,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - **D2，决定只针对正式版 A**。有未发布草稿 B 时说明对象、提供对比和返回，确认前核实本页最新修改已有可靠副本。
   备份失败且无可靠副本时保留输入，停止新决定。用户可选“通过并保留草稿”。审批不发布、不删除、不批准 B，也不更新它的来源。
   三种决定都保留 B。按[启动恢复规则](editor-and-author-mode.md)重新核对后可继续手写。跨登录仍须本人授权，尚有工作稿时禁止旧式整章直写。
-- `[确认通过]`、`[修改章节]`、`[阻塞并修复上游]` 分别对应 `APPROVED / REVISING / BLOCKED`。每项都由作者主动选择，任何结论均不预选。M1 省略 `reason`。
+- `[确认通过]`、`[修改章节]`、`[暂停自动生成]` 分别对应 `APPROVED / REVISING / BLOCKED`。每项都由作者主动选择，任何结论均不预选。M1 省略 `reason`。
   首次明确提交时同步冻结 `chapter.review.decision.create:<uuidv7>`、trace 与 `{chapter_revision, review_report_id, decision}`。
   等待锁、确认及发送期间防重入。首发前任一依据失效即撤销本次授权，不能把旧决定改投新报告。
 - 普通网络 unknown 或 `request.idempotency_in_progress` 后进入 `outcome_unknown`，禁用三个新决定且不自动 POST；一次只读 Chapter

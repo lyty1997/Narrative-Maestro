@@ -533,7 +533,7 @@ describe("#243 Writer 结算", () => {
     const input = await terminal("failed");
     const meta = writerChapter({ status: "DRAFTING", draft_substate: "paused", revision: 4 });
     const requests = stub(() => writerJson(meta));
-    const error = new Error("当前项目列表失效失败");
+    const error = new Error("当前作品列表失效失败");
     vi.spyOn(client, "invalidateQueries").mockRejectedValueOnce(error);
     await expect(settleWriter(client, input, controller().signal)).rejects.toBe(error);
     expect(requests.map((r) => r.init.method)).toEqual(["GET"]);

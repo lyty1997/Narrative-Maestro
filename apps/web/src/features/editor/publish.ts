@@ -157,7 +157,7 @@ export class PublishController {
       await this.#readRule(seen);
       if (!this.sync.canPublish(edit)) throw new PublishChangedError();
       const policy = deriveReviewSubmissionPolicy(this.ports.basis(seen));
-      if (!policy.canConfirm) throw new PublishChangedError("本章规则不可用，请先检查创作规则。");
+      if (!policy.canConfirm) throw new PublishChangedError("暂时无法使用本章安排。请先到「章节安排」查看。");
       const suggestion = Object.freeze(suggestReview(seen.published, edit.content));
       // 已通过的章节即使改动较大，也要作者明确开启可选重审。
       const initialSubmit =
@@ -201,7 +201,7 @@ export class PublishController {
       if (this.#stop.signal.aborted) return;
       const state = this.sync.getSnapshot();
       if (!saved || state.kind !== "ready" || !this.sync.current(saved))
-        throw new PublishChangedError("未能确认这份正文已同步到云端，未发出保存版本请求。");
+        throw new PublishChangedError("还不能确定草稿是否已保存，暂未保存为正式版。");
       const hold = this.sync.hold(state);
       if (!hold) throw new PublishChangedError();
       const held = { hold, saved, policy };

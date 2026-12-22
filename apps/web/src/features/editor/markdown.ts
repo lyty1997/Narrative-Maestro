@@ -199,8 +199,8 @@ export function openMarkdown(source: string): MarkdownDocument {
     const reason =
       error instanceof UnsupportedMarkdown ||
       (error instanceof Error && error.message.includes("not supported by Markdown parser"))
-        ? "含有暂不支持的 Markdown 结构。"
-        : "无法安全转换这份 Markdown。";
+        ? "有些格式暂时无法显示。"
+        : "切换视图可能改变原文。";
     return { kind: "source", source, reason };
   }
 }

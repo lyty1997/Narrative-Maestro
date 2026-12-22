@@ -156,7 +156,7 @@ it.each(["保留", "修改", "清空"] as const)(
       });
 
       render(app());
-      const resume = await screen.findByRole("button", { name: "继续对账" });
+      const resume = await screen.findByRole("button", { name: "查看处理结果" });
       const restored = screen.getByRole("textbox", { name: "你的想法" });
       expect(restored).toHaveValue(mode === "保留" ? "海边的故事" : mode === "修改" ? "后续草稿" : "");
       await user.click(resume);
@@ -232,13 +232,13 @@ it("冲突后页面可实际刷新历史而不解冻回合或清空草稿", asyn
   const input = screen.getByRole("textbox", { name: "你的想法" });
   await user.type(input, "需要保留的草稿");
   await user.click(screen.getByRole("button", { name: /发送消息/u }));
-  await screen.findByText(/消息证据发生冲突/u);
+  await screen.findByText(/这条消息与对话记录不一致/u);
   const before = reads;
-  await user.click(screen.getByRole("button", { name: "重新读取历史" }));
+  await user.click(screen.getByRole("button", { name: "刷新对话记录" }));
   await waitFor(() => {
     expect(reads).toBe(before + 1);
   });
-  expect(screen.getByText(/消息证据发生冲突/u)).toBeInTheDocument();
+  expect(screen.getByText(/这条消息与对话记录不一致/u)).toBeInTheDocument();
   expect(input).toHaveValue("需要保留的草稿");
   expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
   expect(writes).toBe(1);
@@ -355,8 +355,8 @@ it.each(["当前", "保留"] as const)(
       });
       failReads = true;
       render(app(localClient));
-      await screen.findByText("历史读取失败");
-      const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
+      await screen.findByText("对话记录加载失败");
+      const list = screen.getByRole("list", { name: "对话记录（按时间排序）" });
       await waitFor(() => expect(within(list).getByText("保留的提问")).toBeInTheDocument());
       expect(within(list).getByText("稍后恢复的回复")).toBeInTheDocument();
       if (which === "保留") {
@@ -561,7 +561,7 @@ it("空历史中连续发送两轮后读取旧页，页面仍按服务端 sequen
   await user.click(screen.getByRole("button", { name: /发送消息/u }));
   await screen.findByText("回应第二轮");
   await user.click(await screen.findByRole("button", { name: "加载更早消息" }));
-  const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
+  const list = screen.getByRole("list", { name: "对话记录（按时间排序）" });
   await waitFor(() => {
     expect(within(list).getAllByRole("listitem")).toHaveLength(4);
   });
@@ -699,8 +699,8 @@ it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每�
 
   const user = userEvent.setup();
   render(app());
-  const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
-  const olderReplyRow = (await within(list).findByText("关联的提问尚未加载")).closest("li");
+  const list = screen.getByRole("list", { name: "对话记录（按时间排序）" });
+  const olderReplyRow = (await within(list).findByText("正在等待原问题显示")).closest("li");
   if (!olderReplyRow) throw new Error("缺少旧回复行");
   expect(olderReplyRow).toHaveAttribute("data-message-id", older.reply.id);
   expect(within(list).queryByText(older.user.content)).not.toBeInTheDocument();
@@ -709,7 +709,7 @@ it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每�
   if (!olderUserRow) throw new Error("缺少旧提问行");
   expect(olderUserRow).toHaveAttribute("data-message-id", older.user.id);
   await waitFor(() => {
-    expect(within(olderReplyRow).queryByText("关联的提问尚未加载")).not.toBeInTheDocument();
+    expect(within(olderReplyRow).queryByText("正在等待原问题显示")).not.toBeInTheDocument();
     expect(within(olderUserRow).queryByText("已送达 · 回复尚未确认")).not.toBeInTheDocument();
   });
   const cachedHistory = client.getQueryData<InfiniteData<DirectorHistoryPage, string | null>>(
@@ -743,7 +743,7 @@ it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每�
     request.path === historyPath &&
     request.cursor === null &&
     request.trace === original.trace;
-  const resume = await screen.findByRole("button", { name: "继续对账" });
+  const resume = await screen.findByRole("button", { name: "查看处理结果" });
   await waitFor(() => expect(resume).toBeEnabled());
   expect(requests.slice(requests.indexOf(original) + 1).some(isOriginalHistoryRead)).toBe(true);
   const resumeRequestIndex = requests.length;
@@ -751,7 +751,7 @@ it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每�
   await waitFor(() => {
     expect(requests.filter((request) => request.kind === "POST")).toHaveLength(3);
   });
-  await waitFor(() => expect(screen.queryByRole("button", { name: "继续对账" })).not.toBeInTheDocument());
+  await waitFor(() => expect(screen.queryByRole("button", { name: "查看处理结果" })).not.toBeInTheDocument());
   const loadMore = screen.queryByRole("button", { name: "加载更早消息" });
   if (loadMore) await user.click(loadMore);
   await waitFor(() => {

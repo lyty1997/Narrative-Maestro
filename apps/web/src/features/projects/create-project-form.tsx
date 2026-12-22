@@ -16,6 +16,7 @@ import * as React from "react";
 import { useId, type SubmitEvent } from "react";
 
 import { presentApiError } from "../../api/errors.ts";
+import { ErrorReferences } from "../../ui/app-error-state.tsx";
 import { ProjectCreateFormSchema } from "./api.ts";
 import {
   ProjectCreateInputError,
@@ -50,11 +51,11 @@ function isFormLocked(state: ProjectCreateState): boolean {
 function settlementMessage(reason: ProjectCreateSettlementReason): string {
   switch (reason) {
     case "processing":
-      return "相同创建操作仍在服务端处理中；继续时会复用原操作身份。";
+      return "这本书还在创建中，稍后点「继续创建」查看结果。";
     case "retryable_gitea":
-      return "版本存储服务暂不可用；继续时会复用原操作身份，不会创建第二个逻辑项目。";
+      return "暂时无法保存新作品。稍后点「继续创建」，不会重复建书。";
     case "network_unknown":
-      return "尚未确认创建结果；继续时会复用原操作身份与原表单内容。";
+      return "还不确定这本书是否建好。点「继续创建」查看结果，无需重新填写。";
     default: {
       const exhaustive: never = reason;
       return exhaustive;
@@ -92,7 +93,7 @@ export function CreateProjectForm({
   const presentation = error === null ? null : presentApiError(error);
   const message =
     state.kind === "succeeded" && state.refreshError !== null
-      ? "项目已创建，但项目列表刷新失败；已确认的项目 ID 仍可用于后续精确导航。"
+      ? "作品已创建。请刷新列表查看新书。"
       : error instanceof ProjectCreateInputError
         ? error.message
         : (presentation?.message ?? null);
@@ -103,10 +104,10 @@ export function CreateProjectForm({
   };
 
   return (
-    <form className={styles["form"]} onSubmit={submit} noValidate aria-label="创建项目">
+    <form className={styles["form"]} onSubmit={submit} noValidate aria-label="创建作品">
       <fieldset className={styles["fields"]} disabled={locked}>
         <label className={styles["field"]} htmlFor={`${id}-title`}>
-          项目标题
+          书名
           <input
             id={`${id}-title`}
             name="title"
@@ -138,7 +139,7 @@ export function CreateProjectForm({
         </label>
 
         <label className={styles["field"]} htmlFor={`${id}-guidance`}>
-          引导档位
+          引导方式
           <select
             id={`${id}-guidance`}
             name="guidance_level"
@@ -165,9 +166,9 @@ export function CreateProjectForm({
               controller.setAutoAdvance(event.currentTarget.checked);
             }}
           />
-          启用自动流程建议
+          让 Director 建议下一步
         </label>
-        <p className={styles["hint"]}>该开关不会跳过作者确认，也不会在本地推进项目阶段。</p>
+        <p className={styles["hint"]}>何时从灵感构思进入大纲规划，由你决定。</p>
       </fieldset>
 
       {state.kind === "settlement_pending" ? (
@@ -179,17 +180,7 @@ export function CreateProjectForm({
       {message === null ? null : (
         <div className={styles["error"]} role="alert">
           <span>{message}</span>
-          {presentation?.kind === "api_error" ? <code>{presentation.errorCode}</code> : null}
-          {presentation?.kind === "api_error" ? (
-            <dl className={styles["references"]}>
-              {presentation.references.map((reference) => (
-                <div key={reference.kind}>
-                  <dt>{reference.label}</dt>
-                  <dd>{reference.shortId}</dd>
-                </div>
-              ))}
-            </dl>
-          ) : null}
+          {presentation && <ErrorReferences references={presentation.references} />}
         </div>
       )}
 
@@ -217,7 +208,7 @@ export function CreateProjectForm({
                 ? "重新创建"
                 : state.kind === "succeeded"
                   ? "已创建"
-                  : "创建项目"}
+                  : "创建作品"}
         </button>
       )}
     </form>

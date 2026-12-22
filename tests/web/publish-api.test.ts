@@ -30,10 +30,10 @@ import { blocked } from "../helpers/draft-sync.ts";
 import { draftSamples as d } from "../helpers/draft-fixture.ts";
 import { partition, take } from "../helpers/local-drafts.ts";
 import { CHAPTER, OTHER, TASK, PROJECT, RULE, SHA, writerRule } from "../helpers/writer-fixture.ts";
-import { writerJson, writerFailure } from "../helpers/writer-stream.ts";
+import { planReply, writerJson, writerFailure } from "../helpers/writer-stream.ts";
 
 const publish = api + "/publish";
-const rules = "/api/v1/projects/" + PROJECT + "/rules?";
+const rules = "/api/v1/chapters/" + CHAPTER + "/plan";
 const draftKey = qk.chapterDraft(CHAPTER);
 const detail = qk.chapter(CHAPTER, true),
   metadata = qk.chapter(CHAPTER, false);
@@ -44,7 +44,7 @@ function setup() {
   const query = createDraftQuery(client, partition);
   const wire: { method: string; path: string; body: string; headers: Headers }[] = [];
   const csrf = vi.fn((): Response | Promise<Response> => writerJson({ csrf_token: "fixture" }));
-  const rule = vi.fn((): Response | Promise<Response> => historyReply(f.rule ? [f.rule] : []));
+  const rule = vi.fn((): Response | Promise<Response> => planReply(f.rule));
   const versions = vi.fn((): Response | Promise<Response> => historyReply(f.history));
   const read = vi.fn((): Response | Promise<Response> => writerJson(f.draft));
   const patch = vi.fn((data: string): Response | Promise<Response> =>
@@ -179,6 +179,19 @@ describe("#213 正文与审核资格", () => {
 });
 
 describe("#213 真实出站与重放", () => {
+  it("按确认关联送审，打开弹窗和出站前都回到原章核对", async () => {
+    t.rule.mockImplementation(() =>
+      planReply(writerRule({ volume_id: OTHER, chapter_number: 18 }), "confirmed")
+    );
+    const { proposal, command } = await t.prepare("关联后的正文");
+    await command.confirm(proposal, "新版本", true);
+    expect(command.state.kind).toBe("succeeded");
+    expect(t.wire.filter((w) => w.path === rules)).toHaveLength(2);
+    expect(JSON.parse(t.wire.find((w) => w.path === publish)?.body ?? "{}")).toMatchObject({
+      review_rule_id: RULE,
+      review_rule_revision: 7
+    });
+  });
   it.each([true, false])("B 已登记、无输入，明确重送，读取时审核已完成 %s", async (fast) => {
     const text = "- B\r\n- 𠮷\r\n";
     t.f.fast = fast;
@@ -312,10 +325,10 @@ describe("#213 请求各阶段的资格与读回", () => {
         }
       } finally {
         gate.finish(
-          historyReply(
+          planReply(
             reason === "unavailable"
-              ? []
-              : [writerRule(reason === "rule" ? { id: OTHER } : reason === "revision" ? { revision: 8 } : {})]
+              ? null
+              : writerRule(reason === "rule" ? { id: OTHER } : reason === "revision" ? { revision: 8 } : {})
           )
         );
       }

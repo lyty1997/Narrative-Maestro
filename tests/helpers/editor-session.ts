@@ -35,7 +35,7 @@ import { PublishFixture } from "./publish.ts";
 import { api, info, body, history, draft, report, receipt } from "./revert.ts";
 import { historyReply } from "./versions.ts";
 import { CHAPTER, PROJECT } from "./writer-fixture.ts";
-import { writerJson } from "./writer-stream.ts";
+import { planReply, writerJson } from "./writer-stream.ts";
 
 export const checkpoints = new Set<AuthTransitionCheckpointConsumer>();
 export const memories = new Set<AuthTransitionMemoryConsumer>();
@@ -68,7 +68,7 @@ export async function click(name: string): Promise<void> {
   const node = await screen.findByRole("button", { name });
   fireEvent.click(node);
 }
-export const source = () => screen.getByRole("textbox", { name: "Markdown 源码" });
+export const source = () => screen.getByRole("textbox", { name: "正文与格式标记" });
 export function change(value: string): void {
   fireEvent.change(source(), { target: { value } });
 }
@@ -152,7 +152,7 @@ export function editorFixture(initial: DraftResource = d.absent, changes: Partia
       if (path === info) return metadata();
       if (path === body) return chapter();
       if (path === draft) return read();
-      if (path.startsWith(project + "/rules?")) return historyReply(f.rule ? [f.rule] : []);
+      if (path === "/api/v1/chapters/" + CHAPTER + "/plan") return planReply(f.rule);
       if (path === history) return historyReply(f.history);
     }
     if (typeof init.body !== "string") throw Error("未约定的读取 " + path);

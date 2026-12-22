@@ -7,7 +7,8 @@
 "use client";
 
 import * as React from "react";
-import { SessionDate } from "../auth/session-date.tsx";
+import { useAuthSession } from "../auth/provider.tsx";
+import { formatSessionDate, SessionDate } from "../auth/session-date.tsx";
 import { versionNote } from "./version-evidence.tsx";
 import { RevertInputError, revertMessage } from "./revert-api.ts";
 import type { RevertProposal } from "./revert-authority.ts";
@@ -29,15 +30,18 @@ export function RevertDialog({
   const heading = React.useId();
   const hint = React.useId();
   const [submit, setSubmit] = React.useState(policy.defaultSubmit);
-  const [subject, setSubject] = React.useState("恢复到 " + target.sha.slice(0, 10));
-  let valid = true;
-  let message: string;
+  const { state } = useAuthSession();
+  const [subject, setSubject] = React.useState(() =>
+    state.kind === "authenticated"
+      ? "恢复到 " + formatSessionDate(target.created_at, state.session.user.timezone, "-", true) + " 的版本"
+      : "恢复历史版本"
+  );
+  let warning: string | null = null;
   try {
-    message = revertMessage(subject);
+    revertMessage(subject);
   } catch (error) {
     if (!(error instanceof RevertInputError)) throw error;
-    valid = false;
-    message = error.message;
+    warning = error.message;
   }
   React.useLayoutEffect(() => {
     const element = dialog.current;
@@ -60,50 +64,46 @@ export function RevertDialog({
         cancel();
       }}
     >
-      <h2 id={heading}>确认回退版本</h2>
-      <p>把目标正文恢复为正式版。内容变化时会生成新版本，历史记录仍保留。</p>
+      <h2 id={heading}>恢复到这个版本？</h2>
+      <p>将用所选正文替换当前正式版。正文有变化时会另存一版，历史版本都会保留。</p>
       <dl>
         <dt>当前章节版本</dt>
         <dd>{chapter.revision}</dd>
-        <dt>当前正式版</dt>
-        <dd>
-          <code>{chapter.git_ref ?? "暂无"}</code>
-        </dd>
-        <dt>目标版本</dt>
+        <dt>要恢复的版本</dt>
         <dd>
           <SessionDate instant={target.created_at} withTime />
         </dd>
-        <dd>
-          <code>{target.sha}</code>
-        </dd>
-        <dt>目标版本备注</dt>
-        <dd>{note || "未提供版本说明"}</dd>
-        {note !== target.message ? (
-          <dd>
-            <details>
-              <summary>查看完整记录</summary>
-              <p>{target.message}</p>
-            </details>
-          </dd>
-        ) : null}
+        <dt>这版的备注</dt>
+        <dd>{note || "未填写备注"}</dd>
       </dl>
+      <details>
+        <summary>查看两个版本的编号</summary>
+        <p>
+          当前正式版 <code>{chapter.git_ref ?? "暂无"}</code>
+        </p>
+        <p>
+          要恢复的版本 <code>{target.sha}</code>
+        </p>
+      </details>
       {chapter.has_unpublished_draft ? (
-        <p className={styles["warning"]}>回退会保留草稿，版本变化后需确认草稿来源。</p>
+        <p className={styles["warning"]}>现有草稿会保留。如果正式版有变化，继续写时可以对比两份稿件。</p>
       ) : null}
       <label className={styles["label"]}>
         恢复说明
         <input
-          aria-describedby={hint}
-          aria-invalid={!valid}
+          aria-describedby={warning ? hint : undefined}
+          aria-invalid={!!warning}
           value={subject}
           onChange={(event) => {
             setSubject(event.currentTarget.value);
           }}
         />
       </label>
-      <p id={hint} className={styles["hint"]}>
-        {message}
-      </p>
+      {warning ? (
+        <p id={hint} className={styles["warning"]} role="alert">
+          {warning}
+        </p>
+      ) : null}
       <label className={styles["option"]}>
         <input
           type="checkbox"
@@ -116,7 +116,7 @@ export function RevertDialog({
         恢复后重新提交审核
       </label>
       {policy.forced ? (
-        <p>无法核实当前规则和创作意图已经审核，必须重新提交审核。</p>
+        <p>没有适用于当前安排和创作意图的审核报告，恢复后会重新送审。</p>
       ) : submit ? (
         <p>即使正文相同，也会重新提交审核。</p>
       ) : (
@@ -127,17 +127,17 @@ export function RevertDialog({
       )}
       <div className={styles["actions"]}>
         <button type="button" ref={back} onClick={cancel}>
-          取消回退
+          取消恢复
         </button>
         <button
           type="button"
-          disabled={!valid}
+          disabled={!!warning}
           className={styles["confirm"]}
           onClick={() => {
             confirm(subject, submit);
           }}
         >
-          确认回退
+          确认恢复
         </button>
       </div>
     </dialog>

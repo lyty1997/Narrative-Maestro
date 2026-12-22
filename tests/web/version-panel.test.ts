@@ -15,7 +15,7 @@ import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { VersionPanel } from "../../apps/web/src/features/versions/version-panel.tsx";
 import { diffText } from "../../apps/web/src/features/versions/version-evidence.tsx";
 import { CopyText } from "../../apps/web/src/features/versions/copy-text.tsx";
-import { mountChapterWorkspace, setupChapterBrowser, pageReply } from "../helpers/chapter-workspace.ts";
+import { openVersionText, mountChapterWorkspace, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
 import {
   CHAPTER,
   SHA,
@@ -26,7 +26,7 @@ import {
   writerReviewed,
   writerRule
 } from "../helpers/writer-fixture.ts";
-import { writerJson, writerFailure, writerFetch } from "../helpers/writer-stream.ts";
+import { planReply, writerJson, writerFailure, writerFetch } from "../helpers/writer-stream.ts";
 import {
   latest,
   revision,
@@ -55,12 +55,12 @@ const select = (name: string, value: string): void => {
   fireEvent.change(screen.getByRole("combobox", { name }), { target: { value } });
 };
 const choose = async (sha: string) => {
-  fireEvent.click(await screen.findByRole("button", { name: "查看正文 " + sha }));
+  await openVersionText(sha);
 };
 const readOnly = (serve: (url: string) => Response | Promise<Response>) =>
   mountChapterWorkspace((path) => {
     if (path.includes("/versions") || path.includes("/diff?")) return serve(path);
-    if (path.includes("/rules?")) return pageReply([writerRule()]);
+    if (path.endsWith("/plan")) return planReply(writerRule());
     return writerJson(writerChapter({ ...(path.includes(OTHER) ? { id: OTHER, title: "另一章" } : {}) }));
   });
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
@@ -69,7 +69,7 @@ afterEach(() => {
   else Reflect.deleteProperty(navigator, "clipboard");
 });
 describe("#215 版本工作台", () => {
-  it("列表保留作者备注，生成记录和完整编号按需展开，同秒的不同版本也能分别选择", async () => {
+  it("保留作者备注，详情不显示内部标记，按需复制完整记录，同秒的不同版本也能分别选择", async () => {
     const generated = {
       ...initial,
       message: "[writer] draft: chapter 1\n\nNM-Task-Id: " + OTHER + "\nNM-Content-SHA256: " + "a".repeat(64)
@@ -81,14 +81,20 @@ describe("#215 版本工作台", () => {
     const list = within(await screen.findByRole("list", { name: "版本列表" }));
     expect(list.getByText("灯下初见")).toBeVisible();
     expect(list.getByText(OLDER)).not.toBeVisible();
-    const message = list.getByText(/NM-Task-Id/u);
-    expect(message).not.toBeVisible();
-    expect(list.getByText(earlier.message)).not.toBeVisible();
-    const detail = message.closest("details");
-    if (!detail) throw new Error("生成记录应保留在版本详情中");
-    fireEvent.click(within(detail).getByText("版本详情"));
-    expect(message).toBeVisible();
-    expect(message.textContent).toBe(generated.message);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const detail = list.getByText(OLDER).closest("details");
+    if (!detail) throw new Error("版本详情缺少编号");
+    for (const summary of list.getAllByText("版本详情")) fireEvent.click(summary);
+    expect(list.queryByText(/NM-Task-Id|NM-Content-SHA256|\[author\]|\[writer\]|Manual edit/u)).toBeNull();
+    const names = list
+      .getAllByRole("button", { name: /^查看正文/u })
+      .map((button) => button.getAttribute("aria-label"));
+    expect(new Set(names).size).toBe(3);
+    expect(names.join(" ")).not.toMatch(/[0-9a-f]{40}/u);
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.click(within(detail).getByRole("button", { name: "复制原始记录" }));
+    expect(writeText).toHaveBeenCalledWith(generated.message);
     expect(list.getByText(OLDER)).toBeVisible();
     const choices = within(screen.getByRole("combobox", { name: "起点版本" })).getAllByRole("option");
     const labels = choices.map((option) => option.textContent);
@@ -106,6 +112,8 @@ describe("#215 版本工作台", () => {
       "\n+++ " +
       SHA +
       "\n@@ -1,2 +1,2 @@\n----\n++++\n \n\\ No newline at end of file\n";
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     const diff = { ...difference(BASE, SHA), diff_unified: raw };
     await readOnly((path) => (path.includes("/diff?") ? writerJson(diff) : historyReply([latest, revision])));
     await open();
@@ -118,9 +126,29 @@ describe("#215 版本工作台", () => {
     expect(body?.textContent).not.toContain(SHA);
     expect(body?.textContent).toContain("----\n++++\n \n");
     expect(body?.textContent).toContain("末尾没有换行");
+    fireEvent.click(button("复制差异"));
+    expect(writeText).toHaveBeenLastCalledWith(body?.textContent);
     fireEvent.click(button("查看原始差异"));
     expect(view.querySelector("pre")?.textContent).toBe(raw);
     expect(diffText(diff)).toContain(raw);
+    fireEvent.click(button("复制原始差异"));
+    expect(writeText).toHaveBeenLastCalledWith(diffText(diff));
+    fireEvent.click(button("返回正文变化"));
+    expect(button("导出差异")).toBeVisible();
+  });
+  it("无法匹配版本方向时不直接铺开原始差异，仍允许主动查看原文", async () => {
+    const diff = { ...difference(), diff_unified: difference(SHA, BASE).diff_unified };
+    await readOnly((path) => (path.includes("/diff?") ? writerJson(diff) : historyReply([latest, revision])));
+    await open();
+    await screen.findByText(latest.message);
+    select("起点版本", BASE);
+    select("终点版本", SHA);
+    fireEvent.click(button("查看差异"));
+    const view = await screen.findByRole("region", { name: "历史版本差异" });
+    expect(view.querySelector("pre")).toBeNull();
+    expect(within(view).getByText(/暂时无法显示正文变化/u)).toBeVisible();
+    fireEvent.click(button("查看原始差异"));
+    expect(view.querySelector("pre")?.textContent).toBe(diff.diff_unified);
   });
   it("截断正文的选区标注不泄露邻区，导出失败回收地址且报告失败", async () => {
     await readOnly((path) =>
@@ -191,7 +219,7 @@ describe("#215 版本工作台", () => {
     fireEvent.click(await screen.findByRole("button", { name: "加载更多版本" }));
     await screen.findByText(initial.message);
     expect(screen.getByText("2026-12-14 01:23:45").getAttribute("datetime")).toBe(latest.created_at);
-    for (const value of ["生成", "作者发布", "回退", "作者 · 未记录", "作者 · " + OTHER]) {
+    for (const value of ["AI 起草", "作者保存", "恢复旧版", "作者编号 · 未记录", "作者编号 · " + OTHER]) {
       expect(
         within(screen.getByRole("list", { name: "版本列表" })).getAllByText(value).length
       ).toBeGreaterThan(0);
@@ -211,13 +239,18 @@ describe("#215 版本工作台", () => {
     expect(screen.getByLabelText("已选择的版本方向").textContent).toBe(BASE + " → " + SHA);
     fireEvent.click(button("查看差异"));
     const history = within(await screen.findByRole("region", { name: "历史版本差异" }));
-    expect(history.getByRole("alert").textContent).toContain("不完整");
+    expect(history.getByRole("alert").textContent).toContain("只显示了部分改动");
     expect(history.getByText("新增 31 行 · 删除 17 行")).toBeTruthy();
     const partial = diffText(difference(BASE, SHA, true));
     expect(partial).toContain("不完整");
     expect(partial).toContain(BASE + " → " + SHA);
     fireEvent.click(button("复制不完整差异"));
     await screen.findByText("已复制不完整差异");
+    expect(writeText).toHaveBeenCalledWith(
+      "【对比不完整，差异已截断】\n起点第 1 行 → 终点第 1 行\n-灯\n+舟\n"
+    );
+    fireEvent.click(button("查看原始差异"));
+    fireEvent.click(button("复制不完整的原始差异"));
     expect(writeText).toHaveBeenCalledWith(partial);
     fireEvent.click(button("交换方向"));
     await screen.findByRole("button", { name: "复制差异" });
@@ -254,10 +287,10 @@ describe("#215 版本工作台", () => {
           : writerJson(versionBody(revision))
     );
     await open();
-    expect(await screen.findByText("正在读取版本列表")).toBeTruthy();
+    expect(await screen.findByText("正在加载版本列表")).toBeTruthy();
     page.resolve(historyReply());
     await choose(SHA);
-    await screen.findByText("正在读取版本正文");
+    await screen.findByText("正在加载版本正文");
     await choose(BASE);
     await screen.findByText("正文 · " + revision.message);
     await act(async () => {
@@ -288,7 +321,7 @@ describe("#215 版本工作台", () => {
     await screen.findByText(title);
     expect(screen.queryByText("正文 · " + revision.message)).toBeNull();
     fail = false;
-    fireEvent.click(button("重新读取"));
+    fireEvent.click(button("刷新"));
     expect(await screen.findByText("正文 · " + latest.message)).toBeTruthy();
   });
   it.each([
@@ -351,8 +384,8 @@ describe("#215 版本工作台", () => {
     const app = await mountChapterWorkspace((path) =>
       path.includes("/versions")
         ? historyReply()
-        : path.includes("/rules?")
-          ? pageReply([writerRule()])
+        : path.endsWith("/plan")
+          ? planReply(writerRule())
           : writerJson(writerChapter({ id: CHAPTER.toUpperCase() }))
     );
     await open();

@@ -47,7 +47,7 @@ export function chapterPartitionKey(scope: ChapterPartition): string {
 export class ChapterLockUnavailableError extends Error {
   override readonly name = "ChapterLockUnavailableError";
   constructor() {
-    super("浏览器无法取得本章独占编辑权，当前仅可阅读。");
+    super("暂时无法编辑这一章，你仍可以阅读正文。");
   }
 }
 

@@ -329,7 +329,7 @@ it("空历史完成一次对话后，只有显式点击才推进一次阶段", a
   });
   expect(slot).toHaveAttribute("data-has-successful-pair", "true");
   expect(slot).toHaveAttribute("data-main-turn-pending", "false");
-  const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
+  const list = screen.getByRole("list", { name: "对话记录（按时间排序）" });
   const rows = within(list).getAllByRole("listitem");
   expect(rows).toHaveLength(2);
   expect(rows[0]).toHaveTextContent("一艘驶向远方的船");
@@ -337,7 +337,7 @@ it("空历史完成一次对话后，只有显式点击才推进一次阶段", a
   expect(rows[0]).not.toHaveTextContent("回复尚未确认");
   expect(rows[1]).toHaveTextContent("建议进入大纲阶段");
   expect(rows[1]).toHaveAttribute("data-message-id", reply.id);
-  expect(rows[1]).not.toHaveTextContent("关联的提问尚未加载");
+  expect(rows[1]).not.toHaveTextContent("正在等待原问题显示");
   expect(messages).toMatchObject([
     { role: "director", reply_to_message_id: turns[0]?.clientId, task_id: messages[1]?.task_id },
     { role: "user", id: turns[0]?.clientId }
@@ -379,7 +379,7 @@ it("真实页面只由一次点击推进；对话文本与 auto_advance 不产�
   expect(backend.requests.slice(backend.requests.indexOf("POST") + 1)).toContain("GET");
 });
 
-it.each(["success", "lost_after_commit"] as const)("%s 确定目标已达成后失效已有项目列表", async (outcome) => {
+it.each(["success", "lost_after_commit"] as const)("%s 确定目标已达成后失效已有作品列表", async (outcome) => {
   server(outcome === "success" ? {} : { first: outcome });
   const client = createAppQueryClient("browser");
   client.setQueryData(qk.projects(), { pages: [{ data: [baseProject] }], pageParams: [null] });
@@ -430,7 +430,7 @@ it("已确认推进后的旧阶段读取不能重新开放灵感阶段；随后�
   await waitFor(() => {
     expect(backend.requests.filter((request) => request === "GET").length).toBeGreaterThan(1);
   });
-  await waitFor(() => expect(screen.getByText("项目工作台加载失败")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("暂时无法打开作品")).toBeInTheDocument());
   expect(screen.queryByRole("button", { name: /发送消息/u })).not.toBeInTheDocument();
   expect(navigation.push).not.toHaveBeenCalled();
   expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
@@ -439,14 +439,14 @@ it("已确认推进后的旧阶段读取不能重新开放灵感阶段；随后�
   await waitFor(() => {
     expect(backend.requests.length).toBeGreaterThan(oldReads);
   });
-  await waitFor(() => expect(screen.getByText("项目工作台加载失败")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("暂时无法打开作品")).toBeInTheDocument());
   expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
   expect(navigation.push).not.toHaveBeenCalled();
   view.unmount();
   // 模拟离开页面后本地标志被缓存回收，已确认的写入证据仍属于当前 session。
   client.removeQueries({ queryKey: qk.projectReconciliation(projectId), exact: true });
   render(app(client));
-  await waitFor(() => expect(screen.getByText("项目工作台加载失败")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("暂时无法打开作品")).toBeInTheDocument());
   expect(screen.queryByRole("button", { name: /发送消息/u })).not.toBeInTheDocument();
   expect(projectReconciliationConstraintError(client, projectId)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "重新加载" }));
@@ -471,8 +471,8 @@ it("权威项目读取挂起时，工作台替换内容后仍能停止该读取"
   await waitFor(() => {
     expect(backend.projectReadSignals.length).toBeGreaterThan(0);
   });
-  expect(screen.getByText("正在确认项目阶段…")).toBeInTheDocument();
-  expect(screen.getByText("项目工作台加载失败")).not.toBeVisible();
+  expect(screen.getByText("正在查看创作进度…")).toBeInTheDocument();
+  expect(screen.getByText("暂时无法打开作品")).not.toBeVisible();
   const stop = screen.getByRole("button", { name: "停止等待" });
   const readsBeforeStop = backend.requests.filter((request) => request === "GET").length;
   fireEvent.click(stop);
@@ -498,7 +498,7 @@ it.each([
   const backend = server({ messages });
   render(app());
   const button = await screen.findByRole("button", { name: "进入大纲阶段" });
-  await screen.findByText("完成一组对话，且没有待处理的回合后即可进入大纲。");
+  await screen.findByText("先和 Director 聊一轮，等回复完成后就能进入大纲规划。");
   expect(button).toBeDisabled();
   fireEvent.click(button);
   expect(backend.writes).toHaveLength(0);
@@ -548,7 +548,7 @@ it("其他窗口先推进时显示服务端拒绝并刷新项目，不冒充本�
   const button = await screen.findByRole("button", { name: "进入大纲阶段" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
-  await screen.findByText(/project\.invalid_transition/u);
+  await screen.findByText(/暂时无法进入下一阶段/u);
   await waitFor(() => expect(document.querySelector('[data-project-status="OUTLINE"]')).toBeInTheDocument());
   expect(backend.eventCount()).toBe(0);
   expect(navigation.push).not.toHaveBeenCalled();
@@ -653,7 +653,7 @@ it("共享 turn 租约冲突可见，继续前读取项目并复用原决策", a
   const button = await screen.findByRole("button", { name: "进入大纲阶段" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
-  await screen.findByText(/director\.turn_in_progress/u);
+  await screen.findByText(/当前对话仍有回复正在生成/u);
   const retry = screen.getByRole("button", { name: "继续确认阶段" });
   const offset = backend.requests.length;
   fireEvent.click(retry);
@@ -673,7 +673,7 @@ it.each(["project.minimum_structure_missing", "auth.csrf_invalid"] as const)(
     const button = await screen.findByRole("button", { name: "进入大纲阶段" });
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
-    await screen.findByText(new RegExp(code.replace(".", "\\."), "u"));
+    await screen.findByText(code === "auth.csrf_invalid" ? /页面已过期/u : /还需要补充一些创作内容/u);
     expect(backend.eventCount()).toBe(0);
     expect(navigation.push).not.toHaveBeenCalled();
   }

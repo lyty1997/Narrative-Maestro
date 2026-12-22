@@ -7,15 +7,19 @@
  */
 
 import { DirectorMessageCreateRequestSchema } from "@narrative-maestro/shared";
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import * as React from "react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { presentApiError, shortenErrorReference } from "../../api/errors.ts";
-import type { IdempotencyKey } from "../../api/idempotency.ts";
-import { qk } from "../../api/query-keys.ts";
-import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
-import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
+import { ErrorReferences } from "../../ui/app-error-state.tsx";
+import {
+  EMPTY_DRAFT,
+  useProjectTurn,
+  useSessionDirectorDraft,
+  useSettleDirectorInput,
+  type DirectorDraft,
+  type DirectorDraftControl
+} from "./use-project-turn.ts";
 import { DirectorDestination } from "../cli/director-destination.tsx";
 import { answerLabel, nameNotice } from "../cli/byline.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
@@ -30,117 +34,44 @@ import {
 } from "./chat-model.ts";
 import { DirectorHistoryViewport } from "./history-viewport.tsx";
 import {
-  EMPTY_DIRECTOR_TURN_SNAPSHOT,
   type DirectorTurnController,
   type DirectorTurnSnapshot,
   type RetainedDirectorTurn
 } from "./turn-controller.ts";
-import { createProjectDirectorTurnController } from "./turn-ports.ts";
 import type { DirectorTurnState } from "./turn-reconciler.ts";
 import { useDirectorHistory, type DirectorHistoryQuery } from "./use-director-history.ts";
 import styles from "./director-chat.module.css";
 
-interface ControllerBinding {
-  readonly client: QueryClient;
-  readonly projectId: string;
-  readonly controller: DirectorTurnController;
-}
-
-interface DirectorDraft {
-  readonly value: string;
-  /** 只用于判断某次确认能否清除当前输入；请求身份仍由 turn owner 持有。 */
-  readonly submitted: { readonly key: IdempotencyKey; readonly original: string } | null;
-}
-
-interface DirectorDraftControl {
-  readonly value: DirectorDraft | undefined;
-  readonly update: (reducer: (current: DirectorDraft | undefined) => DirectorDraft) => void;
-}
-
-const EMPTY_DRAFT: DirectorDraft = Object.freeze({ value: "", submitted: null });
-
-/** 草稿只属于当前 session 和项目；空值也是用户可能主动清除过的状态。 */
-function useSessionDirectorDraft(projectId: string): DirectorDraftControl {
-  const client = useQueryClient();
-  const key = useMemo(() => qk.directorInput(projectId), [projectId]);
-  const value = useLocalQueryValue<DirectorDraft | undefined>(key, undefined);
-  const update = useCallback(
-    (reducer: (current: DirectorDraft | undefined) => DirectorDraft): void => {
-      if (isRetiredSessionQueryClient(client)) return;
-      const cache = client.getQueryCache();
-      const query = cache.build<DirectorDraft>(client, { queryKey: key, gcTime: Infinity });
-      if (isRetiredSessionQueryClient(client) || cache.get(query.queryHash) !== query) return;
-      const next = reducer(query.state.data);
-      if (!isRetiredSessionQueryClient(client) && cache.get(query.queryHash) === query) query.setData(next);
-    },
-    [client, key]
-  );
-  return useMemo(() => ({ value, update }), [value, update]);
-}
-
-const emptySnapshot = (): DirectorTurnSnapshot => EMPTY_DIRECTOR_TURN_SNAPSHOT;
-const noSubscription = (): (() => void) => () => undefined;
-
-/** 租约只在提交后的 effect 获得；StrictMode 重放或项目切换会释放对应旧租约。 */
-function useProjectTurn(projectId: string): {
-  readonly controller: DirectorTurnController | null;
-  readonly snapshot: DirectorTurnSnapshot;
-} {
-  const client = useQueryClient();
-  const [binding, setBinding] = useState<ControllerBinding | null>(null);
-  useEffect(() => {
-    const controller = createProjectDirectorTurnController(client, projectId);
-    setBinding({ client, projectId, controller });
-    return () => {
-      void controller.dispose().catch(() => undefined);
-    };
-  }, [client, projectId]);
-  const controller =
-    binding?.client === client && binding.projectId === projectId ? binding.controller : null;
-  const subscribe = useCallback(
-    (listener: () => void) => (controller ? controller.subscribe(listener) : noSubscription()),
-    [controller]
-  );
-  const read = useCallback(() => controller?.getSnapshot() ?? emptySnapshot(), [controller]);
-  const snapshot = useSyncExternalStore(subscribe, read, emptySnapshot);
-  return { controller, snapshot };
-}
-
 function turnDescription(turn: DirectorTurnState): string {
   switch (turn.status) {
     case "optimistic":
-      return "正在发送，等待服务端确认";
+      return "正在发送消息…";
     case "pending_reply":
       return "消息已送达，等待 Director 回复";
     case "processing":
       return turn.view.kind === "pending_reply" ? "消息已送达，正在核对回复" : "正在核对发送结果";
     case "retryable":
-      return "本轮尚未结算，可按原内容继续";
+      return "这条消息还没发完，可以重试";
     case "outcome_unknown":
-      return "发送结果尚未确认，服务端可能仍在处理";
+      return "还无法确认发送结果，Director 可能正在回复";
     case "succeeded":
-      return turn.settlement === null ? "消息对已出现，发送结果仍待确认" : "本轮已完成";
+      return turn.settlement === null ? "已看到回复，正在确认发送结果" : "本轮已完成";
     case "failed_final":
       return "本轮发送未成功";
     case "conflict":
-      return "消息证据发生冲突，请保留内容并刷新历史";
+      return "这条消息与对话记录不一致，请复制原文后刷新对话";
     default:
-      return "回合状态无法识别，请刷新后重试";
+      return "无法确认对话进度，请刷新后重试";
   }
 }
 
 function ErrorDetails({ error }: Readonly<{ error: unknown }>): React.ReactElement {
   const presentation = presentApiError(error);
   return (
-    <span>
+    <div>
       {presentation.message}
-      {presentation.kind === "api_error" ? `（${presentation.errorCode}）` : null}
-      {presentation.references.map((reference) => (
-        <span className={styles["reference"]} key={reference.kind}>
-          {reference.label} {reference.shortId}
-        </span>
-      ))}
-    </span>
+      <ErrorReferences references={presentation.references} />
+    </div>
   );
 }
 
@@ -206,44 +137,7 @@ export function DirectorChatView({
     };
   }, []);
 
-  useEffect(() => {
-    for (const { turn } of visibleDirectorTurns(snapshot)) {
-      const key = turn.intent.key;
-      // 历史只证明消息存在，不能证明它属于新 key；只有本轮同步结算能安全清除提交时的草稿。
-      if (
-        draftState?.submitted?.key === key &&
-        turn.status !== "conflict" &&
-        turn.settlement?.type === "sync_response" &&
-        (turn.view.kind === "pending_reply" || turn.view.kind === "paired")
-      ) {
-        updateDraft((current) => {
-          if (!current || current.submitted?.key !== key) return current ?? EMPTY_DRAFT;
-          return {
-            value: current.value === current.submitted.original ? "" : current.value,
-            submitted: null
-          };
-        });
-      } else if (turn.status === "failed_final" && draftState?.submitted?.key === key) {
-        updateDraft((current) =>
-          current?.submitted?.key === key ? { ...current, submitted: null } : (current ?? EMPTY_DRAFT)
-        );
-      }
-      if (
-        turn === snapshot.turn &&
-        draftState === undefined &&
-        turn.settlement === null &&
-        (turn.status === "retryable" || turn.status === "outcome_unknown" || turn.status === "succeeded")
-      ) {
-        updateDraft(
-          (current) =>
-            current ?? {
-              value: turn.intent.body.content,
-              submitted: { key, original: turn.intent.body.content }
-            }
-        );
-      }
-    }
-  }, [snapshot, draftState, updateDraft]);
+  useSettleDirectorInput(snapshot, draftState, updateDraft);
 
   function execute(operation: () => Promise<unknown>): void {
     setCommandError(null);
@@ -318,7 +212,7 @@ export function DirectorChatView({
         }}
       />
       <div className={styles["composerFooter"]}>
-        <span id={helpId}>{inputError ?? "保留草稿，直到本轮发送得到服务端确认。"}</span>
+        <span id={helpId}>{inputError ?? "消息送达前，输入的内容会保留在这里。"}</span>
         <div className={styles["composerActions"]}>
           {draft ? (
             <button
@@ -368,20 +262,20 @@ export function DirectorChatView({
 
       {history.error ? (
         <div className={styles["notice"]} role="alert">
-          <strong>历史读取失败</strong> <ErrorDetails error={history.error} />
+          <strong>对话记录加载失败</strong> <ErrorDetails error={history.error} />
           <button
             type="button"
             onClick={() => {
               execute(() => history.refetch());
             }}
           >
-            重新读取历史
+            刷新对话记录
           </button>
         </div>
       ) : null}
       {snapshot.historyError || snapshot.projectRefreshError ? (
         <div className={styles["notice"]} role="alert">
-          <strong>最新状态尚未读取成功。</strong>{" "}
+          <strong>暂时无法更新对话。</strong>{" "}
           <ErrorDetails error={snapshot.historyError ?? snapshot.projectRefreshError} />
           <button
             disabled={snapshot.busy}
@@ -390,7 +284,7 @@ export function DirectorChatView({
               if (controller) execute(() => controller.refreshResources());
             }}
           >
-            重新读取
+            刷新
           </button>
         </div>
       ) : null}
@@ -408,7 +302,7 @@ export function DirectorChatView({
               execute(() => history.refetch());
             }}
           >
-            重新读取历史
+            刷新对话记录
           </button>
         ) : null}
         {history.hasNextPage ? (
@@ -431,7 +325,7 @@ export function DirectorChatView({
       >
         {history.isPending && !projection ? (
           <p className={styles["empty"]} role="status">
-            正在读取对话记录…
+            正在加载对话记录…
           </p>
         ) : !history.error && messages.length === 0 && optimistic.length === 0 ? (
           <div className={styles["empty"]}>
@@ -440,7 +334,7 @@ export function DirectorChatView({
             <p>写下一个想法，无论它是一句话还是一个尚未成形的世界。</p>
           </div>
         ) : null}
-        <ol className={styles["messages"]} aria-label="按时间顺序排列的对话记录">
+        <ol className={styles["messages"]} aria-label="对话记录（按时间排序）">
           {messages.map((message) => (
             <li
               className={styles["message"]}
@@ -458,7 +352,7 @@ export function DirectorChatView({
                   <span>已送达 · 回复尚未确认</span>
                 ) : null}
                 {message.role === "director" && projection?.replyTarget(message.id)?.kind === "unresolved" ? (
-                  <span>关联的提问尚未加载</span>
+                  <span>正在等待原问题显示</span>
                 ) : null}
               </div>
               <div className={styles["bubble"]}>{message.content}</div>
@@ -487,7 +381,7 @@ export function DirectorChatView({
       snapshot.turn &&
       ["optimistic", "processing", "pending_reply"].includes(snapshot.turn.status) ? (
         <p className={styles["typing"]} role="status">
-          Director 正在处理本轮消息…
+          Director 正在回复…
         </p>
       ) : null}
 
@@ -507,18 +401,17 @@ export function DirectorChatView({
             <div role={turn.status === "conflict" || turn.status === "failed_final" ? "alert" : "status"}>
               <strong>{turnDescription(turn)}</strong>
               {canDetach && snapshot.activeRequest === "post" ? (
-                <p>停止等待后，服务端可能仍在处理本轮消息。</p>
+                <p>停止等待后，Director 仍可能回复。</p>
               ) : null}
               {canDetach && snapshot.activeRequest === "get" && turn.settlement !== null ? (
-                <p>停止读取不会丢失已确认的结果。</p>
+                <p>停止等待不会删除已保存的回复。</p>
               ) : null}
               {turn.view.kind === "absent" ? <p>原内容：{turn.intent.body.content}</p> : null}
-              {error ? (
-                <p>
-                  <ErrorDetails error={error} />
-                </p>
-              ) : null}
-              <span className={styles["reference"]}>追踪编号 {shortenErrorReference(traceId)}</span>
+              {error ? <ErrorDetails error={error} /> : null}
+              <details className={styles["reference"]}>
+                <summary>查看对话编号</summary>
+                {shortenErrorReference(traceId)}
+              </details>
             </div>
             {controller && canContinueDirectorTurn(turn) ? (
               <button
@@ -532,7 +425,7 @@ export function DirectorChatView({
                   );
                 }}
               >
-                {turn.status === "retryable" ? "按原内容重试" : "继续对账"}
+                {turn.status === "retryable" ? "按原内容重试" : "查看处理结果"}
               </button>
             ) : null}
             {canDetach ? (
@@ -551,16 +444,14 @@ export function DirectorChatView({
 
       {projectStatus !== "INSPIRATION" ? (
         <p className={styles["readOnly"]} role="status">
-          {canUseCli
-            ? "在大纲阶段，请选择已授权的外部助手继续提问。"
-            : "当前项目阶段不支持发送 Director 消息。"}
+          {canUseCli ? "在大纲阶段，请选择已授权的外部助手继续提问。" : "这个阶段暂时不能向 Director 提问。"}
         </p>
       ) : null}
       {explicitChoice ? (
         <p className={styles["readOnly"]}>
           {unownedPending
-            ? "最新消息仍可能收到回复；开始新一轮不会取消已有处理。"
-            : "上一轮仍可能完成；发送新一轮会保留旧结果供继续对账。"}
+            ? "上一条消息仍可能收到回复。另发一条不会取消上一条。"
+            : "上一个问题可能还会收到回复。再问一次，两次的回复都会保留。"}
         </p>
       ) : null}
       {commandError ? (

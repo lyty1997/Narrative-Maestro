@@ -26,7 +26,7 @@ import {
   readFreshChapterDetail,
   type ChapterRoute
 } from "../chapters/use-chapter-detail.ts";
-import { readCurrentRuleList, readFreshRuleChapter } from "../rules/use-rule-list.ts";
+import { readCurrentChapterPlan, readFreshChapterPlan } from "../rules/chapter-plan.ts";
 import { deriveWriterAction, type WriterOperation } from "./action.ts";
 import {
   WriterAttemptController,
@@ -60,7 +60,7 @@ export const IDLE_WRITER: WriterView = {
 
 const STAGES = {
   queued: "等待生成",
-  assembling_context: "正在整理上下文",
+  assembling_context: "正在整理写作材料",
   calling_provider: "正在准备生成",
   streaming: "正在生成正文",
   committing_git: "正在保存正文",
@@ -71,9 +71,10 @@ const STAGES = {
 function streamMessage(code: WriterStreamErrorCode | null): string {
   if (!code) return "本次生成已取消。";
   if (code === "content_safety.generated_blocked") return "生成内容未通过安全检查，未保存本次正文。";
-  if (code === "writer.lease_lost") return "生成任务已失去执行权，请确认当前章节版本。";
+  if (code === "writer.lease_lost") return "这次生成已中断，请查看本章的最新版本。";
+  if (code === "rule.not_found") return "安排的归属已变更，本次生成已暂停。请重新核对本章安排。";
   const known = ErrorCodeSchema.safeParse(code);
-  return known.success ? formatErrorMessage(known.data) : "生成服务未完成本次请求，未保存本次正文。";
+  return known.success ? formatErrorMessage(known.data) : "这次没有写完，生成的正文未保存。";
 }
 
 function progressMessage({ state }: WriterAttemptUpdate): string {
@@ -82,7 +83,7 @@ function progressMessage({ state }: WriterAttemptUpdate): string {
   if (stage && stage !== "streaming" && state.progress.sequence === state.lastSequence) return STAGES[stage];
   const thinking = state.preview.diagnosticThinkingChunks;
   if (thinking.kind === "segment" && thinking.value.sequence === state.lastSequence) return "思考中";
-  return state.preview.contentChunks.count > 0 ? "正在生成正文" : stage ? STAGES[stage] : "已连接，等待生成";
+  return state.preview.contentChunks.count > 0 ? "正在生成正文" : stage ? STAGES[stage] : "正在准备写作";
 }
 
 function displayUsage(state: WriterAttemptUpdate["state"]): readonly string[] {
@@ -166,7 +167,7 @@ export class WriterFlow {
     if (this.#owner.signal.aborted) return;
     const { receiving, state } = update;
     if (!receiving || state.lastSequence === 0 || state.streamError) {
-      this.#show("reading", !receiving ? "正在连接生成服务" : progressMessage(update), {
+      this.#show("reading", !receiving ? "正在准备写作" : progressMessage(update), {
         receiving,
         desynced: state.desynced,
         usage: displayUsage(state)
@@ -193,7 +194,7 @@ export class WriterFlow {
 
   #progress = (progress: WriterRecoveryProgress): void => {
     if (progress.kind === "attempt") this.#observe(progress.update);
-    else this.#show("checking", `正在核对后台生成结果 · 第 ${String(progress.round)} 次查询`);
+    else this.#show("checking", `正在查看生成结果…`);
   };
 
   #run(work: () => Promise<void>): void {
@@ -220,7 +221,7 @@ export class WriterFlow {
           this.#show(
             "fault",
             error instanceof WriterSettlementError
-              ? "已收到生成结果，但章节版本或审核依据不一致。请刷新页面核对。"
+              ? "生成期间章节或审核内容有了变化。请刷新页面，查看最新版本。"
               : "无法确认生成结果，请刷新页面核对当前章节。"
           );
         }
@@ -241,12 +242,8 @@ export class WriterFlow {
   #isCurrent(operation: WriterOperation): boolean {
     const chapter = readWriterChapter(this.client, this.route);
     if (chapter?.revision !== operation.body.chapter_revision) return false;
-    const rules = readCurrentRuleList(this.client, {
-      projectId: this.route.projectId,
-      chapterNumber: chapter.chapter_number,
-      volumeId: chapter.volume_id.toLowerCase()
-    });
-    const entry = deriveWriterAction({ ...this.route, chapter, rules, interactive: true });
+    const plan = readCurrentChapterPlan(this.client, chapter);
+    const entry = deriveWriterAction({ ...this.route, chapter, plan, interactive: true });
     return (
       entry.kind === "ready" &&
       entry.basis.ruleId === operation.body.rule_id &&
@@ -283,18 +280,10 @@ export class WriterFlow {
 
   async #readEntry(signal: AbortSignal): Promise<"streaming" | "idle"> {
     const chapter = await readFreshChapterDetail(this.client, this.route, false, signal);
-    const entry = deriveWriterAction({ ...this.route, chapter, interactive: true, rules: undefined });
+    const entry = deriveWriterAction({ ...this.route, chapter, interactive: true, plan: undefined });
     if (entry.kind === "streaming") return "streaming";
     if (entry.kind === "unavailable" && entry.reason === "rule") {
-      await readFreshRuleChapter(
-        this.client,
-        {
-          projectId: this.route.projectId,
-          chapterNumber: chapter.chapter_number,
-          volumeId: chapter.volume_id.toLowerCase()
-        },
-        signal
-      );
+      await readFreshChapterPlan(this.client, chapter, signal);
     }
     return "idle";
   }
@@ -303,7 +292,7 @@ export class WriterFlow {
     if (this.#state.phase !== "rejected") return;
     this.#run(async () => {
       if (this.#terminal) return this.#settle(this.#terminal);
-      this.#show("checking", "正在重新读取章节");
+      this.#show("checking", "正在刷新章节");
       const entry = await withQueryReadTimeout(this.#owner.signal, (signal) => this.#readEntry(signal)).catch(
         (error: unknown) => {
           // 生成已被拒绝，只有本次 GET 未完成。业务错误仍由统一分支展示错误码对应的文案与编号。
@@ -316,7 +305,7 @@ export class WriterFlow {
         }
       );
       if (entry === "rejected") {
-        this.#show("rejected", "暂时无法读取章节或规则，请重新读取。");
+        this.#show("rejected", "暂时读不到章节或本章安排，请重新加载。");
         return;
       }
       if (entry === "streaming") return this.#watch();
@@ -337,7 +326,7 @@ export class WriterFlow {
 
   stopReceiving(): void {
     if (this.#attempt.stopReceiving() || this.#recovery?.stopReceiving())
-      this.#show("checking", "本页已停止接收，后台任务仍可继续。");
+      this.#show("checking", "预览已关闭，正文可能仍在生成。");
   }
 
   async #finish(result: WriterRecoveryResult): Promise<void> {
@@ -345,7 +334,7 @@ export class WriterFlow {
     if (result.kind === "outcome_unknown") {
       const message =
         result.cause instanceof ApiError ? presentApiError(result.cause).message : "暂时无法确认生成结果。";
-      this.#show("unknown", message + "可继续核对同一任务。");
+      this.#show("unknown", message + "可以稍后查看这次的结果。");
       return;
     }
     if (result.kind === "terminal") return this.#settle(result);
@@ -354,13 +343,13 @@ export class WriterFlow {
 
   async #settle(terminal: WriterTerminal): Promise<void> {
     this.#terminal = terminal;
-    this.#show("settling", "正在读取当前章节", {
+    this.#show("settling", "正在加载当前章节", {
       desynced: terminal.state.desynced,
       usage: displayUsage(terminal.state)
     });
     const result = await settleWriter(this.client, terminal, this.#owner.signal);
     if (result.kind === "outcome_unknown") {
-      this.#show("unknown", "生成任务已结束，暂时无法确认当前版本。继续对账只会重新读取章节。");
+      this.#show("unknown", "生成已结束，暂时读不到最新版本。查看结果不会再次生成正文。");
       return;
     }
     this.#terminal = undefined;

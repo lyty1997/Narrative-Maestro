@@ -19,6 +19,7 @@ import {
 } from "react";
 
 import { presentApiError } from "../../api/errors.ts";
+import { ErrorReferences } from "../../ui/app-error-state.tsx";
 import { useAppPathname, useAppRouter } from "../../api/navigation.ts";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { workspaceModuleFromPathname, workspaceModulePath } from "../workspace/routes.ts";
@@ -122,7 +123,7 @@ export function StageAdvanceProvider({
         >
           {waiting ? (
             <>
-              <span>{snapshot.phase === "submitting" ? "正在提交阶段决策…" : "正在确认项目阶段…"}</span>
+              <span>{snapshot.phase === "submitting" ? "正在进入大纲规划…" : "正在查看创作进度…"}</span>
               <button
                 className={styles["recoveryStop"]}
                 type="button"
@@ -135,7 +136,9 @@ export function StageAdvanceProvider({
             </>
           ) : (
             <>
-              <span>{snapshot.confirmed ? "推进已确认，请重新读取项目阶段。" : "项目阶段尚未确认。"}</span>
+              <span>
+                {snapshot.confirmed ? "已进入大纲规划，请刷新页面。" : "暂时无法确认是否已进入大纲规划。"}
+              </span>
               <button
                 className={styles["recoveryStop"]}
                 type="button"
@@ -211,20 +214,18 @@ export function StageAdvanceAction({
         </button>
       ) : null}
       {!allowed && !continuing && !busy && project.status === "INSPIRATION" ? (
-        <p>完成一组对话，且没有待处理的回合后即可进入大纲。</p>
+        <p>先和 Director 聊一轮，等回复完成后就能进入大纲规划。</p>
       ) : null}
       {snapshot.phase === "unknown" ? (
-        <p role="status">推进结果尚未确认；继续确认会保留原决策身份。</p>
+        <p role="status">还不确定是否已进入大纲规划，请点「继续确认阶段」。</p>
       ) : null}
-      {snapshot.phase === "retryable" ? <p role="status">可在当前对话完成后按原决策重试。</p> : null}
-      {snapshot.phase === "refresh_failed" ? (
-        <p role="status">推进结果已确认，项目阶段仍需重新读取。</p>
-      ) : null}
+      {snapshot.phase === "retryable" ? <p role="status">等 Director 回复后再试。</p> : null}
+      {snapshot.phase === "refresh_failed" ? <p role="status">已进入大纲规划。请刷新页面查看。</p> : null}
       {presentation ? (
-        <p role="alert">
+        <div role="alert">
           {presentation.message}
-          {presentation.kind === "api_error" ? `（${presentation.errorCode}）` : null}
-        </p>
+          <ErrorReferences references={presentation.references} />
+        </div>
       ) : null}
     </div>
   );

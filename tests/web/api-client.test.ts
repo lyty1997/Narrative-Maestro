@@ -370,7 +370,7 @@ describe("requestJson", () => {
     expect(calls).toHaveLength(4);
   });
 
-  it("同一登录 epoch 复用内存 token，显式 epoch reset 后重新读取", async () => {
+  it("同一登录 epoch 复用内存 token，显式 epoch reset 后刷新", async () => {
     let csrfReads = 0;
     const { calls } = stubFetch((call) => {
       if (call.input === "/api/auth/csrf") {

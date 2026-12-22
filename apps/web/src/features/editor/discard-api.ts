@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：只按作者所见草稿版本生成一次丢弃请求，核验真实清理与无稿响应。
+ * 文件摘要：按作者所见版本冻结丢弃或撤销请求，核验真实清理与无稿响应。
  */
 
 import {
@@ -35,10 +35,12 @@ export interface DiscardOperation {
   readonly identity: Readonly<{ traceId: string; idempotencyKey: IdempotencyKey }>;
 }
 
-export function freezeDiscard(seen: EditorSnapshot): DiscardOperation {
+export function freezeDiscard(seen: EditorSnapshot, undo = false): DiscardOperation {
   return Object.freeze({
     chapterId: seen.scope.chapterId,
-    body: Object.freeze(DraftDiscardRequestSchema.parse({ draft_revision: seen.baseline.draft_revision })),
+    body: Object.freeze(
+      DraftDiscardRequestSchema.parse(undo ? seen.baseline : { draft_revision: seen.baseline.draft_revision })
+    ),
     identity: Object.freeze({
       traceId: createUuidV7(),
       idempotencyKey: createIdempotencyKey("chapter.draft.discard")

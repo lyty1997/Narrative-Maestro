@@ -46,7 +46,7 @@ describe("API error presentation", () => {
     expect(presentApiError(error)).toEqual({
       kind: "api_error",
       errorCode: "request.body_too_large",
-      message: "提交内容过大，最大允许 4096 字节。",
+      message: "提交内容过大，请缩短后再试。每次最多提交 4 KB。",
       httpStatus: 413,
       references: [
         { kind: "request", label: "请求编号", shortId: "018f0000…0191" },
@@ -56,14 +56,15 @@ describe("API error presentation", () => {
     expect(shortenErrorReference(REQUEST_ID)).toBe("018f0000…0191");
   });
 
-  it("纯 formatter 对缺失、布尔与超长参数给出有界确定结果", () => {
-    expect(formatErrorMessage("request.body_too_large")).toBe("提交内容过大，最大允许 未知 字节。");
-    expect(
-      formatErrorMessage("request.body_too_large", {
-        max_bytes: "x".repeat(100),
-        ignored: true
-      })
-    ).toBe(`提交内容过大，最大允许 ${"x".repeat(77)}… 字节。`);
+  it("提交内容过大时只展示可信的大小上限，仍给出可执行的提示", () => {
+    const code = "request.body_too_large";
+    expect(formatErrorMessage(code)).toBe("提交内容过大，请缩短后再试。");
+    for (const invalid of ["x".repeat(100), "4096", true, null, 0, -1, 3.5, 2 ** 54]) {
+      expect(formatErrorMessage(code, { max_bytes: invalid })).toBe("提交内容过大，请缩短后再试。");
+    }
+    expect(formatErrorMessage(code, { max_bytes: 120 })).toContain("120 字节");
+    expect(formatErrorMessage(code, { max_bytes: 32 * 1024 })).toContain("32 KB");
+    expect(formatErrorMessage(code, { max_bytes: 4 * 1024 * 1024 })).toContain("4 MB");
   });
 
   it("只格式化一次读取并校验过的 own params 快照", () => {
@@ -94,9 +95,9 @@ describe("API error presentation", () => {
       traceId: TRACE_ID
     });
 
-    expect(getterPresentation.message).toBe("提交内容过大，最大允许 4096 字节。");
+    expect(getterPresentation.message).toBe("提交内容过大，请缩短后再试。每次最多提交 4 KB。");
     expect(getterReads).toBe(1);
-    expect(inheritedPresentation.message).toBe("提交内容过大，最大允许 未知 字节。");
+    expect(inheritedPresentation.message).toBe("提交内容过大，请缩短后再试。");
     expect(inheritedPresentation.message).not.toContain("原型属性");
   });
 

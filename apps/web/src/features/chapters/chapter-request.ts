@@ -6,7 +6,7 @@
 
 import { hashKey, matchQuery, type QueryClient } from "@tanstack/react-query";
 import { ApiClientContractError, ApiError } from "../../api/client.ts";
-import { chapterReadPrefixes, qk } from "../../api/query-keys.ts";
+import { chapterReadPrefixes, isChapterRuleKey, qk } from "../../api/query-keys.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { ChapterDetailContractError, ChapterProjectMismatchError } from "./detail-api.ts";
 import {
@@ -45,6 +45,8 @@ export function observeChapterQueries(
     const key = event.query.queryHash;
     if (event.action.type === "error") {
       const error: unknown = event.action.error;
+      if (isChapterRuleKey(event.query.queryKey) && !isChapterRuleKey(event.query.queryKey, route.chapterId))
+        return;
       if (key !== metadata && key !== body) {
         if (lostChapterAccess(error) && related.some((queryKey) => matchQuery({ queryKey }, event.query)))
           revoke("unverified");

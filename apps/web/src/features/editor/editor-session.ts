@@ -241,7 +241,7 @@ export class EditorSession {
       return;
     }
     const sync = DraftSync.open(start, store, lease, query);
-    if (!sync) throw new DraftReadMismatchError("无法核实工作稿归属或当前版本，已停止编辑。");
+    if (!sync) throw new DraftReadMismatchError("暂时无法确认这份工作稿是否属于本章的最新版本，编辑已暂停。");
     const attach = editorAccess(
       sync,
       store,
@@ -271,9 +271,7 @@ export class EditorSession {
   }
 
   readonly #revoke = (): void => {
-    this.#fail(
-      new ChapterDetailContractError("无法继续核实章节访问权限，已停止编辑。请重新核对，最新修改可能未保存。")
-    );
+    this.#fail(new ChapterDetailContractError("暂时无法确认能否继续编辑这章，最新修改可能还没保存。"));
   };
 
   #fail(error: unknown): void {

@@ -147,25 +147,24 @@ function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProv
       ? JSON.stringify(
           request.messages[0]?.content.startsWith("为本轮写作委托")
             ? {
-                reply: "当前是模拟演示。我会准备一份示例稿，你可以继续写，稍后再比较。原稿会保留。",
+                reply: "我会写一份示例稿。你可以继续写，等稿子准备好，再对照原文挑选喜欢的部分。",
                 outline: "城里最后一次钟响时，守门人必须选出下一位接班人。",
                 chapter_plan: "从守门人收到一封没有署名的信写起，以钟声打断他的决定。"
               }
             : {
-                reply:
-                  "我们可以先聊聊人物的选择。要让我直接写一版，请选起草、接写或改写，并指定要写的章节或段落。"
+                reply: "不妨先想想，主角做了什么选择，才让事情变得不可收拾？也可以选一章，让我先写一版。"
               }
         )
       : request.taskKind === "director_inspiration"
-        ? "这个核心愿望很清楚。接下来可以先确认：主角最想夺回的是权力、尊严，还是某个具体的人？不同答案会决定故事的第一重冲突。"
+        ? "主角最想要什么？如果只能在愿望和最在乎的人之间选一个，主角会怎么选？"
         : request.taskKind === "director_side_query"
-          ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
+          ? "可以先给主角一件眼下非做不可的事。比如，天亮前要找到寄信人。读者就知道主角为何连夜出门了。"
           : request.taskKind === "chapter_review"
             ? deterministicReviewerMockContent(request.messages)
             : [
                 "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
                 "",
-                "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
+                "主人公停在门前。信上说，听到第十二声钟响才能敲门。第十一声刚落，门却从里面开了。"
               ].join("\n");
   const inputCharacters = request.messages.reduce((total, message) => total + message.content.length, 0);
   const inputTokens = Math.max(1, Math.ceil(inputCharacters / 2));

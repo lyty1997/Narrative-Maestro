@@ -36,14 +36,14 @@ import {
 import { delayedRead } from "../helpers/browser-chapter-locks.ts";
 import { userSession } from "../helpers/local-drafts.ts";
 import { route, info, body, draft } from "../helpers/revert.ts";
-import { CHAPTER, OTHER, RULE, SHA, VOLUME, writerChapter } from "../helpers/writer-fixture.ts";
+import { CHAPTER, OTHER, RULE, SHA, writerChapter } from "../helpers/writer-fixture.ts";
 import { writerJson, writerFailure } from "../helpers/writer-stream.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
 setupEditorRoute();
 
 const work = "在城门下等他。\n第二封信𠮷。";
 const old = "上次登录的私稿。";
-const field = () => screen.findByRole("textbox", { name: "富文本正文" });
+const field = () => screen.findByRole("textbox", { name: "正文编辑区" });
 const action = (name: string) => screen.queryByRole("button", { name });
 const confirm = "允许检查本机副本";
 
@@ -63,7 +63,7 @@ describe("#214 权威读取与实际章节槽位", () => {
     expect(checks).toContain(info);
     expect(checks).toContain(body);
     // 启动三份正文读取结束后，侧栏才核对本次编辑期的精确规则。
-    const exactRule = project + "/rules?limit=20&chapter_number=4&volume_id=" + VOLUME;
+    const exactRule = "/api/v1/chapters/" + CHAPTER + "/plan";
     expect(checks.slice(checks.indexOf(draft))).toEqual([draft, exactRule, exactRule]);
     expect(app.requests.filter((r) => r.path === exactRule).map((r) => r.init.signal?.aborted)).toEqual([
       true,
@@ -72,7 +72,7 @@ describe("#214 权威读取与实际章节槽位", () => {
     expect(app.client.getQueryData(qk.chapter(CHAPTER, false))).not.toHaveProperty("content_markdown");
     expect(app.client.getQueryData(qk.chapter(CHAPTER, true))).toMatchObject({ content_markdown: official });
     expect(app.client.getQueryData(qk.chapterDraft(CHAPTER))).toEqual(d.absent);
-    await click("查看源码");
+    await click("显示格式标记");
     expect(source()).toHaveValue(official.replaceAll("\r\n", "\n"));
     await click("退出编辑");
     await click("保留草稿稍后再编");
@@ -125,13 +125,13 @@ describe("#214 权威读取与实际章节槽位", () => {
           expect(button(entry)).toBeEnabled();
         });
       await click(status === "BACKLOG" ? "开始写作" : status === "DRAFTING" ? "改为手写" : entry);
-      await click("查看源码");
+      await click("显示格式标记");
       expect(source()).toHaveValue(blank ? "" : official.replaceAll("\r\n", "\n"));
       expect(t.writes).toEqual([]);
       expect(action("保存版本")).toBeNull();
       change(work);
       await click("保存工作稿");
-      await screen.findByText(/草稿已保存到云端/u);
+      await screen.findByText(/草稿已保存到作品/u);
       expect(savedLocal()?.working).toMatchObject({
         content: work,
         sync_status: "synced_to_l2",
@@ -152,7 +152,7 @@ describe("#214 权威读取与实际章节槽位", () => {
       expect(action("保存版本")).toBeNull();
       change("");
       await click("保存工作稿");
-      await screen.findByText(/草稿已保存到云端/u);
+      await screen.findByText(/草稿已保存到作品/u);
       expect(savedLocal()?.working).toMatchObject({
         content: "",
         sync_status: "synced_to_l2",
@@ -173,7 +173,7 @@ describe("#214 权威读取与实际章节槽位", () => {
       expect(button(entry)).toBeEnabled();
     });
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     change("未完");
     const old = button("保存工作稿");
     const held = delayedRead<Response>();
@@ -193,7 +193,7 @@ describe("#214 权威读取与实际章节槽位", () => {
       });
     }
     await click("保存工作稿");
-    await screen.findByText(/草稿已保存到云端/u);
+    await screen.findByText(/草稿已保存到作品/u);
     expect(t.writes).toMatchObject([{ path: draft, data: { draft_content_temp: work } }]);
   });
   it("先开空白不发写请求，明确保存空稿后可重进、丢弃并重开空白", async () => {
@@ -205,13 +205,13 @@ describe("#214 权威读取与实际章节槽位", () => {
     expect(savedLocal()).toBeNull();
     expect(shell().queryByText(/当前为正式版/u)).toBeNull();
     await click("保存工作稿");
-    await screen.findByText(/草稿已保存到云端/u);
+    await screen.findByText(/草稿已保存到作品/u);
     expect(t.writes).toMatchObject([{ path: draft, data: { draft_content_temp: "", base_git_ref: null } }]);
     await click("退出编辑");
     expect(action("保存为版本")).toBeNull();
     await click("保留草稿稍后再编");
     await click("继续编辑");
-    await click("查看源码");
+    await click("显示格式标记");
     expect(source()).toHaveValue("");
     await click("丢弃");
     await click("确认丢弃");
@@ -227,14 +227,14 @@ describe("#214 权威读取与实际章节槽位", () => {
     const t = editorFixture(d.absent, { status: "BACKLOG", git_ref: null });
     await t.open();
     await click("开始写作");
-    await click("查看源码");
+    await click("显示格式标记");
     change(work);
     t.save.mockImplementationOnce(() => {
       t.f.changes = { ...t.f.changes, status: "DRAFTING", draft_substate: "streaming", revision: 8 };
       return writerFailure("chapter.edit_not_allowed", 422);
     });
     await click("保存工作稿");
-    await screen.findByText(/未能保存。请重新核实/u);
+    await screen.findByText(/未能保存。请先复制正文/u);
     expect(savedLocal()?.working).toMatchObject({
       content: work,
       chapter_revision: 7,
@@ -249,9 +249,9 @@ describe("#214 权威读取与实际章节槽位", () => {
     const t = editorFixture(draft);
     await t.open();
     await click("继续编辑");
-    await click("查看源码");
+    await click("显示格式标记");
     expect(source()).toHaveValue(draft.draft_content_temp.replaceAll("\r\n", "\n"));
-    expect(shell().getByText("有未发布的云端草稿")).toBeVisible();
+    expect(shell().getByText("这章有草稿，可以继续写")).toBeVisible();
     expect(shell().getByText(/最后修改于/u)).toBeVisible();
     expect(t.writes).toEqual([]);
   });
@@ -264,7 +264,7 @@ describe("#214 权威读取与实际章节槽位", () => {
       const dialog = await screen.findByRole("dialog");
       expect(dialog).toHaveTextContent("比较冲突正文");
       expect(dialog).toHaveTextContent("待比较的原稿");
-      expect(dialog).toHaveTextContent("正式版 A");
+      expect(dialog).toHaveTextContent("正式版");
       expect(button("保存版本")).toBeDisabled();
       await click("稍后处理");
       expect(screen.queryByRole("textbox")).toBeNull();
@@ -285,7 +285,7 @@ describe("#214 权威读取与实际章节槽位", () => {
     t.locks.state[kind] = false;
     t.f.draft = { ...d.known, draft_revision: 5, draft_content_temp: work };
     await click("接手编辑");
-    await click("查看源码");
+    await click("显示格式标记");
     expect(source()).toHaveValue(work);
     expect(t.read).toHaveBeenCalledTimes(2);
     expect(t.account).toHaveBeenCalledTimes(2);
@@ -297,7 +297,7 @@ describe("#214 权威读取与实际章节槽位", () => {
     const app = await t.open();
     await click("对比当前版本");
     const view = await screen.findByRole("region", { name: "本地逐行对比" });
-    expect(view.textContent.indexOf("正式版 A")).toBeLessThan(view.textContent.indexOf("云端草稿 B"));
+    expect(view.textContent.indexOf("正式版")).toBeLessThan(view.textContent.indexOf("已保存的草稿"));
     expect(t.locks.claims).toEqual([]);
     await click("返回章节");
     expect(t.writes).toEqual([]);
@@ -373,7 +373,7 @@ describe("#214 本地账号隔离与恢复", () => {
       await click(confirm);
     }
     if (mode === "允许") {
-      await click("查看源码");
+      await click("显示格式标记");
       expect(source()).toHaveValue(old);
       expect(t.account).toHaveBeenCalledTimes(2);
       expect(t.read).toHaveBeenCalledTimes(2);
@@ -404,7 +404,7 @@ describe("#214 本地账号隔离与恢复", () => {
       localStorage.setItem(storageKey, raw);
       await t.open();
       await click(entry);
-      await screen.findByText(/无法识别本机副本/u);
+      await screen.findByText(/读不到这台设备上的草稿/u);
       expect(screen.queryByRole("textbox")).toBeNull();
       expect(document.body).not.toHaveTextContent(old);
       expect(action("丢弃")).toBeNull();
@@ -424,10 +424,10 @@ describe("#214 作者命令组合", () => {
     await t.open();
     await click(entry);
     if (mode === "普通") {
-      await click("查看源码");
+      await click("显示格式标记");
       change(work);
     }
-    if (mode === "源码") await screen.findByRole("textbox", { name: "Markdown 源码" });
+    if (mode === "源码") await screen.findByRole("textbox", { name: "正文与格式标记" });
     await click("保存版本");
     const check = await screen.findByRole("checkbox", { name: "保存后重新提交审核" });
     if (mode === "重送") fireEvent.click(check);
@@ -450,7 +450,7 @@ describe("#214 作者命令组合", () => {
     await t.open();
     if (from === "编辑器") {
       await click("继续编辑");
-      await click("查看源码");
+      await click("显示格式标记");
       change("追加的修改");
     }
     await click("丢弃");
@@ -467,7 +467,7 @@ describe("#214 作者命令组合", () => {
     const t = editorFixture();
     const app = await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     change(work);
     t.f.changes = { ...t.f.changes, revision: 8, status: "BLOCKED", git_ref: SHA };
     await act(async () => {

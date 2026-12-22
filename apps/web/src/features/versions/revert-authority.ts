@@ -20,7 +20,7 @@ import {
   type ReviewSubmissionPolicy,
   type ReviewSubmissionFields
 } from "../chapters/review-submission-policy.ts";
-import { chapterRuleScope, readFreshRuleChapter, readCurrentRuleList } from "../rules/use-rule-list.ts";
+import { readCurrentChapterPlan, readFreshChapterPlan } from "../rules/chapter-plan.ts";
 import { projectVersions, readVersionTarget, type VersionPages } from "./queries.ts";
 import type { VersionPage } from "./api.ts";
 
@@ -33,7 +33,7 @@ export interface RevertProposal {
 
 export class RevertChangedError extends Error {
   override readonly name = "RevertChangedError";
-  constructor(message = "章节、规则、目标版本或编辑权已变化，请重新选择并确认。") {
+  constructor(message = "章节、本章安排或编辑权限已变化，请重新选择要恢复的版本。") {
     super(message);
   }
 }
@@ -98,7 +98,7 @@ export async function prepareRevert(
     chapter.latest_review?.id !== expected.latest_review?.id
   )
     throw new RevertChangedError();
-  const currentRule = await readFreshRuleChapter(client, chapterRuleScope(chapter), signal);
+  const { rule: currentRule } = await readFreshChapterPlan(client, chapter, signal);
   signal.throwIfAborted();
   if (checkedTarget(client, route, chapter, target) !== target) throw new RevertChangedError();
   const policy = deriveReviewSubmissionPolicy({
@@ -106,7 +106,7 @@ export async function prepareRevert(
     latestReport: chapter.latest_review,
     currentRule
   });
-  if (!policy.canConfirm) throw new RevertChangedError("没有可核对的本章规则，请先检查创作规则。");
+  if (!policy.canConfirm) throw new RevertChangedError("找不到本章的安排。请先到「章节安排」查看。");
   return Object.freeze({ kind: "ready", chapter, target, policy });
 }
 
@@ -118,7 +118,7 @@ export function revertFields(
 ): ReviewSubmissionFields {
   const { chapter, target, policy } = proposal;
   if (checkedTarget(client, route, chapter, target) !== target) throw new RevertChangedError();
-  const rule = readCurrentRuleList(client, chapterRuleScope(chapter))?.[0];
+  const rule = readCurrentChapterPlan(client, chapter)?.rule;
   if (!rule) throw new RevertChangedError();
   try {
     return buildReviewSubmissionFields(
@@ -138,15 +138,12 @@ export function observeRevertBasis(
   changed: () => void
 ): () => void {
   const cache = client.getQueryCache();
-  const { chapter, target } = proposal;
+  const { target } = proposal;
   const keys = [
     qk.chapter(route.chapterId, false),
     qk.chapterVersions(route.chapterId),
     qk.chapterVersionContent(route.chapterId, target.sha),
-    qk.rules(route.projectId, {
-      chapter_number: chapter.chapter_number,
-      volume_id: chapter.volume_id.toLowerCase()
-    })
+    qk.chapterRule(route.projectId, route.chapterId)
   ];
   const entries = keys.map((queryKey) => cache.find({ queryKey, exact: true }));
   return cache.subscribe((event) => {

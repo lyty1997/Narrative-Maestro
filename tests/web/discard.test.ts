@@ -39,6 +39,61 @@ const result: DraftDiscardResponse = {
   has_unpublished_draft: false
 };
 const after = { revision: 8, status: "APPROVED" as const };
+describe("撤销采纳前没有工作稿", () => {
+  it.each([
+    { ...after, git_ref: "b".repeat(40), content_markdown: "正式版 B" },
+    { revision: 8 },
+    { git_ref: "b".repeat(40) },
+    { content_markdown: "同版本读到别的原文" }
+  ])("丢弃回执不能证明已经恢复原稿 %#", async (changed) => {
+    const working = {
+      ...pending,
+      content: d.known.draft_content_temp,
+      sync_status: "synced_to_l2" as const,
+      last_synced_at: 110
+    };
+    await f.open(d.known, working);
+    const before = f.raw;
+    const command = f.controller;
+    command.request(f.state, "undo");
+    const screen = command.state;
+    if (screen.kind !== "confirming") throw Error("缺少撤销确认");
+    f.reply = (op) => {
+      const result = f.commitDiscard(op);
+      f.changes = changed;
+      return Promise.resolve(result);
+    };
+    await command.confirm(screen);
+    expect(command.state.kind).toBe("failed");
+    expect(f.states).not.toContain("succeeded");
+    expect(f.raw).toBe(before);
+    expect(f.copies.working).toEqual(working);
+  });
+
+  it.each([true, false])("冻结原正式版或空白依据，响应丢失后仍以同一请求核实 %s", async (published) => {
+    if (published) await f.open(d.known);
+    else await f.open(d.unpublished, null, { git_ref: null, status: "BACKLOG" });
+    const command = f.controller;
+    command.request(f.state, "undo");
+    const screen = command.state;
+    if (screen.kind !== "confirming") throw Error("缺少撤销确认");
+    f.reply = (op) => {
+      f.commitDiscard(op);
+      return Promise.reject(new Error("断线"));
+    };
+    await command.confirm(screen);
+    expect(f.commands[0]?.body).toEqual({
+      draft_revision: 4,
+      chapter_revision: 7,
+      base_git_ref: published ? d.known.draft_base_git_ref : null
+    });
+    f.reply = (op) => Promise.resolve(f.commitDiscard(op));
+    await command.reconcile(f.unknown);
+    expect(f.commands[1]).toBe(f.commands[0]);
+    expect(command.state).toEqual({ kind: "succeeded", discarded: true, undo: true });
+  });
+});
+
 describe("#212 原始意图与 D5", () => {
   it.each([d.known, d.empty, d.unknown, d.absent])(
     "真实有稿、空串、旧稿或已无稿 %# 只删工作稿",

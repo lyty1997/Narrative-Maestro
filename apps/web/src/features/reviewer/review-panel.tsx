@@ -20,24 +20,25 @@ const dimensions = {
   character_behavior: "人物行为",
   consistency_textual: "文本一致性"
 } satisfies Record<TextualReviewDimension, string>;
-const severity = { blocking: "阻断", major: "主要", minor: "次要" } satisfies Record<
+const severity = { blocking: "优先处理", major: "重要", minor: "细节" } satisfies Record<
   WireReviewSeverity,
   string
 >;
-const conclusion = { pass: "建议通过", needs_revision: "建议修改", blocked: "建议阻塞" } satisfies Record<
-  WireReviewConclusion,
-  string
->;
+const conclusion = {
+  pass: "建议通过",
+  needs_revision: "建议修改",
+  blocked: "建议暂停自动生成"
+} satisfies Record<WireReviewConclusion, string>;
 
 function Report({ report, gitRef }: Pick<ReviewReading, "report" | "gitRef">): React.ReactElement {
   if (report.kind === "unavailable")
     return report.reason === "version_changed" ? (
       <p className={styles["warning"]} role="status">
-        本次审核对应旧版本，请在编辑器中选择保存后重新提交审核
+        这份报告对应旧版。想审核新稿，请在保存版本时勾选“保存后重新提交审核”。
       </p>
     ) : (
       <p className={styles["warning"]} role="alert">
-        {report.reason === "missing" ? "尚未取得本章审核报告。" : "无法核实本章审核报告。"}
+        {report.reason === "missing" ? "还没有本章的审核报告。" : "无法核实本章审核报告。"}
       </p>
     );
   return (
@@ -55,7 +56,7 @@ function Report({ report, gitRef }: Pick<ReviewReading, "report" | "gitRef">): R
             {dimensions[group.dimension]} · {group.issues.length} 项
           </summary>
           {group.issues.length === 0 ? (
-            <p>此维度未列出问题。</p>
+            <p>这一项没有发现问题。</p>
           ) : (
             <ol>
               {group.issues.map((issue, index) => (
@@ -68,28 +69,28 @@ function Report({ report, gitRef }: Pick<ReviewReading, "report" | "gitRef">): R
         </details>
       ))}
       <details className={styles["basis"]}>
-        <summary>查看审核依据</summary>
+        <summary>查看审核版本和编号</summary>
         {gitRef ? (
           <p>
-            正式版 A · <code>{gitRef}</code>
+            当前正式版编号 · <code>{gitRef}</code>
           </p>
         ) : null}
         <dl className={styles["facts"]}>
-          <dt>报告 ID</dt>
+          <dt>报告编号</dt>
           <dd>{report.reportId}</dd>
-          <dt>审核章节版本</dt>
+          <dt>送审时的章节版本</dt>
           <dd>{report.reviewedRevision}</dd>
-          <dt>审核正文</dt>
+          <dt>送审正文编号</dt>
           <dd>
             <code>{report.reviewedGitRef}</code>
           </dd>
           {report.basis.kind === "legacy" ? null : (
             <>
-              <dt>审核规则 ID</dt>
+              <dt>本章安排编号</dt>
               <dd>{report.basis.ruleId}</dd>
-              <dt>规则版本</dt>
+              <dt>本章安排版本</dt>
               <dd>{report.basis.revision}</dd>
-              <dt>创作意图 ID</dt>
+              <dt>创作意图编号</dt>
               <dd>
                 {report.basis.intentIds.length === 0
                   ? "无"
@@ -128,7 +129,7 @@ export function ReviewPanel({
           </div>
         ) : null}
         {reading.pending ? (
-          <p role="status">{markdown === null ? "正在读取正式正文…" : "正在重新核对，所示正文暂供查看。"}</p>
+          <p role="status">{markdown === null ? "正在加载正式正文…" : "正在重新核对，所示正文暂供查看。"}</p>
         ) : null}
         {reading.problem ? (
           <p role="alert" className={styles["warning"]}>
@@ -143,7 +144,7 @@ export function ReviewPanel({
       />
       {retry ? (
         <button type="button" onClick={retry}>
-          重新读取正文与报告
+          刷新正文和报告
         </button>
       ) : null}
       {comparison}

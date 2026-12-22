@@ -22,7 +22,6 @@ import type { ActiveDraftState } from "./sync-state.ts";
 export interface DiscardProposal {
   readonly seen: EditorSnapshot;
   readonly modified: string | null;
-  readonly undo?: true;
 }
 
 interface Confirming {
@@ -44,22 +43,38 @@ interface Unread {
   readonly error: unknown;
 }
 
-export type DiscardState =
+export type DiscardState = (
   | { readonly kind: "idle" | "sending" | "checking" | "stopped" }
   | Confirming
   | Uncertain
   | Unread
   | { readonly kind: "failed"; readonly error: unknown; readonly readError?: unknown }
-  | { readonly kind: "succeeded"; readonly discarded: boolean; readonly undo?: true };
+  | { readonly kind: "succeeded"; readonly discarded: boolean }
+) & { readonly undo?: true };
 
 const finalErrors = [
   "chapter.not_found",
   "chapter.edit_not_allowed",
-  "chapter.draft_revision_conflict"
+  "chapter.draft_revision_conflict",
+  "chapter.revision_conflict",
+  "chapter.git_ref_conflict",
+  "chapter.draft_base_conflict"
 ] as const;
 
 export function canRequestDiscard(state: DiscardState): boolean {
   return state.kind === "idle" || state.kind === "failed";
+}
+
+/** 对比框和关闭后的页面应解释同一次撤销。后续编辑产生的新冲突不能沿用旧结论。 */
+export function undoNotice(state: DiscardState, cause: unknown): string | undefined {
+  if (state.kind !== "failed" || !state.undo || state.error !== cause) return;
+  if (cause instanceof ApiError && cause.httpStatus === 409) {
+    if (cause.errorCode === "chapter.draft_revision_conflict") return "工作稿已变，这次没有撤销采纳。";
+    if (cause.errorCode === "chapter.revision_conflict" || cause.errorCode === "chapter.git_ref_conflict")
+      return "章节版本已变，这次没有撤销采纳。";
+    if (cause.errorCode === "chapter.draft_base_conflict") return "章节已有更新，这次没有撤销采纳。";
+  }
+  return "无法确认已恢复原稿，请核对最新正式版和工作稿。";
 }
 
 export class DiscardController {
@@ -80,7 +95,7 @@ export class DiscardController {
 
   #show(state: DiscardState): void {
     if (this.#stop.signal.aborted) return;
-    this.#state = Object.freeze(state);
+    this.#state = Object.freeze(this.#undo ? { ...state, undo: true as const } : state);
     this.update(this.#state);
   }
 
@@ -125,19 +140,19 @@ export class DiscardController {
       )
         return;
     }
+    this.#undo = purpose === "undo";
     const held = this.sync.hold(state);
     if (!held?.exact()) {
       held?.block(new DraftReadMismatchError());
       this.#show({ kind: "failed", error: new DraftReadMismatchError() });
       return;
     }
-    this.#undo = purpose === "undo";
     this.#held = held;
     held.signal.addEventListener("abort", this.#retire, { once: true });
     const modified = state.conflict?.work?.content ?? (state.dirty ? (state.edit?.content ?? null) : null);
     this.#show({
       kind: "confirming",
-      proposal: Object.freeze({ seen: held.seen, modified, ...(purpose ? { undo: true as const } : {}) })
+      proposal: Object.freeze({ seen: held.seen, modified })
     });
   }
 
@@ -146,6 +161,7 @@ export class DiscardController {
     if (!held || !this.active(previous)) return;
     this.#detach();
     held.resume();
+    this.#undo = false;
     this.#show({ kind: "idle" });
   }
 
@@ -156,7 +172,7 @@ export class DiscardController {
       this.#failed(held, new DraftReadMismatchError());
       return;
     }
-    const operation = freezeDiscard(held.seen);
+    const operation = freezeDiscard(held.seen, this.#undo);
     await this.#attempt(held, operation, false);
   }
 
@@ -232,15 +248,11 @@ export class DiscardController {
     }
     if (!held.active()) return;
     held.signal.removeEventListener("abort", this.#retire);
-    if (!held.discard(receipt.result, fresh)) {
+    if (!held.discard(receipt.result, fresh, this.#undo)) {
       this.#failed(held, new DraftReadMismatchError(), fresh);
       return;
     }
     this.#held = null;
-    this.#show({
-      kind: "succeeded",
-      discarded: receipt.result.discarded,
-      ...(this.#undo ? { undo: true as const } : {})
-    });
+    this.#show({ kind: "succeeded", discarded: receipt.result.discarded });
   }
 }

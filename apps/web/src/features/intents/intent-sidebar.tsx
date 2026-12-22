@@ -43,25 +43,29 @@ function Basis({
   return (
     <div className={styles["basis"]}>
       <p>
-        当前规则第 {rule.revision} 版 · {intents.length} 条意图
+        当前安排第 {rule.revision} 版 · {intents.length} 条意图
       </p>
       <p>
         {!report
           ? "暂无审核报告。"
           : report.reviewed_rule_revision === undefined
-            ? "历史报告未记录审核依据。"
-            : `最近报告使用规则第 ${report.reviewed_rule_revision} 版。`}
+            ? "旧报告没有记录当时的本章安排。"
+            : `上次审核用的是第 ${report.reviewed_rule_revision} 版安排。`}
       </p>
-      <strong>{policy.forced ? "保存版本和回退都必须重新审核。" : "保存版本和回退时可选择是否重审。"}</strong>
+      <strong>
+        {policy.forced
+          ? "保存正式版或恢复旧版时，必须重新审核。"
+          : "保存正式版或恢复旧版时，可选择是否重审。"}
+      </strong>
       <details>
-        <summary>查看审核依据</summary>
-        <p>当前规则 {rule.id}</p>
-        <p>当前意图 {intents.map((v) => v.id).join("、") || "无"}</p>
+        <summary>查看安排和意图编号</summary>
+        <p>当前安排编号 {rule.id}</p>
+        <p>当前意图编号 {intents.map((v) => v.id).join("、") || "无"}</p>
         {report?.reviewed_rule_id ? (
           <>
-            <p>报告规则 {report.reviewed_rule_id}</p>
+            <p>报告所用安排编号 {report.reviewed_rule_id}</p>
             <p>
-              报告意图{" "}
+              报告中的意图编号{" "}
               {report.reviewed_author_intent_ids?.length
                 ? report.reviewed_author_intent_ids.join("、")
                 : "无"}
@@ -118,7 +122,7 @@ function IntentPanel({
       : patch.kind === "reconciling"
         ? "正在核对意图…"
         : patch.kind === "conflict"
-          ? "规则发生冲突"
+          ? "本章安排已被修改"
           : dirty
             ? "有待处理的意图修改"
             : saved && rule?.revision === saved.revision
@@ -129,27 +133,32 @@ function IntentPanel({
   return (
     <>
       <p ref={confirmation} tabIndex={-1} className={styles["muted"]} role="status">
-        {rule ? `规则第 ${rule.revision} 版` : "规则待核实"}
+        {rule ? `本章安排第 ${rule.revision} 版` : "本章安排的版本待确认"}
         {status ? " · " + status : null}
       </p>
       {visited ? (
         <div id={contentId} hidden={!expanded}>
           <div className={styles["stack"]}>
             <p className={styles["muted"]}>
-              打开时为第 {openedAt} 版。意图单独保存，审核仍会检查世界规则、人物动机、因果和执行质量。
+              打开时为第 {openedAt} 版。创作意图需要单独保存，审核时会参考你写下的用意。
             </p>
             {rule ? <Basis rule={rule} chapter={access.chapter} /> : null}
-            {state.error || (!reading && current && current.id !== session.ruleId) ? (
-              <p role="alert">无法核实规则身份或版本，请重新读取。原表单已保留。</p>
+            {state.error ? (
+              <p role="alert">暂时读不到本章安排，你填写的内容还在。请重新加载。</p>
+            ) : !reading && current && current.id !== session.ruleId ? (
+              <p role="alert">
+                本章已关联另一份安排。
+                {dirty ? "请先复制要保留的内容，再重新进入编辑。" : "请刷新本章安排。"}
+              </p>
             ) : null}
             {!access.writable && access.inputAllowed ? (
-              <p role="status">正文同步中，可继续填写。核实后可保存意图。</p>
+              <p role="status">正文正在同步。你可以继续填写，同步后再保存意图。</p>
             ) : !access.writable ? (
-              <p role="status">意图当前只读，取得本章编辑权并核实草稿后才能修改。</p>
+              <p role="status">创作意图暂时只读。可以编辑正文后，就能修改意图。</p>
             ) : null}
             {dirty ? (
               <p className={styles["pending"]}>
-                本地修改尚未核实。请先处理意图，再保存版本、丢弃或回退。收起后仍保留在本页。
+                创作意图还有改动。请先保存或撤销这些改动，再保存版本、丢弃草稿或恢复旧版。收起侧栏会保留输入。
               </p>
             ) : null}
             <button
@@ -157,7 +166,7 @@ function IntentPanel({
               disabled={reading || patch.kind === "submitting" || patch.kind === "reconciling"}
               onClick={refresh}
             >
-              重新读取规则
+              刷新本章安排
             </button>
             <IntentForm
               key={state.ownerVersion}
@@ -220,22 +229,23 @@ export function IntentSidebar(access: EditorSidebarProps): React.ReactElement {
       </button>
       <div className={styles["stack"]}>
         {read.paused ? (
-          <p role="status">等待联网核对本章规则…</p>
+          <p role="status">等待联网核对本章安排…</p>
         ) : read.reading ? (
-          <p role="status">正在核对本章规则…</p>
+          <p role="status">正在核对本章安排…</p>
         ) : !current && !read.error && binding && !binding.failed && !binding.session ? (
           <p className={styles["muted"]}>
-            可以直接写正文。想记录伏笔或人物变化时，再到“创作规则”填写本章安排。
+            可以直接写正文。想记录伏笔或人物变化时，再到“章节安排”添加本章安排。
           </p>
         ) : !current ? (
           <p role="alert">
-            {read.error ? presentApiError(read.error).message : "无法核实本章安排，请重新读取。"}
+            {read.error ? presentApiError(read.error).message : "无法核实本章安排，请刷新。"}
           </p>
         ) : null}
         {binding?.session ? (
           <IntentPanel
+            key={binding.session.ruleId}
             session={binding.session}
-            access={access}
+            access={{ ...access, onPendingChange: binding.reportPending }}
             current={current}
             openedAt={binding.openedAt}
             visited={display !== "new"}
@@ -246,7 +256,7 @@ export function IntentSidebar(access: EditorSidebarProps): React.ReactElement {
           />
         ) : binding && expanded ? (
           <button type="button" disabled={read.reading} onClick={binding.refresh}>
-            重新读取规则
+            刷新本章安排
           </button>
         ) : null}
         {expanded ? (

@@ -53,10 +53,10 @@ describe("#211 比较来源与版本", () => {
     ]);
     expect(v.canAccept).toBe(false);
     expect(v.cloudConflict).toBe(true);
-    expect(v.note).toContain(draft === d.unknown ? "依据未知" : "正文未变");
+    expect(v.note).toContain(draft === d.unknown ? "无法确定已保存的草稿是从哪一版开始写的" : "正文未变");
     expect(v.current).toContain(SHA);
     expect(v.current).toMatch(/章节第 8 版.*草稿第 4 版/u);
-    expect(v.copies[1]?.origin).toContain(draft === d.unknown ? "依据未知" : "章节第 7 版");
+    expect(v.copies[1]?.origin).toContain(draft === d.unknown ? "起始版本不明" : "章节第 7 版");
     expect(await s.adopt(conflict(), "l1")).toBeNull();
     expect(await s.acceptServer(conflict())).toBe(false);
     expect(f.reads + f.attempts.length).toBe(0);
@@ -68,7 +68,7 @@ describe("#211 比较来源与版本", () => {
   it("三份正文各标真实来处，改变时间不得选边", async () => {
     const s = await f.open(d.known, pending, advance);
     const first = visible();
-    expect(first.copies.map((c) => c.label)).toEqual(["正式版", "本机工作稿", "云端草稿"]);
+    expect(first.copies.map((c) => c.label)).toEqual(["正式版", "本机工作稿", "已保存的草稿"]);
     expect(first.copies.map((c) => c.content)).toEqual([
       advance.content_markdown,
       pending.content,
@@ -78,7 +78,7 @@ describe("#211 比较来源与版本", () => {
     expect(first.current).not.toContain("Git");
     expect(first.copies[1]?.origin).toContain(SHA);
     expect(first.copies[2]?.origin).toContain(SHA);
-    expect(first.note).toContain("正式版已变化");
+    expect(first.note).toContain("正式版有了变化");
     s.destroy();
     await vi.advanceTimersByTimeAsync(0);
     await f.open(
@@ -311,7 +311,7 @@ describe("#211 比较来源与版本", () => {
 
 describe("#211 接受服务端对精确工作稿的影响", () => {
   it.each([d.absent, d.empty, d.known, d.unknown, d.unpublished])(
-    "接受服务端 %# 只删工作稿，云端依据冲突不解冻",
+    "使用已保存的版本 %# 只删工作稿，云端依据冲突不解冻",
     async (draft) => {
       const s = await f.open(draft, stale);
       const prev = conflict();
@@ -400,7 +400,7 @@ describe("#211 接受服务端对精确工作稿的影响", () => {
 
   it("原文已超限，冲突仍可读不可采用或接受", async () => {
     const s = await f.open(d.unknown, pending, { content_markdown: "𠮷".repeat(500001) });
-    expect(visible().readOnly).toContain("500,000");
+    expect(visible().readOnly).toContain("50 万个字符");
     expect(await s.adopt(conflict(), "l1")).toBeNull();
     expect(await s.acceptServer(conflict())).toBe(false);
     expect(f.attempts.length + f.reads + f.env.writes.length).toBe(0);

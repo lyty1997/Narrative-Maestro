@@ -151,8 +151,8 @@ export function useEditorExit(actions: Actions): {
       end(
         current.logout ? null : (
           <p role="status">
-            已退出编辑，保留现有副本。{pending ? "已离开本页意图表单，请重新核对规则。" : null}
-            重新进入时会核对云端状态。
+            已退出编辑，保留现有副本。{pending ? "已退出创作意图编辑，请查看最新的本章安排。" : null}
+            再次打开时会检查有没有更新的草稿。
           </p>
         ),
         current.proceed
@@ -174,7 +174,7 @@ export function useEditorExit(actions: Actions): {
   const cannotSave = (prompt.logout && !prompt.backedUp) || message !== null;
   const dialog = (
     <EditorDialog
-      title={prompt.logout ? "退出前请先保全最新修改" : "离开正文编辑？"}
+      title={prompt.logout ? "退出前如何保留最新修改？" : "离开正文编辑？"}
       trigger={prompt.trigger}
       active={active}
       cancelLabel={prompt.logout ? "取消退出" : "继续编辑"}
@@ -218,7 +218,7 @@ export function useEditorExit(actions: Actions): {
                     if (active()) end(null, prompt.proceed, true);
                   }}
                 >
-                  我已核实导出文件，退出登录
+                  已确认文件完整，退出登录
                 </button>
               ) : null}
               {cannotSave ? (
@@ -229,7 +229,7 @@ export function useEditorExit(actions: Actions): {
                     if (active()) end(null, prompt.proceed, true);
                   }}
                 >
-                  放弃未保全部分并退出登录
+                  放弃未备份的修改并退出登录
                 </button>
               ) : null}
             </>
@@ -272,27 +272,27 @@ export function useEditorExit(actions: Actions): {
     >
       {pending ? (
         <p role="alert" className={styles["warning"]}>
-          创作意图有待处理的修改。正文备份和导出不包含这份表单，离开将丢失本地输入。在途保存结果请重新核对。
+          创作意图还有改动。备份和导出只包含正文，离开后未保存的意图会丢失。如果刚点过保存，请回来查看结果。
         </p>
       ) : null}
       {cannotSave ? (
         <p role="alert" className={styles["warning"]}>
-          最新修改尚无可靠副本。上一次本机备份和云端草稿将保留。
+          最新修改还没有备份。上次的本机备份和已保存的草稿会保留。
         </p>
       ) : null}
       {prompt.logout ? (
         <p>
           取消可以回到当前正文。
-          {cannotSave ? "选择导出后，请先打开文件核对内容，浏览器无法确认文件已保存。" : null}
+          {cannotSave ? "导出后，打开文件确认正文完整再退出。" : null}
         </p>
       ) : (
         <p>
-          保留草稿时会先核实最新副本，不会发布。
-          {state.kind !== "ready" ? "当前仍有保存结果或冲突待核实，离开后请重新检查。" : null}
+          保留草稿不会改动正式版。
+          {state.kind !== "ready" ? "草稿还有改动待确认，下次打开时请查看最新版本。" : null}
         </p>
       )}
       {message === "failed" ? <p role="alert">未能发起下载，请取消退出并复制正文。</p> : null}
-      {message === "download" ? <p role="status">已请求下载，请核实文件后再退出。</p> : null}
+      {message === "download" ? <p role="status">下载完成后，请确认正文完整再退出。</p> : null}
     </EditorDialog>
   );
   return { dialog, exit, asking: true };

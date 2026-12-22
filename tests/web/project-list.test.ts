@@ -329,7 +329,7 @@ describe("useProjectList", () => {
     }
   });
 
-  it("未翻页的项目列表在刷新中失效后被取消，续页必须从新首页开始", async () => {
+  it("未翻页的作品列表在刷新中失效后被取消，续页必须从新首页开始", async () => {
     const held = deferred<Response>();
     const read = vi
       .fn<(input: string) => Promise<Response>>()
@@ -406,7 +406,7 @@ describe("useProjectList", () => {
     }
   });
 
-  it("失效后权威重读即使内容与旧首页相同，也能恢复项目列表", async () => {
+  it("失效后权威重读即使内容与旧首页相同，也能恢复作品列表", async () => {
     const reads = vi
       .fn()
       .mockResolvedValueOnce(successEnvelope([project(1)], null, "next"))
@@ -590,7 +590,7 @@ describe("useProjectList", () => {
         let invalidation: Promise<void> | undefined;
         if (phase === "提交前失效") {
           const query = client.getQueryCache().find({ queryKey: key, exact: true });
-          if (!query) throw new Error("缺少在途项目列表");
+          if (!query) throw new Error("缺少在途作品列表");
           const commit = query.setData.bind(query);
           vi.spyOn(query, "setData").mockImplementationOnce((data, options) => {
             invalidation = client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });

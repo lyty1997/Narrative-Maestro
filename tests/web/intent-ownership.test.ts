@@ -13,7 +13,6 @@ import { qk } from "../../apps/web/src/api/query-keys.ts";
 import * as selections from "../../apps/web/src/features/rules/selection-session.ts";
 import { rulePatchFormFromRule } from "../../apps/web/src/features/rules/patch-draft.ts";
 import { delayedRead } from "../helpers/browser-chapter-locks.ts";
-import { pageReply } from "../helpers/chapter-workspace.ts";
 import {
   editorAuth,
   setupEditorRoute,
@@ -26,7 +25,7 @@ import {
   entry
 } from "../helpers/editor-session.ts";
 import { CHAPTER, PROJECT, OTHER, TASK, writerRule } from "../helpers/writer-fixture.ts";
-import { writerFailure, writerJson } from "../helpers/writer-stream.ts";
+import { planReply, writerFailure, writerJson } from "../helpers/writer-stream.ts";
 import {
   intentFixture,
   localText,
@@ -90,11 +89,11 @@ describe("#188 持有资格和认证边界", () => {
         expect(t.patches).toEqual([]);
       } finally {
         await act(async () => {
-          wait.resolve(pageReply([t.f.rule]));
+          wait.resolve(planReply(t.f.rule));
           await wait.promise;
         });
       }
-      t.rules.mockImplementation(() => pageReply([t.f.rule]));
+      t.rules.mockImplementation(() => planReply(t.f.rule));
       await waitFor(() => {
         expect(summary()).toHaveValue(alternate);
       });
@@ -194,10 +193,10 @@ describe("#188 持有资格和认证边界", () => {
       });
     };
     expect(before()).toBe(true);
-    await click("查看源码");
+    await click("显示格式标记");
     change("正文也在编辑。");
     ask();
-    expect(screen.getByRole("dialog")).toHaveTextContent(/不包含这份表单/u);
+    expect(screen.getByRole("dialog")).toHaveTextContent(/备份和导出只包含正文/u);
     expect(go).not.toHaveBeenCalled();
     if (why === "route") {
       expect(button("保存为版本")).toBeDisabled();
@@ -228,15 +227,15 @@ describe("#188 读取校验", () => {
       const wrong = () => {
         switch (why) {
           case "缺失":
-            return pageReply([]);
+            return planReply(null);
           case "项目":
-            return pageReply([{ ...sample, project_id: OTHER }]);
+            return planReply({ ...sample, project_id: OTHER });
           case "卷":
-            return pageReply([{ ...sample, volume_id: OTHER }]);
+            return planReply({ ...sample, volume_id: OTHER });
           case "章":
-            return pageReply([{ ...sample, chapter_number: 9 }]);
+            return planReply({ ...sample, chapter_number: 9 });
           case "多行":
-            return pageReply([sample, { ...sample, id: OTHER }]);
+            return planReply([sample, { ...sample, id: OTHER }]);
           case "游标":
             return Response.json({
               data: [sample],
@@ -244,20 +243,16 @@ describe("#188 读取校验", () => {
               meta: { request_id: OTHER, trace_id: TASK }
             });
           case "枚举":
-            return pageReply([
-              { ...sample, hook_design: { author_intents: [{ ...prior, kind: "mystery" }] } }
-            ]);
+            return planReply({ ...sample, hook_design: { author_intents: [{ ...prior, kind: "mystery" }] } });
           case "重复":
-            return pageReply([{ ...sample, hook_design: { author_intents: [prior, prior] } }]);
+            return planReply({ ...sample, hook_design: { author_intents: [prior, prior] } });
           case "条数":
-            return pageReply([
-              {
-                ...sample,
-                hook_design: {
-                  author_intents: Array.from({ length: 21 }, () => ({ ...prior, id: createUuidV7() }))
-                }
+            return planReply({
+              ...sample,
+              hook_design: {
+                author_intents: Array.from({ length: 21 }, () => ({ ...prior, id: createUuidV7() }))
               }
-            ]);
+            });
           case "临时错误":
             return writerFailure("request.validation_failed", 400);
         }
@@ -270,8 +265,8 @@ describe("#188 读取校验", () => {
         expect(panel().queryByRole("alert")).toBeNull();
       } else expect(await panel().findByRole("alert")).toBeVisible();
       expect(panel().queryByRole("form")).toBeNull();
-      t.rules.mockImplementation(() => pageReply([t.f.rule]));
-      await click("重新读取规则");
+      t.rules.mockImplementation(() => planReply(t.f.rule));
+      await click("刷新本章安排");
       await panel().findByRole("form");
       expect(button("添加意图")).toBeEnabled();
       expect(t.patches).toEqual([]);
@@ -283,7 +278,7 @@ describe("#188 读取校验", () => {
     const app = await t.start();
     expect(outline()).toBeDisabled();
     t.outlineRead.mockImplementation(() => writerJson(tree));
-    await click("重新读取大纲");
+    await click("刷新大纲");
     await waitFor(() => {
       expect(outline()).toBeEnabled();
     });

@@ -301,7 +301,7 @@ export class ReviewDecisionController {
     let lease: ChapterWriteLease | null = null;
     try {
       lease = await withQueryReadTimeout(this.#owner.signal, (signal) => this.#acquire(signal));
-      if (!lease) throw new Error("请先取得本章编辑权，再继续确认原决定。");
+      if (!lease) throw new Error("这章还在编辑中。请先退出编辑，再查看审核决定。");
       // 接手后重读权限。其它页面可能已经推进状态，不以新报告重建请求。
       await withQueryReadTimeout(AbortSignal.any([this.#owner.signal, lease.signal]), (signal) =>
         readFreshChapterDetail(this.client, this.route, false, signal, "once", operation.identity.traceId)

@@ -63,7 +63,7 @@ describe("#210 状态与资源归还", () => {
     expect(status()).toMatch(/正在保存/u);
     waiting.finish(f.commit(0));
     await wait();
-    expect(status()).toBe("草稿已保存到云端。");
+    expect(status()).toBe("草稿已保存到作品。");
     expect(unload().defaultPrevented).toBe(false);
     expect(f.attempts).toHaveLength(1);
   });
@@ -75,7 +75,7 @@ describe("#210 状态与资源归还", () => {
       sync.change("新输入");
     });
     await wait(5_000);
-    expect(status()).toBe("草稿已保存到云端。 本地备份失败。");
+    expect(status()).toBe("草稿已保存到作品。 本机备份失败。");
     expect(f.copies.working).toBeNull();
   });
   it("离页只尝试，不把已发出当确认。组件卸载加销毁后移除 listener 与 timer", async () => {
@@ -124,15 +124,15 @@ describe("#210 状态与资源归还", () => {
       sync.change("有回执丢失风险");
     });
     await wait(5_000);
-    expect(status()).toMatch(/未能确认/u);
+    expect(status()).toMatch(/还不能确定草稿是否已保存/u);
     const alert = screen.getByRole("alert").textContent;
     expect(alert).toMatch(/请求/u);
     expect(alert).not.toContain("有回执丢失风险");
-    fireEvent.click(screen.getByRole("button", { name: "重新核实云端草稿" }));
+    fireEvent.click(screen.getByRole("button", { name: "查看保存结果" }));
     await wait();
     expect(f.reads).toBe(2);
     expect(f.attempts).toHaveLength(1);
-    expect(status()).toBe("草稿已保存到云端。");
+    expect(status()).toBe("草稿已保存到作品。");
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });

@@ -7,7 +7,7 @@
 import type { ChapterResource, ChapterVersionContentResource } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 import { captureChapterFailure } from "../chapters/chapter-request.ts";
-import { chapterRuleScope, readFreshRuleChapter } from "../rules/use-rule-list.ts";
+import { readFreshChapterPlan } from "../rules/chapter-plan.ts";
 import { ApiError } from "../../api/client.ts";
 import {
   classifyIdempotentWriteFailure,
@@ -225,7 +225,7 @@ export class RevertController {
     let lease: ChapterWriteLease | null = null;
     try {
       lease = await withQueryReadTimeout(this.#owner.signal, (signal) => this.#lock(signal));
-      if (!lease) throw new RevertChangedError("本章正在编辑，请在释放后继续核对原回退。");
+      if (!lease) throw new RevertChangedError("这章还在编辑中。退出编辑后，可以继续查看恢复结果。");
       // 只重读当前权限。结果未明期间章节可能已经推进，不能用新状态重建原请求。
       await withQueryReadTimeout(AbortSignal.any([this.#owner.signal, lease.signal]), (signal) =>
         readFreshChapterDetail(
@@ -279,7 +279,9 @@ export class RevertController {
       this.#pending = undefined;
       const basisChanged =
         error instanceof ApiError &&
-        (error.errorCode === "review.intent_requires_review" || error.errorCode === "rule.revision_conflict");
+        (error.errorCode === "review.intent_requires_review" ||
+          error.errorCode === "rule.revision_conflict" ||
+          error.errorCode === "rule.not_found");
       if (basisChanged || (error instanceof ApiError && error.errorCode.startsWith("chapter."))) {
         this.#show({ kind: "refreshing" });
         try {
@@ -296,7 +298,7 @@ export class RevertController {
                   "once",
                   operation.identity.traceId
                 );
-                await readFreshRuleChapter(this.client, chapterRuleScope(chapter), signal);
+                await readFreshChapterPlan(this.client, chapter, signal);
               }
             );
           } else {

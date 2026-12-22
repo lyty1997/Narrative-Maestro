@@ -172,7 +172,7 @@ beforeunload 仍只是 best effort，不把异步请求完成包装成保证。
   未保全部分。点击下载、请求已发出或上次保存成功均不能证明最新修改已保存。此时不删除旧副本。
 - 会话过期、另页退出或认证切换已经开始时，立即遮罩并停写。仅原持有者可对原账号最后尝试一次同步本地备份。
   失败仍清理敏感内存，保留旧副本并提示风险。禁止切换身份后补发请求。详见[认证切换](m1-frontend-contract.md)。
-  本地明文分区只约束应用访问，不提供设备级保密。
+  本地明文分区只约束应用访问，不提供设备级保密。在可展开的“本机备份说明”中解释存放位置和未加密状态。
 
 **本章创作意图侧栏**：作者在不离开编辑器的情况下读取当前章节绑定 Rule，并编辑
 `hook_design.author_intents`。M1 支持悬念、伏笔埋设/强化/回收、情节调整与角色变化；每条有稳定 UUID、简述，可选关联 Outline
@@ -220,6 +220,8 @@ off，revert 默认 on；启发式只能建议 on，不能降级 forced。condit
 写入 `chapter.draft_discarded` 审计。真实清理把正文、会话、时间及原始依据全置 null 并推进 draft_revision；匹配 revision 的无草稿
 请求是无事件 no-op，stale revision 始终 409。
 
+**撤销采纳前没有工作稿的情况**。确认时同时冻结原章节版本和文件引用，按 [丢弃接口](../backend/api/m1-api-contract.md#75-chapters--draft--versions) 一起提交。收到成功回执后重读正文和草稿，确认仍是同一正式版或从未有正式版，原文一致且已无工作稿，才清本地工作副本并提示已恢复。发生换版时保留本地副本，提示核对。
+
 **主动保存版本**。作者确认后先尝试最新 L1，再经同一控制器完成 L2 PATCH。L1 失败提示降级，在线 L2 仍可继续。
 只有收到这份正文对应的最新 `draft_revision` 并复核身份、编辑权和版本后，才冻结 `chapter.publish` 键、章节与草稿版本、
 基准 Git 引用、备注和重审字段。L2 冲突、失败或结果未知时零 publish。发布结果未知时仅以同键和原请求对账。
@@ -244,7 +246,7 @@ off，revert 默认 on；启发式只能建议 on，不能降级 forced。condit
 **版本历史 API 薄封装**（git 自带）：
 - `GET /chapters/{id}/versions` → cursor 分页返回 `ChapterVersionResource[]`；任意可读章节状态可查看
 - `GET /chapters/{id}/versions/{sha}` → 返回该 immutable SHA 的完整 markdown
-- `GET /chapters/{id}/diff?base=&head=` → 返回 unified diff；`diff_truncated=true` 时必须明确提示不完整
+- `GET /chapters/{id}/diff?base=&head=` → 返回 unified diff；`diff_truncated=true` 时必须明确提示不完整。作者默认看正文变化，复制和导出内容与当前视图一致。选择查看原始差异后可带走原始记录和版本编号。对比不完整时，两种视图复制和导出的文字都保留提示。
 - `POST /chapters/{id}/revert` → 版本变化时创建前向提交，已登记的同正文可复用原 SHA。保留历史及全部草稿事实。
 
 仅 `USER_REVIEW / APPROVED` 可发起回退。取得同章写入资格，确认目标 SHA、备注、当前 revision 和草稿保留提示。
@@ -264,11 +266,11 @@ off，revert 默认 on；启发式只能建议 on，不能降级 forced。condit
 | # | 规约 |
 |---|---|
 | **进入入口** | 新章从 `[开始写作]` 进入。已存稿用 `[继续编辑]`，暂停后手改须核实直写已安全终止。审核期间刷新保留独占编辑器的本地输入，服务端命令仍须核实最新依据。 |
-| **编辑器** | **TipTap** WYSIWYG markdown 编辑器（基于 ProseMirror，默认隐藏 markdown 源码，作者只见富文本视觉，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]`；右侧 `[</> 源码]` toggle 默认关闭，供懂 markdown 的高级作者用；支持 Ctrl+B / Ctrl+I 等快捷键 + Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），与项目级 undo/redo 分开；支持的 markdown 子集：段落 / H1-H4 / 粗体 / 斜体 / 有序无序列表 / 引用 / 行内代码 / 代码块 / 链接 / 分隔线。输入含表格 / raw HTML / 自定义扩展等未支持结构时，必须原字节保留并进入带明确提示的 source-only fail-closed；用户移除全部未支持结构前不得走富文本 serializer，禁止静默丢内容。 |
+| **编辑器** | **TipTap** WYSIWYG markdown 编辑器（基于 ProseMirror，默认隐藏 markdown 源码，作者只见富文本视觉，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]`；默认隐藏格式标记，作者可以点 `[显示格式标记]` 查看和编辑 Markdown 原文，点 `[返回排版视图]` 切回富文本；支持 Ctrl+B / Ctrl+I 等快捷键 + Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），与项目级 undo/redo 分开；支持的 markdown 子集：段落 / H1-H4 / 粗体 / 斜体 / 有序无序列表 / 引用 / 行内代码 / 代码块 / 链接 / 分隔线。输入含表格 / raw HTML / 自定义扩展等未支持结构时，必须原字节保留并进入带明确提示的 source-only fail-closed；用户移除全部未支持结构前不得走富文本 serializer，禁止静默丢内容。 |
 | **本章创作意图** | 编辑器内侧栏直接编辑当前 Rule 的 author intents；显示 Rule revision 与保存状态。新增/修改意图后重审 toggle 强制 on；Reviewer 把它视为有意变化而非豁免。M1 不自动写 Outline/图谱。 |
-| **草稿状态指示** | 有未发布草稿时显示黄色横幅、最后修改时间和可用操作 `[继续编辑] [丢弃] [对比当前版本]`。编辑区区分已保存到云、保存中、失败可重试和仅存本机。未核实保存成功不得展示成功状态。 |
+| **草稿状态指示** | 有未发布草稿时显示黄色横幅、最后修改时间和可用操作 `[继续编辑] [丢弃] [对比当前版本]`。编辑区区分已保存到作品、保存中、失败可重试和仅存本机。试用服务可以部署在本机，页面不将工作稿称为云端副本。未核实保存成功不得展示成功状态。 |
 | **退出 / 保存按钮** | `[保存工作稿]` 立即同步 L2，不发布。既有操作包括 `[保存版本]`（主，触发 L3） / `[丢弃]`（次，二次确认后调用服务端 discard，重读核实后仅清工作副本） / `[退出编辑]`（点击或导航离开时若有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动） |
-| **保存版本弹窗** | 输入框 `版本备注（可选）` 默认 `Manual edit at HH:MM` + 永久 toggle `[ ] 保存后重新提交审核`（Rule basis 未变化时默认 off，commit 后自动重置） + 启发式建议（改动 > 200 字符 / 改动段落数 > 2 / 涉及对话引号 / 涉及人物名时自动勾选并提示"建议重审"）；Rule/intent revision 新于 latest report 时 toggle 强制 on 且不可关闭 + `[确认保存]` |
+| **保存版本弹窗** | 输入框 `版本备注（可选）` 留空时显示中文提示，提交时沿用 `Manual edit at HH:MM` 默认记录。恢复说明默认使用所选版本的本地日期和时间。内部记录前缀和版本编号不出现在默认表单中。版本列表用保存时间、来源和备注区分稿件，同秒保存也能逐项选择。版本列表和恢复确认只显示可读备注，读屏名称用来源和列表位置区分不同稿件。展开详情可查编号、复制原始记录。保留切换项 `[ ] 保存后重新提交审核`（Rule basis 未变化时默认 off，commit 后自动重置） + 启发式建议（改动 > 200 字符 / 改动段落数 > 2 / 涉及对话引号 / 涉及人物名时自动勾选并提示"建议重审"）；Rule/intent revision 新于 latest report 时 toggle 强制 on 且不可关闭 + `[确认保存]` |
 | **多 tab / 启动恢复冲突弹窗** | 按上方启动矩阵列出实际版本。支持逐行查看、复制、明确选择和稍后处理，不自动合并。 |
 | **#162 状态机过渡** | 该状态不证明换版后的定稿资格。默认 commit 不改 status（USER_REVIEW → USER_REVIEW、APPROVED → APPROVED），commit message `[author] edit: <subject>`；toggle 开启时 USER_REVIEW / APPROVED → REVIEWING，commit message `[author] re-review: <subject>`；APPROVED 后走重审需明确开启 toggle 避免误触，commit message 含 `re-review after approved` 上下文（详细规约见 ../cross-cutting/git-governance.md §2） |
 

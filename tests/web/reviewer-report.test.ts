@@ -114,7 +114,7 @@ describe("#245 审核报告只读投影", () => {
   it("历史报告与已知零意图区分，全部维度保留空组", () => {
     expect(presentReview(route, writerReviewed())).toMatchObject({
       kind: "visible",
-      basis: { kind: "legacy", message: "历史报告，审核基线不可验证" },
+      basis: { kind: "legacy", message: "旧报告没有记录当时审核的版本。" },
       groups: ["style", "character_behavior", "consistency_textual"].map((dimension) => ({
         dimension,
         issues: []

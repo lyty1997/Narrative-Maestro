@@ -31,7 +31,7 @@ export function IntentRows({ rows, outline, change, editable }: IntentRowsProps)
   }, [id, rows]);
   return (
     <>
-      {rows.length === 0 ? <p className={styles["muted"]}>还没有声明创作意图。</p> : null}
+      {rows.length === 0 ? <p className={styles["muted"]}>还没有写下创作意图。</p> : null}
       {rows.length > 0 ? (
         <div
           className={styles["entries"]}
@@ -101,7 +101,7 @@ export function IntentRows({ rows, outline, change, editable }: IntentRowsProps)
                     <option value="">不关联</option>
                     {linked && !selected ? (
                       <option value={linked} disabled>
-                        原关联待核实
+                        原来的大纲段落待确认
                       </option>
                     ) : null}
                     {options.map(({ node, level }) => (
@@ -111,7 +111,7 @@ export function IntentRows({ rows, outline, change, editable }: IntentRowsProps)
                       </option>
                     ))}
                   </select>
-                  {linked && !selected ? <small>未能读取关联节点，请核对原关联。</small> : null}
+                  {linked && !selected ? <small>没找到原来关联的大纲段落，请重新选择。</small> : null}
                 </label>
                 {allowsPayoff(row.kind) || row.payoff !== "" ? (
                   <label>
@@ -125,13 +125,13 @@ export function IntentRows({ rows, outline, change, editable }: IntentRowsProps)
                         update({ payoff: event.currentTarget.value });
                       }}
                     />
-                    {!allowsPayoff(row.kind) ? <small>新类型不适用，请清空回收章节。</small> : null}
+                    {!allowsPayoff(row.kind) ? <small>这种意图不需要回收章节，请清空这一项。</small> : null}
                   </label>
                 ) : null}
                 <div className={styles["bar"]}>
                   <details>
                     <summary>查看编号</summary>
-                    <small>标识 {row.id}</small>
+                    <small>意图编号 {row.id}</small>
                     {linked ? (
                       <small>
                         {selected?.node.title ?? "原关联"} · {linked}

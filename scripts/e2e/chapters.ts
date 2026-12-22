@@ -14,6 +14,7 @@ import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
 import { verifyAdoptionJourney } from "./adoption-journey.ts";
+import { verifyRevertedUndo } from "./adoption-revert.ts";
 import { verifyProposals } from "./draft-proposals.ts";
 import { verifyEditHistory } from "./edit-history.ts";
 import { verifyHandwriting } from "./handwrite.ts";
@@ -156,6 +157,10 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     });
     traffic.check(expected, direction);
     await verifyCommands(sql, fixture.chapter.project_id, traffic.writes);
+    const undoAfterRevert =
+      scenario === "resubmit"
+        ? await verifyRevertedUndo(actor, fixture, env, shots, first, approved)
+        : undefined;
     const journey = await workspace?.verify();
     if (workspace) {
       await checkPlanChoice(page, fixture, env, shots);
@@ -171,6 +176,7 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     const result = {
       scenario,
       choices,
+      undoAfterRevert,
       journey,
       proposals,
       width,
@@ -201,7 +207,8 @@ try {
     ...(env.chrome ? { executablePath: env.chrome } : { channel: "chrome" }),
     headless: true,
     args: ["--disable-background-networking"],
-    env: { HOME: process.env["HOME"] ?? tmpdir(), PATH: process.env["PATH"] ?? "" }
+    // 中文文件名由浏览器进程编码，页面的 zh-CN 不能替代系统字符集。
+    env: { HOME: process.env["HOME"] ?? tmpdir(), PATH: process.env["PATH"] ?? "", LANG: "C.UTF-8" }
   });
   try {
     for (const width of [1440, 390]) {

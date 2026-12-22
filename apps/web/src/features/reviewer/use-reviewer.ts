@@ -75,26 +75,26 @@ function notice(state: DecisionState, chapter: ChapterDetailSlotProps["chapter"]
     case "checking":
       return "正在申请本章编辑权，重新核对正文、报告和工作稿。";
     case "busy":
-      return "另一页正在操作本章，当前仅可阅读。释放后可接手并重新核对。";
+      return "本章正在另一页编辑。那边退出编辑后，你就可以在这里作决定。";
     case "unsafe":
-      return "工作稿尚未确认得到保全，请先在编辑器中核对并备份。";
+      return "还不确定最新的修改有没有备份，请先回到编辑器检查工作稿。";
     case "rejected":
       return state.error instanceof ChapterLockUnavailableError ||
         state.error instanceof DraftReadMismatchError
         ? state.error.message
         : presentApiError(state.error).message;
     case "changed":
-      return "本次依据或编辑权已变化，请重新阅读当前报告和正文，再作决定。";
+      return "本章内容或编辑权限已变化，请查看最新的报告和正文，再作决定。";
     case "sending":
-      return "正在提交审核决定，暂时无法再次操作。";
+      return "正在提交审核决定…";
     case "checking_result":
       return "正在核对原决定和当前章节。";
     case "outcome_unknown":
-      return (state.readError ? "本次核对未完成。" : "") + "原决定结果尚未确认。继续确认只会核对这一次决定。";
+      return (state.readError ? "本次核对未完成。" : "") + "还不能确定这次决定是否已提交，请继续查看结果。";
     case "refreshing":
-      return "正在重新读取最新章节和报告。";
+      return "正在查看最新章节和报告。";
     case "refresh_failed":
-      return "最新章节读取失败。请重新读取，无需再次提交决定。";
+      return "决定已提交，暂时看不到最新章节。请重新加载本章。";
     case "succeeded":
       // 旧确认只证明原操作成功。同文重新送审也会换报告，不能把决定贴到新的审核上。
       if (
@@ -107,11 +107,11 @@ function notice(state: DecisionState, chapter: ChapterDetailSlotProps["chapter"]
         chapter.git_ref !== state.operation.gitRef ||
         chapter.status !== state.operation.body.decision
       )
-        return "本次决定已确认。章节已继续更新，请查看当前状态。";
+        return "决定已提交。本章又有了变化，请查看最新版本。";
       return {
-        APPROVED: "本次决定已确认。你选择了通过正式版。",
-        REVISING: "本次决定已确认。你选择了退回修改。",
-        BLOCKED: "本次决定已确认。你选择了暂停本章创作。"
+        APPROVED: "正式版已通过。",
+        REVISING: "本章已退回修改。",
+        BLOCKED: "本章已暂停自动生成，你仍可以自己写。"
       }[state.operation.body.decision];
   }
 }
@@ -219,7 +219,7 @@ export function useReviewReading(
       : markdown === null || (!current && report.kind === "visible")
         ? managed
           ? "正式正文与当前报告尚未核对，暂供查看。"
-          : "正式正文与章节或报告未能核对，请重新读取。"
+          : "正文和审核报告可能来自不同版本，请刷新。"
         : null;
   const retry =
     !managed &&

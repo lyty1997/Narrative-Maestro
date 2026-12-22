@@ -9,6 +9,7 @@
 import type { Editor } from "@tiptap/core";
 import * as React from "react";
 import { reverseText } from "../workspace/edit-history.ts";
+import { sourceEdit, textareaText } from "../workspace/textarea.ts";
 import { useEditHistory } from "../workspace/use-edit-history.tsx";
 import { CopyText } from "../versions/copy-text.tsx";
 import { EditorToolbar } from "./editor-toolbar.tsx";
@@ -79,36 +80,6 @@ function start(value: string, mode: View["mode"]): View {
   return { value, mode, initial, sourceOrigin: initial.kind === "source" ? value : null, warning: null };
 }
 
-function textareaText(value: string): string {
-  // HTML textarea 的 value 总是 LF。原文与撤销目标仍按未经浏览器折叠的字节保存。
-  return value.replace(/\r\n?/gu, "\n");
-}
-
-// 只替换实际变动的区间。浏览器将 CRLF 和单独的 CR 都显示成一个 LF，
-// 用原文两端定位未变的部分，避免修改末段时连带改写前面的公式或代码。
-function sourceEdit(value: string, next: string, origin: string): string {
-  if (next === textareaText(origin)) return origin;
-  if (!value.includes("\r")) return next;
-  let left = 0;
-  let start = 0;
-  while (left < value.length && (value[left] === "\r" ? "\n" : value[left]) === next[start]) {
-    left += value.startsWith("\r\n", left) ? 2 : 1;
-    start++;
-  }
-  let right = value.length;
-  let end = next.length;
-  while (right > left && end > start) {
-    const last = value[right - 1];
-    if ((last === "\r" ? "\n" : last) !== next[end - 1]) break;
-    right -= value.endsWith("\r\n", right) ? 2 : 1;
-    end--;
-  }
-  const tail = next.slice(start, end) + value.slice(right);
-  // 两个独立换行在编辑后相邻时，不能意外合并成一个 CRLF。
-  const split = value[left - 1] === "\r" && tail.startsWith("\n") ? "\n" : "";
-  return value.slice(0, left) + split + tail;
-}
-
 // Chromium 145 在自动折行的超长单段中替换一个字也会终止页面。只切换显示方式，不在原文里插入换行。
 function hasLongLine(value: string): boolean {
   const limit = 16_384;
@@ -151,7 +122,7 @@ function SourceInput({
       <textarea
         className={styles["source"]}
         wrap={longLine ? "off" : "soft"}
-        aria-label="Markdown 源码"
+        aria-label="正文与格式标记"
         spellCheck={false}
         value={textareaText(value)}
         onPaste={(event) => {
@@ -241,7 +212,7 @@ export function MarkdownEditor({
   return (
     <section className={styles["editor"]} data-long-line={longLine} aria-label="正文编辑">
       <div className={styles["header"]}>
-        <strong>{source ? "Markdown 源码" : "正文"}</strong>
+        <strong>{source ? "正文与格式标记" : "正文"}</strong>
         <button
           type="button"
           aria-pressed={source}
@@ -252,7 +223,7 @@ export function MarkdownEditor({
               setView({ ...view, initial: preview, sourceOrigin: null, warning: null });
           }}
         >
-          {source ? "切换到富文本" : "查看源码"}
+          {source ? "返回排版视图" : "显示格式标记"}
         </button>
       </div>
       {problem}
@@ -268,12 +239,10 @@ export function MarkdownEditor({
         <>
           {preview.kind !== "rich" ? (
             <p role="status" className={styles["hint"]}>
-              {preview.reason}已保留原文，仅可编辑源码。移除不支持的结构后，可手动切换到富文本。
+              {preview.reason}原文保留了格式标记，可以直接修改。去掉不支持的格式后，就能返回排版视图。
             </p>
           ) : null}
-          {longLine ? (
-            <p className={styles["hint"]}>源码含有超长行，已保留原始行，可在输入框内横向滚动。</p>
-          ) : null}
+          {longLine ? <p className={styles["hint"]}>这一行很长，左右滚动就能查看完整内容。</p> : null}
         </>
       ) : null}
       <SourceInput

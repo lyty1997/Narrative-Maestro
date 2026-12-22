@@ -19,6 +19,7 @@ import styles from "./conflict.module.css";
 export interface DraftConflictPanelProps {
   readonly sync: DraftSync;
   readonly readOnly?: boolean;
+  readonly notice?: string | undefined;
   readonly compare: React.ComponentType<ComparisonProps>;
   /** 仅移交给丢弃确认流程，本组件不能调用云端丢弃。 */
   readonly onRequestDiscard?: (conflict: DraftConflict) => void;
@@ -85,6 +86,7 @@ function named(
 
 function Comparison({
   sync,
+  notice,
   compare: Compare,
   onRequestDiscard,
   conflict,
@@ -163,7 +165,7 @@ function Comparison({
       );
     if (writable && view.canAccept)
       actions.push(
-        named("server", "接受服务端", "secondary", () => {
+        named("server", "使用已保存的版本", "secondary", () => {
           const working = view.copies.find((c) => c.source === "l1");
           const server =
             view.copies.find((c) => c.source === "l2") ?? view.copies.find((c) => c.source === "l3");
@@ -209,10 +211,10 @@ function Comparison({
       ? "放弃这份本机工作稿？"
       : `采用${selected?.label ?? ""}？`;
   const description = comparing
-    ? view.note + "自动保存和发布已暂停，可查看或复制原文。"
+    ? (notice ?? view.note) + "保存已暂停。你可以对比或复制原文。"
     : accepting
-      ? "仅删除当前显示的本机工作稿。云端草稿和最近的发布备份都会保留。"
-      : "请核对所选原文和当前版本。确认后将用这份正文更新云端草稿和本机工作稿，正式版不变。";
+      ? "只删除这份本机工作稿。作品中的草稿和最近一次正式版的备份都会保留。"
+      : "将用所选正文替换已保存的草稿和本机工作稿。正式版不变。";
   return (
     <div
       onClickCapture={preventRetired}
@@ -312,11 +314,13 @@ function Comparison({
           ) : null}
           {selected && !comparing ? (
             <p className={styles["warning"]}>
-              已选中<strong>{selected.label}</strong>。确认以当前章节和草稿版本为依据，只保存本次选择。
+              已选中<strong>{selected.label}</strong>。确认后，只把这份正文保存为当前章节的新草稿。
             </p>
           ) : null}
           {accepting && view.cloudConflict ? (
-            <p className={styles["warning"]}>云端草稿的依据仍需确认，放弃本机稿后会继续暂停保存。</p>
+            <p className={styles["warning"]}>
+              放弃本机稿后，还需确认是否在最新正式版上继续写，才能继续保存。
+            </p>
           ) : null}
           {comparing && writable && conflict.current.draft.has_unpublished_draft && onRequestDiscard ? (
             <button
@@ -327,7 +331,7 @@ function Comparison({
                 onRequestDiscard(conflict);
               }}
             >
-              丢弃云端草稿…
+              丢弃已保存的草稿…
             </button>
           ) : null}
         </div>
@@ -345,9 +349,13 @@ export function DraftConflictPanel(props: Readonly<DraftConflictPanelProps>): Re
     if (!conflict || issue === "foreign" || issue === "denied" || issue === "lock") return null;
     const result = conflictView(conflict);
     if (result && props.readOnly)
-      return { ...result, canAccept: false, readOnly: "章节依据已更新，请先保留草稿并重新进入。" };
+      return { ...result, canAccept: false, readOnly: "章节已更新。请先复制草稿，再重新打开本章。" };
     if (result && (issue === "changed" || issue === "invalid" || issue === "corrupt"))
-      return { ...result, canAccept: false, readOnly: "本机工作稿已变化或不可核实，请重新打开编辑器。" };
+      return {
+        ...result,
+        canAccept: false,
+        readOnly: "暂时无法确认这份本机工作稿是否最新，请重新打开本章。"
+      };
     return result;
   }, [conflict, issue, props.readOnly]);
   if (!state) return null;
@@ -357,7 +365,7 @@ export function DraftConflictPanel(props: Readonly<DraftConflictPanelProps>): Re
     typeof props.compare !== "function" ||
     (props.onRequestDiscard !== undefined && typeof props.onRequestDiscard !== "function")
   )
-    return <p role="alert">无法安全读取草稿冲突，写操作已关闭。</p>;
+    return <p role="alert">无法对比这几份草稿，保存已暂停。请先复制正文，再重新打开本章。</p>;
   return (
     <Comparison
       {...props}

@@ -78,11 +78,11 @@ async function steps(parent: Locator, area: Locator, initial: string, keep: bool
 
 async function newBook(page: Page, title: string) {
   await page.goto("/");
-  const create = form(page, "创建项目");
-  await create.getByLabel("项目标题").fill(title);
-  await create.getByLabel("启用自动流程建议").uncheck();
+  const create = form(page, "创建作品");
+  await create.getByLabel("书名").fill(title);
+  await create.getByLabel("让 Director 建议下一步").uncheck();
   const book = ProjectResourceSchema.parse(
-    await data(await submit(page, button(page, "创建项目"), "/api/v1/projects"))
+    await data(await submit(page, button(page, "创建作品"), "/api/v1/projects"))
   );
   const route = "/projects/" + book.id;
   await page.waitForURL(route + "/inspiration");
@@ -94,19 +94,19 @@ async function outline(page: Page, route: string, shots: string) {
   const path = route + "/outline",
     title = "车站的访客";
   await page.goto(path);
-  await button(page, "创建首个节点").click();
-  const create = form(page, "创建大纲节点");
+  await button(page, "写第一段大纲").click();
+  const create = form(page, "创建大纲段落");
   await create.getByLabel("标题").fill(title);
   await compose(page, create.getByLabel("正文"));
   await steps(create, create.getByLabel("正文"), "", true);
   const node = OutlineNodeResourceSchema.parse(
-    await data(await submit(page, button(page, "创建节点"), "/api/v1" + route + "/outlines"))
+    await data(await submit(page, button(page, "添加段落"), "/api/v1" + route + "/outlines"))
   );
   assert.equal(node.body, changed);
   const endpoint = "/api/v1/outlines/" + node.id;
-  const panel = form(page, "编辑大纲节点"),
+  const panel = form(page, "编辑大纲段落"),
     area = panel.getByLabel("正文");
-  await page.getByRole("region", { name: "新建大纲节点" }).getByRole("button", { name: "收起" }).click();
+  await page.getByRole("region", { name: "新建大纲段落" }).getByRole("button", { name: "收起" }).click();
   await steps(panel, area, changed, false);
   await capture(shots, "undo-outline", panel);
   const saved = OutlineNodeResourceSchema.parse(
@@ -116,7 +116,7 @@ async function outline(page: Page, route: string, shots: string) {
   async function reopen(tab: Page) {
     await tab.goto(path);
     await button(tab, title).click();
-    const target = form(tab, "编辑大纲节点");
+    const target = form(tab, "编辑大纲段落");
     await target.getByLabel("正文").waitFor();
     assert.ok(await control(target, "撤销").isDisabled());
     return target;
@@ -146,7 +146,7 @@ async function outline(page: Page, route: string, shots: string) {
     assert.equal(await text(area), "本地旧结尾");
     const latestPanel = await reopen(other);
     assert.equal(await text(latestPanel.getByLabel("正文")), fresh);
-    await button(page, "加载服务端版本").click();
+    await button(page, "打开最新版本").click();
     await panel.locator("textarea[name=body]:enabled").waitFor();
     assert.equal(await text(area), fresh);
     assert.ok(await control(panel, "撤销").isDisabled());
@@ -158,18 +158,18 @@ async function outline(page: Page, route: string, shots: string) {
 async function plan(page: Page, route: string, shots: string) {
   console.log("本章安排按次撤销并重开已保存的空稿");
   await page.goto(route + "/rules");
-  await button(page, "创建规则").click();
-  const create = form(page, "创建章节规则");
+  await button(page, "创建安排").click();
+  const create = form(page, "创建章节安排");
   await create.getByLabel("章节号").fill("1");
   await steps(create, create.getByLabel("本章细纲"), "", true);
   const rule = RuleResourceSchema.parse(
-    await data(await submit(page, control(create, "创建规则"), "/api/v1" + route + "/rules"))
+    await data(await submit(page, control(create, "创建安排"), "/api/v1" + route + "/rules"))
   );
   assert.equal(rule.detailed_outline, changed);
   await button(page, "第 1 章").waitFor();
-  await page.getByRole("region", { name: "新建章节规则" }).getByRole("button", { name: "收起" }).click();
+  await page.getByRole("region", { name: "新建章节安排" }).getByRole("button", { name: "收起" }).click();
   await button(page, "第 1 章").click();
-  const panel = form(page, "编辑章节规则"),
+  const panel = form(page, "编辑章节安排"),
     area = panel.getByLabel("本章细纲");
   await steps(panel, area, changed, false);
   await capture(shots, "undo-plan", panel);
@@ -194,7 +194,7 @@ async function startChapter(page: Page, route: string, num: string) {
   await page.waitForURL(route + "/chapters/" + chapter.id);
   await button(page, "开始写作").click();
   const panel = page.getByRole("region", { name: "编辑工作稿" });
-  const rich = panel.getByRole("textbox", { name: "富文本正文" });
+  const rich = panel.getByRole("textbox", { name: "正文编辑区" });
   await rich.waitFor();
   assert.ok(await control(panel, "撤销").isDisabled());
   return { chapter, panel, rich };
@@ -217,15 +217,15 @@ async function manuscript(page: Page, route: string, shots: string) {
   assert.equal(await rich.textContent(), line + "雪。");
   await control(panel, "重做").click();
   assert.equal(await rich.textContent(), "");
-  await button(page, "查看源码").click();
-  const area = panel.getByLabel("Markdown 源码");
+  await button(page, "显示格式标记").click();
+  const area = panel.getByLabel("正文与格式标记");
   await compose(page, area);
   await steps(panel, area, "", true);
   const api = "/api/v1/chapters/" + chapter.id;
   async function save(expected: string) {
     const result = await submit(page, button(page, "保存工作稿"), api + "/draft", "PATCH");
     assert.equal(DraftPatchRequestSchema.parse(result.request().postDataJSON()).draft_content_temp, expected);
-    await panel.getByText(/草稿已保存到云端/u).waitFor();
+    await panel.getByText(/草稿已保存到作品/u).waitFor();
     const response = await page.request.get(api + "/workbench");
     assert.equal(response.status(), 200);
     const { data: state } = z.object({ data: ChapterWorkbenchSchema }).parse(await response.json());
@@ -245,9 +245,9 @@ async function manuscript(page: Page, route: string, shots: string) {
   await page.reload();
   await button(page, "继续编辑").click();
   // 同一登录期只重开页面，跨登录的副本确认由手写路径单独验证。
-  await button(page, "查看源码").waitFor();
+  await button(page, "显示格式标记").waitFor();
   assert.equal(await button(page, "允许检查本机副本").count(), 0);
-  await button(page, "查看源码").click();
+  await button(page, "显示格式标记").click();
   assert.equal(await text(area), "");
   assert.ok(await control(panel, "撤销").isDisabled());
   await button(page, "退出编辑").click();
@@ -266,8 +266,8 @@ export async function verifyEditHistory(page: Page, title: string, shots: string
   for (const next of [route, null]) {
     const book = next ?? (await newBook(page, title + " 别册"));
     const { panel } = await startChapter(page, book, "3");
-    await button(page, "查看源码").click();
-    const area = panel.getByLabel("Markdown 源码");
+    await button(page, "显示格式标记").click();
+    const area = panel.getByLabel("正文与格式标记");
     await area.press("Control+z");
     assert.equal(await text(area), "");
     assert.ok((await control(panel, "撤销").isDisabled()) && (await control(panel, "重做").isDisabled()));

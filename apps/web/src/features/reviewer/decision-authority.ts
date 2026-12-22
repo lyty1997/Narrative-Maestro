@@ -77,7 +77,7 @@ export function sameReviewRead(client: QueryClient, route: ChapterRoute, expecte
 export class ReviewChangedError extends Error {
   override readonly name = "ReviewChangedError";
   constructor() {
-    super("正文、报告或本章编辑权已变化，请重新核对。");
+    super("本章有变化，请再看一遍正文和报告。");
   }
 }
 

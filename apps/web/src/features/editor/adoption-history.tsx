@@ -46,7 +46,7 @@ export function AdoptionHistory({ state, owner, enabled, undo }: Props): React.R
       const { last } = original;
       if ("cli_contribution_id" in last) {
         if (!localCli) {
-          say("已保留原稿。本机协作关闭时，暂时无法查看当时选用的建议。");
+          say("原稿已保留。重新开启外部助手后，可以查看当时采纳的建议。");
           return;
         }
         const draft = await withQueryReadTimeout(signal, (active) =>

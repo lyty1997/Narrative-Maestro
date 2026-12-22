@@ -15,6 +15,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import {
   invalidateChapterDetails,
   invalidateChapterList,
+  invalidateChapterPlans,
   isInterruptedQuery,
   UncommittedQueryError,
   invalidateChapterVersionList
@@ -141,6 +142,8 @@ async function refreshAfterWriter(
     identity: { traceId }
   } = terminal.operation;
   const updates: Promise<unknown>[] = [invalidateChapterList(client, projectId, signal, traceId)];
+  if (terminal.state.streamError?.payload.error_code === "rule.not_found")
+    updates.push(invalidateChapterPlans(client, projectId));
   if (success)
     updates.push(
       invalidateChapterDetails(client, chapterId, signal, traceId),

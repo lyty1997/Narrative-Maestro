@@ -38,7 +38,8 @@ export function asCandidate(writing: WritingResource): Candidate | null {
     applicable: writing.usage_mode === "apply",
     mode: writing.action,
     text: writing.text,
-    ...(workspace.selection ? { target: workspace.selection } : {})
+    // 续写只在章末插入。委托时选中的文字用于取材，不能把它当成替换范围。
+    ...(writing.action !== "continue" && workspace.selection ? { target: workspace.selection } : {})
   };
 }
 

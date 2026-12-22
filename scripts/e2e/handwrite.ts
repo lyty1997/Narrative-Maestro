@@ -86,11 +86,11 @@ export async function verifyHandwriting(
   console.log("停用模型，网页登录、新建作品，从没有安排和正文的第一章开始");
   await page.goto("/");
   const author = await loginAuthor(page, env);
-  const create = page.getByRole("form", { name: "创建项目" });
-  await create.getByLabel("项目标题").fill(title);
-  await create.getByLabel("启用自动流程建议").uncheck();
+  const create = page.getByRole("form", { name: "创建作品" });
+  await create.getByLabel("书名").fill(title);
+  await create.getByLabel("让 Director 建议下一步").uncheck();
   const project = ProjectResourceSchema.parse(
-    await data(await submit(page, button(page, "创建项目"), "/api/v1/projects"))
+    await data(await submit(page, button(page, "创建作品"), "/api/v1/projects"))
   );
   assert.ok(project.git_repo_ready && !project.auto_advance && project.status === "INSPIRATION");
   const route = "/projects/" + project.id,
@@ -108,7 +108,7 @@ export async function verifyHandwriting(
     api = "/api/v1/chapters/" + chapter.id;
   await page.waitForURL(url);
   const editor = page.getByRole("region", { name: "编辑工作稿" });
-  const source = editor.getByRole("textbox", { name: "Markdown 源码" });
+  const source = editor.getByRole("textbox", { name: "正文与格式标记" });
   const local = async () => {
     const raw = await readLocalCopy(page, chapter.id);
     if (!raw) return null;
@@ -162,7 +162,7 @@ export async function verifyHandwriting(
     assert.ok((await git.getFile("repos/" + project.id, file, "main")) === null, "手写不产生正式文件");
     revisions.push(revision);
   };
-  const rich = editor.getByRole("textbox", { name: "富文本正文" });
+  const rich = editor.getByRole("textbox", { name: "正文编辑区" });
   const useRich = page.viewportSize()?.width === 390;
   const sync = async (text: string, revision: number, automatic = false) => {
     const [saved] = await Promise.all([
@@ -184,14 +184,14 @@ export async function verifyHandwriting(
         request.draft_content_temp === text &&
         request.draft_revision === revision - 1
     );
-    await editor.getByText(/草稿已保存到云端/u).waitFor();
+    await editor.getByText(/草稿已保存到作品/u).waitFor();
     await check(text, revision);
   };
   await page.getByText(/可以先自己写/u).waitFor();
   await button(page, "开始写作").click();
   await rich.waitFor();
   if (!useRich) {
-    await button(page, "查看源码").click();
+    await button(page, "显示格式标记").click();
     assert.equal(await source.inputValue(), "");
   }
   await check(null, 1);
@@ -211,11 +211,11 @@ export async function verifyHandwriting(
   await submit(page, button(page, "退出登录"), "/api/auth/logout");
   const back = await loginAuthor(page, env);
   assert.ok(back.user.id === author.user.id && back.tenant.id === author.tenant.id);
-  await page.getByRole("form", { name: "创建项目" }).waitFor();
+  await page.getByRole("form", { name: "创建作品" }).waitFor();
   await page.goto(url);
   await button(page, "继续编辑").click();
   await button(page, "允许检查本机副本").click();
-  await button(page, "查看源码").click();
+  await button(page, "显示格式标记").click();
   assert.ok((await source.inputValue()) === text, "重登恢复的原文错误");
   await check(text, 2);
   await sync("", 3, true);

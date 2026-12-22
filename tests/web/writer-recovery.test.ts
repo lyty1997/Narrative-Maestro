@@ -25,6 +25,7 @@ import {
   writerRule
 } from "../helpers/writer-fixture.ts";
 import {
+  planReply,
   pendingStream,
   writerFailure,
   writerJson,
@@ -47,7 +48,7 @@ const streaming = writerChapter({ status: "DRAFTING", draft_substate: "streaming
 const paused = writerChapter({ ...streaming, draft_substate: "paused", revision: 4 });
 const published = writerReviewed({ revision: 7, git_ref: "b".repeat(40) });
 const start = () => screen.findByRole("button", { name: "生成章节" });
-const resume = () => screen.getByRole("button", { name: "继续对账" });
+const resume = () => screen.getByRole("button", { name: "查看处理结果" });
 const advance = async (ms = 0) => {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
@@ -90,7 +91,7 @@ type Serve = Parameters<typeof mountChapterWorkspace>[0];
 async function page(serve: Serve) {
   let ready = false;
   const view = await mountChapterWorkspace((path, init) => {
-    if (path.includes("/rules?")) return pageReply([writerRule()]);
+    if (path.endsWith("/plan")) return planReply(writerRule());
     return ready ? serve(path, init) : writerJson(writerChapter());
   });
   const button = await start();
@@ -126,7 +127,7 @@ describe("生成请求是否真正出站", () => {
       vi.useFakeTimers();
       fireEvent.click(button);
       await advance();
-      expect(screen.getByText("正在连接生成服务")).toBeVisible();
+      expect(screen.getByText("正在准备写作")).toBeVisible();
       await act(async () => {
         if (change === "sleep") vi.setSystemTime(Date.now() + 60_000);
         else if (change === "chapter") await client.refetchQueries({ queryKey: metadata });
@@ -135,8 +136,8 @@ describe("生成请求是否真正出站", () => {
       });
       await advance(100);
       expect(posts()).toHaveLength(0);
-      expect(screen.queryByText(/正在连接生成服务|可继续核对同一任务/u)).toBeNull();
-      if (change === "chapter") expect(screen.getByText(/正在后台生成/u)).toBeVisible();
+      expect(screen.queryByText(/正在准备写作|可继续核对同一任务/u)).toBeNull();
+      if (change === "chapter") expect(screen.getByText(/正文正在生成/u)).toBeVisible();
       else expect(screen.getByRole("button", { name: "生成章节" })).toBeEnabled();
     }
   );
@@ -205,7 +206,7 @@ describe("生成请求是否真正出站", () => {
     fireEvent.click(button);
     await advance(300_010);
     expect(posts()).toHaveLength(mode === "blocked" ? 3 : 2);
-    expect(screen.queryByRole("button", { name: /重新生成|重新读取章节/u })).toBeNull();
+    expect(screen.queryByRole("button", { name: /重新生成|刷新章节/u })).toBeNull();
     const count = reads().length;
     recovered = true;
     fireEvent.click(resume());
@@ -288,7 +289,7 @@ describe("生成请求是否真正出站", () => {
     }
   );
 
-  it("握手后立即离页不主动读列表，缓存期内返回也要重新读取所在项目", async () => {
+  it("握手后立即离页不主动读列表，缓存期内返回也要刷新所在项目", async () => {
     const stream = pendingStream();
     let sent = false;
     let listReads = 0;
@@ -314,7 +315,7 @@ describe("生成请求是否真正出站", () => {
     before.unmount();
     client.setQueryData(qk.chapters(OTHER), []);
     fireEvent.click(button);
-    await screen.findByRole("button", { name: "停止接收" });
+    await screen.findByRole("button", { name: "关闭预览" });
     rendered.unmount();
     expect(listReads).toBe(1);
     expect(client.getQueryState(qk.chapters(OTHER))?.isInvalidated).toBe(false);
@@ -339,7 +340,7 @@ describe("生成请求是否真正出站", () => {
     vi.useFakeTimers();
     fireEvent.click(button);
     await advance(31_000);
-    expect(screen.getByRole("button", { name: "停止接收" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "关闭预览" })).toBeEnabled();
     expect(stream.stream.locked).toBe(true);
     vi.useRealTimers();
     await navigate(OTHER);
@@ -348,7 +349,7 @@ describe("生成请求是否真正出站", () => {
     expect(readCurrentChapterDetail(client, route, false)).toBeUndefined();
     await navigate(CHAPTER);
     expect(screen.queryByRole("button", { name: "生成章节" })).toBeNull();
-    await screen.findByText(/正在后台生成/u);
+    await screen.findByText(/正文正在生成/u);
     await waitFor(() => {
       expect(reads().filter((r) => r.path.includes(CHAPTER))).toHaveLength(2);
     });
@@ -369,18 +370,18 @@ describe("生成后章节读取", () => {
       return mode === "pending" ? pending.promise : writerFailure("system.dependency_unavailable", 503);
     });
     fireEvent.click(button);
-    await screen.findByRole("button", { name: "停止接收" });
+    await screen.findByRole("button", { name: "关闭预览" });
     const refresh = client.refetchQueries({ queryKey: metadata, exact: true });
     try {
-      await screen.findByText(mode === "pending" ? /正在刷新章节信息/u : "章节读取失败");
-      const stop = screen.getByRole("button", { name: "停止接收" });
+      await screen.findByText(mode === "pending" ? /正在更新章节/u : "未能打开章节");
+      const stop = screen.getByRole("button", { name: "关闭预览" });
       expect(stream.stream.locked).toBe(true);
       expect(stop).toBeEnabled();
       expect(stop.closest("[inert]")).toBeNull();
-      if (mode === "pending") expect(screen.getByText(/仍可停止接收/u)).toBeVisible();
+      if (mode === "pending") expect(screen.getByText(/仍可以关闭预览/u)).toBeVisible();
       expect(screen.queryByRole("button", { name: "生成章节" })).toBeNull();
       fireEvent.click(stop);
-      await screen.findByText(/正在后台生成/u);
+      await screen.findByText(/正文正在生成/u);
     } finally {
       pending.resolve(writerJson(writerChapter()));
       await refresh;
@@ -402,26 +403,26 @@ describe("生成后章节读取", () => {
           posts++;
           return writerFailure("chapter.streaming_locked", 423);
         }
-        const rule = path.includes("/rules?");
+        const rule = path.endsWith("/plan");
         if (posts && !interrupted && rule === (mode === "rule")) {
           interrupted = true;
           return interruptedJson(200);
         }
-        return rule ? pageReply([writerRule()]) : writerJson(writerChapter());
+        return rule ? planReply(writerRule()) : writerJson(writerChapter());
       });
       fireEvent.click(await start());
-      const retry = () => screen.findByRole("button", { name: "重新读取章节" });
+      const retry = () => screen.findByRole("button", { name: "刷新章节" });
       fireEvent.click(await retry());
       if (mode !== "rule") {
-        const baseRetry = await screen.findByRole("button", { name: "重新读取" });
+        const baseRetry = await screen.findByRole("button", { name: "刷新" });
         if (mode === "chapter-with-base-retry") fireEvent.click(baseRetry);
       }
       await waitFor(() => {
         expect(interrupted).toBe(true);
-        expect(screen.getByRole("button", { name: "重新读取章节" })).toBeEnabled();
-        expect(screen.getByRole("button", { name: "重新读取章节" }).closest("[inert]")).toBeNull();
+        expect(screen.getByRole("button", { name: "刷新章节" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "刷新章节" }).closest("[inert]")).toBeNull();
       });
-      if (mode === "chapter") expect(screen.getByText(/章节信息接收中断/u)).toBeVisible();
+      if (mode === "chapter") expect(screen.getByText(/加载章节时连接中断/u)).toBeVisible();
       expect(screen.queryByText(/无法确认生成结果/u)).toBeNull();
       expect(screen.queryByRole("button", { name: "生成章节" })).toBeNull();
       const count = requests.length;
@@ -429,23 +430,23 @@ describe("生成后章节读取", () => {
       expect(await start()).toBeEnabled();
       expect(requests.slice(count).map((r) => r.path)).toEqual([
         expect.stringContaining("include_content=false"),
-        expect.stringContaining("/rules?")
+        expect.stringContaining("/plan")
       ]);
       expect(posts).toBe(1);
     }
   );
 
-  it.each(["chapter", "rule"] as const)("明确拒绝后的 %s GET 挂起不能永久锁住重新读取", async (mode) => {
+  it.each(["chapter", "rule"] as const)("明确拒绝后的 %s GET 挂起不能永久锁住刷新", async (mode) => {
     const slow = deferred();
     let hold = false;
     const { requests } = await mountChapterWorkspace((path, init) => {
       if (init.method === "POST") return writerFailure("chapter.streaming_locked", 423);
-      const rule = path.includes("/rules?");
+      const rule = path.endsWith("/plan");
       if (hold && rule === (mode === "rule")) return slow.promise;
-      return rule ? pageReply([writerRule()]) : writerJson(writerChapter());
+      return rule ? planReply(writerRule()) : writerJson(writerChapter());
     });
     fireEvent.click(await start());
-    const retry = await screen.findByRole("button", { name: "重新读取章节" });
+    const retry = await screen.findByRole("button", { name: "刷新章节" });
     vi.useFakeTimers();
     hold = true;
     fireEvent.click(retry);
@@ -457,7 +458,7 @@ describe("生成后章节读取", () => {
       await advance(50);
       expect(read?.init.signal?.aborted).toBe(true);
       hold = false;
-      fireEvent.click(screen.getByRole("button", { name: "重新读取章节" }));
+      fireEvent.click(screen.getByRole("button", { name: "刷新章节" }));
       await advance(50);
       expect(screen.getByRole("button", { name: "生成章节" })).toBeEnabled();
       expect(requests.filter((r) => r.init.method === "POST")).toHaveLength(1);
@@ -548,7 +549,7 @@ describe("生成后章节读取", () => {
     fireEvent.click(button);
     await advance(999);
     expect(posts()).toHaveLength(2);
-    expect(screen.queryByRole("button", { name: /重新读取章节|重新生成/u })).toBeNull();
+    expect(screen.queryByRole("button", { name: /刷新章节|重新生成/u })).toBeNull();
     await advance(200);
     expect(screen.getByText("同键找回")).toBeVisible();
     expect(posts()).toHaveLength(3);
@@ -714,7 +715,7 @@ describe("生成后章节读取", () => {
     await act(async () => {
       await client.refetchQueries({ queryKey: body });
     });
-    const retry = await screen.findByRole("button", { name: "重新读取正文与报告" });
+    const retry = await screen.findByRole("button", { name: "刷新正文和报告" });
     expect(screen.queryByText("准备审核决定")).toBeNull();
     expect(screen.queryByText(/作者新版本|原生成版本/u)).toBeNull();
     const before = reads().length;
@@ -746,7 +747,7 @@ describe("生成后章节读取", () => {
       fireEvent.click(regenerate);
     });
     expect(posts()).toHaveLength(1);
-    const retry = await screen.findByRole("button", { name: "重新读取正文" });
+    const retry = await screen.findByRole("button", { name: "刷新正文" });
     expect(screen.queryByRole("button", { name: "按本章安排重新生成" })).toBeNull();
     fireEvent.click(retry);
     await screen.findByText("校验正文");

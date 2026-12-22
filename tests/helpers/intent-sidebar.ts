@@ -14,13 +14,13 @@ import {
 } from "@narrative-maestro/shared";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, vi } from "vitest";
-import { mountChapterWorkspace, pageReply } from "./chapter-workspace.ts";
+import { mountChapterWorkspace } from "./chapter-workspace.ts";
 import { editorFixture, project, entry, click, button } from "./editor-session.ts";
-import { PROJECT, VOLUME, RULE, OTHER, EVENT, TASK, writerRule } from "./writer-fixture.ts";
-import { writerJson } from "./writer-stream.ts";
+import { PROJECT, RULE, OTHER, EVENT, TASK, writerRule } from "./writer-fixture.ts";
+import { planReply, writerJson } from "./writer-stream.ts";
 import { api, history, revertServer } from "./revert.ts";
 
-export const rulePath = project + "/rules?limit=20&chapter_number=4&volume_id=" + VOLUME;
+export const rulePath = api + "/plan";
 export const patchPath = "/api/v1/rules/" + RULE;
 export const treePath = project + "/outline";
 export const title = "本章创作意图";
@@ -87,7 +87,7 @@ export function intentFixture(changes: Partial<ChapterResource> = {}) {
   const t = editorFixture(undefined, changes);
   t.f.rule = writerRule({ hook_design: hook });
   const versions = revertServer();
-  const rules = vi.fn((): Response | Promise<Response> => pageReply(t.f.rule ? [t.f.rule] : []));
+  const rules = vi.fn((): Response | Promise<Response> => planReply(t.f.rule));
   const outlineRead = vi.fn((): Response | Promise<Response> => writerJson(tree));
   const patches: { body: RulePatchRequest; headers: Headers; signal: AbortSignal | null | undefined }[] = [];
   function commit(body: RulePatchRequest): Response {

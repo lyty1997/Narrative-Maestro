@@ -16,13 +16,13 @@ import { supported, unsupported } from "../helpers/markdown-samples.ts";
 
 afterEach(cleanup);
 type NativeEditor = ReturnType<typeof mountRichText>;
-const field = () => screen.getByRole("textbox", { name: "富文本正文" });
+const field = () => screen.getByRole("textbox", { name: "正文编辑区" });
 const native = () => (field() as HTMLElement & { editor: NativeEditor }).editor;
-const source = () => screen.getByRole("textbox", { name: "Markdown 源码" });
+const source = () => screen.getByRole("textbox", { name: "正文与格式标记" });
 const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => fireEvent.click(button(name));
-const showSource = () => click("查看源码");
-const showRich = () => click("切换到富文本");
+const showSource = () => click("显示格式标记");
+const showRich = () => click("返回排版视图");
 const change = (value: string) => fireEvent.change(source(), { target: { value } });
 const typeText = (text: string) => {
   act(() => {
@@ -110,16 +110,16 @@ describe("#207 保持原始正文和作者主动切换", () => {
       const f = setup(initial);
       expect(source()).toHaveValue(initial.replaceAll("\r\n", "\n"));
       expect(f.container.querySelector("[contenteditable]")).toBeNull();
-      expect(screen.getByRole("status")).toHaveTextContent("仅可编辑源码");
-      expect(button("切换到富文本")).toBeDisabled();
+      expect(screen.getByRole("status")).toHaveTextContent("原文保留了格式标记");
+      expect(button("返回排版视图")).toBeDisabled();
       showRich();
       expect(f.changes).toEqual([]);
       change(input + "\n夜色");
       // textarea 只回送 LF，原有结构与后文之间的 CRLF 没有被编辑。
       expect(f.latest()).toBe(input + "\r\n夜色");
-      expect(button("切换到富文本")).toBeDisabled();
+      expect(button("返回排版视图")).toBeDisabled();
       change("**夜色**\n");
-      expect(button("切换到富文本")).toBeEnabled();
+      expect(button("返回排版视图")).toBeEnabled();
       expect(f.container.querySelector("[contenteditable]")).toBeNull();
       showRich();
       expect(field().querySelector("strong")).toHaveTextContent("夜色");
@@ -131,10 +131,10 @@ describe("#207 保持原始正文和作者主动切换", () => {
     (tail) => {
       const input = "首段\n\n" + tail;
       const f = setup(input);
-      if (screen.queryByRole("textbox", { name: "富文本正文" })) typeText("新");
+      if (screen.queryByRole("textbox", { name: "正文编辑区" })) typeText("新");
       else change("新" + input);
       expect(f.latest()).toBe("新" + input);
-      expect(button("切换到富文本")).toBeDisabled();
+      expect(button("返回排版视图")).toBeDisabled();
     }
   );
   it("未触及嵌套上限的引文仍可富文本编辑", () => {
@@ -160,14 +160,14 @@ describe("#207 保持原始正文和作者主动切换", () => {
   ])("仅修改第二段时保全首段未支持的标记 %s", (first) => {
     const original = first + "\n\n末段";
     const f = setup(original);
-    if (screen.queryByRole("textbox", { name: "富文本正文" })) {
+    if (screen.queryByRole("textbox", { name: "正文编辑区" })) {
       act(() => {
         native().commands.setTextSelection(native().state.doc.content.size - 1);
       });
       typeText("新");
     } else change(original + "新");
     expect(f.latest()).toBe(original + "新");
-    expect(button("切换到富文本")).toBeDisabled();
+    expect(button("返回排版视图")).toBeDisabled();
   });
   it("源码可清空为字符串，撤回到原始文字恢复原始行尾", () => {
     const f = setup(supported.crlf);
@@ -215,7 +215,7 @@ describe("#207 保持原始正文和作者主动切换", () => {
     expect(source()).toHaveAttribute("wrap", "soft");
     change(unsupported.table);
     expect(editor.isDestroyed).toBe(true);
-    expect(button("切换到富文本")).toBeDisabled();
+    expect(button("返回排版视图")).toBeDisabled();
     change("");
     expect(f.latest()).toBe("");
     showRich();
@@ -314,7 +314,7 @@ describe("#207 原子拒绝越界输入和只读边界", () => {
     const editor = native();
     typeText("多");
     expect(f.latest().length).toBe(full.length);
-    expect(screen.getByRole("alert")).toHaveTextContent("500,000");
+    expect(screen.getByRole("alert")).toHaveTextContent("50 万个字符");
     expect(field().textContent === full).toBe(true);
     paste("添");
     all();
@@ -334,7 +334,7 @@ describe("#207 原子拒绝越界输入和只读边界", () => {
     expect(fireEvent.paste(source(), { clipboardData: { getData: () => "加" } })).toBe(false);
     change(full + "加");
     expect(f.changes).toHaveLength(1);
-    expect(screen.getByRole("alert")).toHaveTextContent("500,000");
+    expect(screen.getByRole("alert")).toHaveTextContent("50 万个字符");
     expect((source() as HTMLTextAreaElement).value === f.latest()).toBe(true);
   });
   it.each([500001, 1000000])("加载 %i 码点原始正文可复制且没有编辑后门", async (size) => {
@@ -345,7 +345,7 @@ describe("#207 原子拒绝越界输入和只读边界", () => {
       vi.stubGlobal("navigator", { clipboard: { writeText } });
       const region = screen.getByRole("region", { name: "只读正文" });
       expect(region.querySelector("pre")?.textContent === original).toBe(true);
-      expect(screen.getByText(/500,000/u)).toBeVisible();
+      expect(screen.getByText(/50 万个字符/u)).toBeVisible();
       expect(f.container.querySelector("textarea,[contenteditable]")).toBeNull();
       fireEvent.keyDown(region, { ctrlKey: true, key: "b" });
       fireEvent.paste(region);
@@ -365,7 +365,7 @@ describe("#207 原子拒绝越界输入和只读边界", () => {
     change(src + "𠮷");
     expect((source() as HTMLTextAreaElement).value === src).toBe(true);
     expect(f.changes).toHaveLength(0);
-    expect(screen.getByRole("alert")).toHaveTextContent("500,000");
+    expect(screen.getByRole("alert")).toHaveTextContent("50 万个字符");
     f.unmount();
     const locked = setup(src + "𠮷");
     expect(locked.container.querySelector("pre")?.textContent === src + "𠮷").toBe(true);

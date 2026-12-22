@@ -25,13 +25,13 @@ function Entry({
   const disabled = !slot.interactive;
   switch (entry.kind) {
     case "pending":
-      return <p role="status">正在读取本章安排…</p>;
+      return <p role="status">正在加载本章安排…</p>;
     case "error":
       return (
         <div className={styles["row"]}>
           <p role="alert">{entry.message}</p>
           <button type="button" disabled={disabled} onClick={entry.refresh}>
-            重新读取规则
+            重新加载本章安排
           </button>
         </div>
       );
@@ -39,7 +39,7 @@ function Entry({
       return (
         <div className={styles["row"]}>
           <p>{entry.message}</p>
-          <Link href={workspaceModulePath(slot.projectId, "rules")}>前往创作规则</Link>
+          <Link href={workspaceModulePath(slot.projectId, "rules")}>前往章节安排</Link>
         </div>
       );
     case "action":
@@ -51,7 +51,7 @@ function Entry({
               {entry.label}
             </button>
           </div>
-          {entry.changed ? <p role="alert">章节或规则已变更，请核对最新版本后重新操作。</p> : null}
+          {entry.changed ? <p role="alert">正文或本章安排已有变化，请先查看最新版本。</p> : null}
         </>
       );
   }
@@ -66,17 +66,17 @@ function WriterWithBody({
   const version = current.publishedVersion;
   // 新任务只依赖当前章节与规则。旧正文加载慢或暂时不可用时仍可生成，已知版本矛盾则先重读。
   let body: React.ReactNode;
-  if (current.isPending) body = <p role="status">正在读取已保存正文…</p>;
+  if (current.isPending) body = <p role="status">正在加载已保存正文…</p>;
   else if (current.conflict || version?.gitRef !== chapter.git_ref) {
     body = (
       <div className={styles["row"]}>
         <p role="alert">
           {version === null && current.error
             ? presentApiError(current.error).message
-            : "章节版本已变化，请重新读取正文。"}
+            : "章节版本已变化，请刷新正文。"}
         </p>
         <button type="button" disabled={!interactive} onClick={current.retry}>
-          重新读取正文
+          刷新正文
         </button>
       </div>
     );
@@ -111,12 +111,12 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
           <h2>章节生成</h2>
           {view.receiving ? (
             <button type="button" onClick={model.stop}>
-              停止接收
+              关闭预览
             </button>
           ) : null}
           {view.phase === "rejected" ? (
             <button type="button" onClick={model.refresh} disabled={!canRecover}>
-              重新读取章节
+              刷新章节
             </button>
           ) : null}
           {view.phase === "unknown" ? (
@@ -126,7 +126,7 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
               onClick={model.resumeCheck}
               disabled={!canRecover}
             >
-              继续对账
+              查看处理结果
             </button>
           ) : null}
         </div>
@@ -151,14 +151,12 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
         </div>
       ) : null}
       {background && !view.receiving && view.phase !== "fault" ? (
-        <p className={styles["note"]}>章节正在后台生成，本页只核对当前进度。</p>
+        <p className={styles["note"]}>正文正在生成，进度会自动更新。</p>
       ) : null}
-      {view.receiving ? (
-        <p className={styles["note"]}>停止接收只关闭本页预览，后台仍会生成并保存正文。</p>
-      ) : null}
+      {view.receiving ? <p className={styles["note"]}>关闭预览后，正文仍会继续生成并保存。</p> : null}
       {view.desynced ? (
         <p role="alert" className={styles["warning"]}>
-          接收存在缺口，预览可能不完整。请以已保存的版本为准。
+          预览漏掉了部分文字。生成结束后可查看已保存的正文。
         </p>
       ) : null}
       {view.preview ? (
