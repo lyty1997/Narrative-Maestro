@@ -6,6 +6,7 @@
 
 import { AuthMeResponseSchema, UuidSchema, type AuthMeResponse } from "@narrative-maestro/shared";
 import { z } from "zod";
+import { isWorkbench } from "../../api/workbench.ts";
 
 import {
   defineEndpoint,
@@ -23,7 +24,13 @@ export const DevCredentialsSchema = z
   })
   .strict();
 
-export type DevCredentials = Readonly<z.infer<typeof DevCredentialsSchema>>;
+export const BrowserCredentialsSchema = DevCredentialsSchema.extend({
+  setup_code: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]{22}$/u)
+    .optional()
+});
+export type DevCredentials = Readonly<z.infer<typeof BrowserCredentialsSchema>>;
 
 const EmptyRequestSchema = z.object({}).strict();
 const DevLoginResponseSchema = z.object({ user_id: UuidSchema }).strict();
@@ -46,6 +53,14 @@ export const devLoginEndpoint = defineEndpoint({
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
 });
 
+const workbenchLoginEndpoint = defineEndpoint({
+  method: "POST",
+  path: () => "/api/auth/login",
+  requestSchema: BrowserCredentialsSchema,
+  body: (request) => request,
+  responseSchema: DevLoginResponseSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
 export const logoutEndpoint = defineEndpoint({
   method: "POST",
   path: () => "/api/auth/logout",
@@ -65,7 +80,9 @@ export async function submitDevLogin(
   context: RequestContext,
   capability: AuthTransitionCapability
 ): Promise<void> {
-  await requestAuthLifecycleJson(devLoginEndpoint, { input: credentials, context }, capability);
+  if (isWorkbench())
+    await requestAuthLifecycleJson(workbenchLoginEndpoint, { input: credentials, context }, capability);
+  else await requestAuthLifecycleJson(devLoginEndpoint, { input: credentials, context }, capability);
 }
 
 export async function submitLogout(

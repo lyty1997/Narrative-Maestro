@@ -4,6 +4,16 @@
  * 文件摘要：在桌面和手机上清晰呈现助手授权、核对结果与收回入口。
  */
 
+.deviceCode {
+  text-align: center;
+  font:
+    700 2rem/1.7 ui-monospace,
+    monospace;
+  letter-spacing: 0.12em;
+  background: #eff4eb;
+  border-radius: 0.75rem;
+  color: #255543;
+}
 .open,
 .dialog button {
   color: #294f41;
@@ -138,7 +148,8 @@
 }
 .stack select,
 .stack textarea,
-.stack input:not([type="checkbox"]) {
+.stack input:not([type="checkbox"], [type="radio"]) {
+  box-sizing: border-box;
   width: 100%;
   max-width: 100%;
   display: block;
@@ -221,6 +232,113 @@
 }
 .stack .actions > div > p {
   margin: 0 0 0.25rem 1.75rem;
+}
+.review {
+  container-type: inline-size;
+}
+.review h4 {
+  margin: 0 0 0.3rem;
+  color: #365447;
+  font-size: 0.92rem;
+}
+.reviewMeta {
+  font-size: 0.85rem;
+  color: #526459;
+  font-variant-numeric: tabular-nums;
+}
+.permission {
+  border-inline-start: 3px solid #69917a;
+  padding-inline-start: 0.65rem;
+  color: #294f41;
+  font-size: 0.9rem;
+}
+.review fieldset.period {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+}
+.period legend {
+  padding: 0;
+  margin-bottom: 0.55rem;
+  color: #213e33;
+}
+.periodOptions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+.periodOptions label.periodChoice {
+  justify-content: center;
+  gap: 0.38rem;
+  padding: 0.4rem 0;
+  min-height: 2.85rem;
+  box-sizing: border-box;
+  border: 1px solid #bdcfc1;
+  border-radius: 0.6rem;
+  background: #fff;
+  color: #365447;
+  white-space: nowrap;
+  font-size: 0.88rem;
+  font-weight: 500;
+}
+.periodChoice input[type="radio"] {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+  margin: 0;
+  accent-color: #255543;
+}
+.periodChoice:has(input:enabled):hover {
+  border-color: #528369;
+  background: #f5f8f3;
+}
+.periodOptions .periodChoice:has(input:checked) {
+  background: #e8f2e9;
+  border-color: #255543;
+  box-shadow: inset 0 0 0 1px #255543;
+  color: #183f30;
+  font-weight: 700;
+}
+.periodChoice:has(input:focus-visible) {
+  outline: 3px solid #498574;
+  outline-offset: 2px;
+}
+.periodChoice:has(input:disabled) {
+  opacity: 0.65;
+  cursor: default;
+}
+.periodOptions + input[type="datetime-local"] {
+  min-width: 0;
+  margin-top: 0.7rem;
+}
+.deadline {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.1rem 0.55rem;
+  margin-top: 0.75rem;
+  font-size: 0.86rem;
+  color: #526459;
+}
+.deadline time {
+  font-size: 0.98rem;
+  color: #213e33;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.zone {
+  flex-basis: 100%;
+  font-size: 0.8rem;
+}
+@container (max-width: 29rem) {
+  .periodOptions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 14rem) {
+  .periodOptions {
+    grid-template-columns: 1fr;
+  }
 }
 .dialog button.historyToggle {
   margin-top: 0.5rem;

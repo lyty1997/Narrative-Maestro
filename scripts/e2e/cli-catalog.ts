@@ -58,21 +58,21 @@ await checkBrowsers(async (context, peer, width) => {
         await button(page, "新增书目许可").click();
       }
       assert.equal(
-        await dialog.getByLabel("配对码").getAttribute("placeholder"),
-        "外部 Agent 助手获取的配对码"
+        await dialog.getByLabel("作品分享码").getAttribute("placeholder"),
+        "粘贴外部助手提供的作品分享码"
       );
       assert.doesNotMatch(
         await dialog.innerText(),
         /刚在本机|他人发来|刚启动的本机工具|仅粘贴|本机获取的码/u
       );
-      const pairInput = dialog.getByLabel("配对码");
+      const pairInput = dialog.getByLabel("作品分享码");
       assert.equal(await pairInput.getAttribute("aria-describedby"), null);
       await pairInput.fill("不完整");
       assert.equal(await pairInput.getAttribute("aria-invalid"), "true");
-      await dialog.getByText("配对码格式不对，请重新复制完整的配对码。").waitFor();
+      await dialog.getByText("作品分享码格式不对，请重新复制完整的作品分享码。").waitFor();
       await pairInput.clear();
       assert.equal(await pairInput.getAttribute("aria-describedby"), null);
-      await dialog.getByLabel("配对码").fill(code);
+      await dialog.getByLabel("作品分享码").fill(code);
       assert.ok(await button(page, "核对书目").isDisabled());
       if (width === 390) {
         for (const label of [title, "雨中灯火 · 续篇 " + String(width)])
@@ -129,15 +129,15 @@ await checkBrowsers(async (context, peer, width) => {
     await button(page, "关闭").click();
     await page.goto("/projects/" + found.project_id + "/chapters");
     const single = await open(page);
-    await single.getByLabel("配对码").fill(code);
+    await single.getByLabel("作品分享码").fill(code);
     await single.getByLabel("想请助手做什么").fill("讨论开场。");
     await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
     await button(page, "核对授权").click();
     await button(page, "确认授权").click();
-    await single.getByText(/配对码已用过/u).waitFor();
+    await single.getByText(/作品分享码已用过/u).waitFor();
     await button(page, "返回修改").click();
     await withTerminal(api, async (terminal) => {
-      await single.getByLabel("配对码").fill(terminal.code);
+      await single.getByLabel("作品分享码").fill(terminal.code);
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "确认授权").click();

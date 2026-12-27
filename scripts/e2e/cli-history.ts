@@ -83,7 +83,7 @@ async function shot(region: Locator, name: string) {
 async function pair(page: Page, code: string, width: number, again = false) {
   const dialog = await open(page);
   if (again) await button(page, "新增授权").click();
-  await dialog.getByLabel("配对码").fill(code);
+  await dialog.getByLabel("作品分享码").fill(code);
   await dialog.getByLabel("想请助手做什么").fill("一起推敲守桥人的动机。");
   const chat = dialog.getByRole("checkbox", { name: "让外部助手接着聊" });
   assert.ok(!(await chat.isChecked()));

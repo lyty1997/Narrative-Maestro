@@ -98,7 +98,7 @@ export async function verifyRegistration(page: Page, projectId: string, title: s
   await button(page, "允许查找书名").click();
   const shelf = page.getByRole("dialog", { name: "允许查找书名" });
   const add = button(page, "新增书目许可");
-  const entry = shelf.getByLabel("配对码");
+  const entry = shelf.getByLabel("作品分享码");
   await entry.or(add).first().waitFor();
   if (await add.isVisible()) await add.click();
   await entry.fill(catalog.code);
@@ -119,7 +119,7 @@ export async function verifyRegistration(page: Page, projectId: string, title: s
 
   await page.goto("/projects/" + projectId + "/chapters");
   const book = await open(page);
-  const code = book.getByLabel("配对码");
+  const code = book.getByLabel("作品分享码");
   await code.fill(catalog.code);
   await book.getByLabel("想请助手做什么").fill("我只想分享这个问题。");
   await preview("核对授权", 401);

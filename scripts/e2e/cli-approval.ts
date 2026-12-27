@@ -44,13 +44,13 @@ export async function authorize(
 ) {
   const dialog = await open(page);
   const add = button(page, "新增授权");
-  await dialog.getByLabel("配对码").or(add).first().waitFor();
+  await dialog.getByLabel("作品分享码").or(add).first().waitFor();
   if (await add.isVisible()) await add.click();
   await dialog
-    .getByLabel("配对码")
+    .getByLabel("作品分享码")
     .fill(t.code)
     .catch(() => {
-      throw new Error("未能填入临时配对码");
+      throw new Error("未能填入临时作品分享码");
     });
   await dialog.getByLabel("想请助手做什么").fill(question);
   await dialog.getByLabel("目标章节").selectOption(book.chapterId);

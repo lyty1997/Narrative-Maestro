@@ -65,6 +65,39 @@ function editor(menu: SelectionMenu, submit: () => void, canChat = false) {
   });
 }
 
+it.each([2, 8, 24, 0])("共享设备确认页显式提交创作周期 %i", async (hours) => {
+  planReview({
+    session_id: createUuidV7(),
+    sharing: "device",
+    mode: "independent",
+    device_name: "试用电脑",
+    pending_until: new Date(Date.now() + 600000).toISOString()
+  });
+  const submit = vi.fn();
+  const view = render(editor({ choices: [], targets: [] }, submit));
+  fireEvent.change(view.getByLabelText("作品分享码"), { target: { value: "A".repeat(43) } });
+  fireEvent.change(view.getByLabelText("想请助手做什么"), { target: { value: "核对线索" } });
+  fireEvent.click(view.getByRole("button", { name: "核对授权" }));
+  expect(await view.findByLabelText("8 小时")).toBeChecked();
+  const period = view.getByRole("group", { name: "本次创作时长" });
+  expect(period.querySelectorAll("label > input[type=radio] + span")).toHaveLength(4);
+  expect(period.querySelector("time")).toHaveAttribute("datetime");
+  expect(period.querySelector("time")?.textContent).not.toMatch(/\d+:\d+:\d+/u);
+  expect(period).toHaveTextContent("本地时间");
+  const confirm = view.getByRole("button", { name: "确认授权" });
+  const date = "2099-01-02T03:04";
+  if (hours !== 8) fireEvent.click(view.getByLabelText(hours ? `${hours} 小时` : "自定义截止"));
+  if (!hours) {
+    expect(confirm).toBeDisabled();
+    fireEvent.change(view.getByLabelText("截止时间"), { target: { value: date } });
+  }
+  fireEvent.click(confirm);
+  expect(submit).toHaveBeenCalledOnce();
+  expect(submit.mock.calls[0]?.[0]).toMatchObject({
+    period: hours ? { hours } : { until: new Date(date).toISOString() }
+  });
+});
+
 it("告诉作者哪些步骤能启用起草和审阅，选章不自动分享正文，三种成果可一起勾选", async () => {
   const preview: CliPreview = {
     session_id: createUuidV7(),
@@ -93,7 +126,12 @@ it("告诉作者哪些步骤能启用起草和审阅，选章不自动分享正�
   const target = view.getByLabelText("目标章节");
   const choose = (id: string) => fireEvent.change(target, { target: { value: id } });
   const box = (name: string | RegExp) => view.getByRole("checkbox", { name });
-  expect(view.getByLabelText("配对码")).toHaveAttribute("placeholder", "外部 Agent 助手获取的配对码");
+  const share = view.getByLabelText("作品分享码");
+  expect(share).toHaveAttribute("placeholder", "粘贴外部助手提供的作品分享码");
+  expect(view.queryByLabelText("配对码")).toBeNull();
+  fireEvent.change(share, { target: { value: "12345678" } });
+  expect(share).toHaveAccessibleDescription("作品分享码格式不对，请重新复制完整的作品分享码。");
+  fireEvent.change(share, { target: { value: "" } });
   const legacy = box("使用旧版本机前台");
   fireEvent.click(legacy);
   expect(legacy).toBeChecked();
@@ -115,7 +153,7 @@ it("告诉作者哪些步骤能启用起草和审阅，选章不自动分享正�
   fireEvent.click(box(/第2章 · 正式版/u));
   fireEvent.click(box(/第1章 · 工作稿/u));
   for (const name of ["讨论建议", "整章候选稿", "审阅意见"]) fireEvent.click(box(name));
-  fireEvent.change(view.getByLabelText("配对码"), { target: { value: "A".repeat(43) } });
+  fireEvent.change(view.getByLabelText("作品分享码"), { target: { value: "A".repeat(43) } });
   fireEvent.change(view.getByLabelText("想请助手做什么"), { target: { value: "请帮我改写开头" } });
   fireEvent.click(view.getByRole("button", { name: "核对授权" }));
   expect(legacy).not.toBeChecked();
@@ -141,7 +179,7 @@ it("同号空梗概按真实卷号和卷名选择，确认前还能逐栏核对�
   const menu = buildMenu([], rules, [], volumes);
   const submit = vi.fn();
   const view = render(editor(menu, submit));
-  fireEvent.change(view.getByLabelText("配对码"), { target: { value: "A".repeat(43) } });
+  fireEvent.change(view.getByLabelText("作品分享码"), { target: { value: "A".repeat(43) } });
   fireEvent.change(view.getByLabelText("想请助手做什么"), { target: { value: "帮我看看" } });
   fireEvent.click(view.getByText(/允许阅读的材料 · 已选/u));
   expect(view.getByRole("checkbox", { name: /第1卷.*山海.*第1章安排.*第1版/u })).not.toBeChecked();

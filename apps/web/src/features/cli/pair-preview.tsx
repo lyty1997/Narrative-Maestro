@@ -28,14 +28,17 @@ const endpoint = defineEndpoint({
   requestSchema: CliPreviewRequestSchema,
   body: (body) => body,
   responseSchema: CliPreviewSchema,
-  policy: { csrf: "required", idempotency: "forbidden", response: "json" }
+  policy: { csrf: "required", idempotency: "forbidden", response: "json", cliReadVersion: 3 }
 });
 
 export function assistantName(source: CliBinding | CliPreview | null | undefined): string {
+  if (source && "sharing" in source) return "此设备上的所有助手";
   return cliExecutorLabel(source?.assistant).replace(/^外部助手 · /u, "");
 }
 
 export function pairName(source: CliBinding | CliPreview | null): string {
+  if (source && "sharing" in source)
+    return "所有助手共享 · " + source.device_name + " · 申请尾号 " + source.session_id.slice(-6);
   return source ? cliExecutorLabel(source.assistant) + " · " + source.device_name : "外部助手";
 }
 function PairNotice({ detail }: { detail: CliPreview | null }): React.ReactElement {
@@ -44,11 +47,13 @@ function PairNotice({ detail }: { detail: CliPreview | null }): React.ReactEleme
       <strong>{pairName(detail)}</strong>
       {detail ? (
         <p>
-          请核对设备和助手。助手名称由客户端声明。请在{" "}
-          {new Date(detail.pending_until).toLocaleTimeString("zh-CN", { hour12: false })} 前确认。
+          {"sharing" in detail
+            ? "请核对当前账号、工作空间和设备。能以该系统用户调用客户端的所有程序均可使用本次分享，切换助手不会停止分享。"
+            : "请核对设备和助手。助手名称由客户端声明。"}
+          请在 {new Date(detail.pending_until).toLocaleTimeString("zh-CN", { hour12: false })} 前确认。
         </p>
       ) : (
-        <p>旧版本机前台无法核对设备与助手。请确认配对码来自你刚刚启动的工具。</p>
+        <p>旧版本机前台无法核对设备与助手。请确认作品分享码来自你刚刚启动的工具。</p>
       )}
       <p>选中的内容可能传到另一台设备及其助手服务。已经交出的副本无法远程删除。</p>
     </div>
@@ -124,7 +129,9 @@ export function usePairReview<T extends { pair_code: string }>(owner: CliLifetim
     } catch (reason) {
       if (controller.signal.aborted || owner.signal.aborted) return;
       const issue = presentApiError(reason);
-      setError(conflict + (issue.kind === "api_error" ? issue.message : "暂时无法核对配对申请，请重试。"));
+      setError(
+        conflict + (issue.kind === "api_error" ? issue.message : "暂时无法核对作品分享申请，请重试。")
+      );
     } finally {
       if (!controller.signal.aborted && !owner.signal.aborted) {
         pending.current = null;
@@ -174,6 +181,7 @@ export function usePairReview<T extends { pair_code: string }>(owner: CliLifetim
     preview: review?.input,
     previous: review?.previous,
     assistant: assistantName(review?.detail),
+    shared: !!review?.detail && "sharing" in review.detail,
     recheck: (message: string) => {
       if (review) void check(review.input, message);
     },

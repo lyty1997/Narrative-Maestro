@@ -6,6 +6,7 @@
 
 import {
   CliGrantRequestSchema,
+  CliGrantExtendSchema,
   CliGrantSchema,
   CliBoundGrantSchema,
   CliDirectorChatSchema,
@@ -27,14 +28,36 @@ import { validateCursorPageMeta } from "../../api/cursor-page.ts";
 const grantPath = (projectId: string): string =>
   "/api/v1/projects/" + encodeURIComponent(projectId) + "/cli-grants";
 const writePolicy = { csrf: "required", idempotency: "required", response: "json" } as const;
-const create = defineEndpoint({
+const create = (shared: boolean) =>
+  defineEndpoint({
+    method: "POST",
+    requestSchema: z.strictObject({ projectId: UuidSchema, body: CliGrantRequestSchema }),
+    path: ({ projectId }) => grantPath(projectId),
+    body: ({ body }) => body,
+    responseSchema: CliGrantSchema,
+    policy: shared ? { ...writePolicy, cliReadVersion: 3 } : writePolicy
+  });
+const extend = defineEndpoint({
   method: "POST",
-  requestSchema: z.strictObject({ projectId: UuidSchema, body: CliGrantRequestSchema }),
-  path: ({ projectId }) => grantPath(projectId),
+  requestSchema: z.strictObject({ projectId: UuidSchema, id: UuidSchema, body: CliGrantExtendSchema }),
+  path: ({ projectId, id }) => grantPath(projectId) + "/" + encodeURIComponent(id) + "/extend",
   body: ({ body }) => body,
   responseSchema: CliGrantSchema,
   policy: writePolicy
 });
+export async function extendGrant(grant: CliBoundGrant, expires: string, operation: CliMutation) {
+  const body = { expected_expires_at: grant.expires_at, expires_at: expires };
+  const { data } = await requestJson(extend, {
+    input: { projectId: grant.project_id, id: grant.grant_id, body },
+    ...operation
+  });
+  if (
+    data.project_id !== grant.project_id ||
+    data.grant_id !== grant.grant_id ||
+    Date.parse(data.expires_at) !== Date.parse(expires)
+  )
+    throw new Error("延期结果未核实");
+}
 const remove = defineEndpoint({
   method: "POST",
   requestSchema: z.strictObject({ projectId: UuidSchema, id: UuidSchema }),
@@ -49,7 +72,7 @@ const detail = defineEndpoint({
   requestSchema: z.strictObject({ projectId: UuidSchema, id: UuidSchema }),
   path: ({ projectId, id }) => grantPath(projectId) + "/" + encodeURIComponent(id),
   responseSchema: CliBoundGrantSchema,
-  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 2 }
+  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 3 }
 });
 const list = defineEndpoint({
   method: "GET",
@@ -60,7 +83,7 @@ const list = defineEndpoint({
     return grantPath(projectId) + "?" + query.toString();
   },
   responseSchema: z.array(CliBoundGrantSchema).max(limit),
-  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 2 }
+  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 3 }
 });
 export interface CliMutation {
   readonly context: OperationIdentity;
@@ -69,11 +92,12 @@ export interface CliMutation {
 export async function createGrant(
   projectId: string,
   body: CliGrantRequest,
-  operation: CliMutation
+  operation: CliMutation,
+  shared = false
 ): Promise<CliGrant> {
   const snapshot = CliGrantRequestSchema.parse(body);
-  if (snapshot.expected_grant_id === undefined) throw new Error("请先核对当前助手");
-  const { data } = await requestJson(create, { input: { projectId, body: snapshot }, ...operation });
+  if (snapshot.expected_grant_id === undefined) throw new Error("请先核对当前分享");
+  const { data } = await requestJson(create(shared), { input: { projectId, body: snapshot }, ...operation });
   if (
     data.project_id !== projectId ||
     Boolean(data.director_chat) !== Boolean(snapshot.director_chat) ||

@@ -30,6 +30,7 @@ import {
 } from "./auth-epoch.ts";
 import { publishAuthSessionExpired } from "./auth-session-events.ts";
 import { getDefaultAuthEpochCoordinator } from "./browser-auth-epoch-platform.ts";
+import { workbenchFetch, isWorkbench } from "./workbench.ts";
 import { getOrLoadCsrfToken, invalidateCsrfToken } from "./csrf.ts";
 import { IdempotencyKeySchema, type IdempotencyKey } from "./idempotency.ts";
 import { ApiPreResponseNetworkError, ApiResponseReadError } from "./transport-errors.ts";
@@ -43,7 +44,7 @@ export interface EndpointPolicy {
   readonly csrf: CsrfPolicy;
   readonly idempotency: IdempotencyPolicy;
   readonly response: ResponseKind;
-  readonly cliReadVersion?: 2;
+  readonly cliReadVersion?: 2 | 3;
 }
 
 export interface JsonEndpointPolicy extends EndpointPolicy {
@@ -306,7 +307,7 @@ function assertEndpointDefinition(definition: RuntimeEndpointDefinition): void {
   const version: unknown = Reflect.get(definition.policy, "cliReadVersion");
   const rawResponseKind: unknown = Reflect.get(definition.policy, "response");
   if (
-    (version !== undefined && version !== 2) ||
+    (version !== undefined && version !== 2 && version !== 3) ||
     (rawCsrfPolicy !== "required" && rawCsrfPolicy !== "none") ||
     (rawIdempotencyPolicy !== "required" && rawIdempotencyPolicy !== "forbidden") ||
     (rawResponseKind !== "json" && rawResponseKind !== "sse")
@@ -444,6 +445,14 @@ function canonicalApiPathname(path: string): string {
 function assertPathPolicy(method: HttpMethod, path: string, policy: EndpointPolicy): void {
   if (
     policy.cliReadVersion !== undefined &&
+    !(
+      policy.cliReadVersion === 3 &&
+      method === "POST" &&
+      policy.response === "json" &&
+      (path === "/api/v1/cli-pair-previews" ||
+        path === "/api/v1/cli-catalog-grants" ||
+        /^\/api\/v1\/projects\/[^/]+\/cli-grants$/u.test(path))
+    ) &&
     (method !== "GET" ||
       policy.response !== "json" ||
       !(
@@ -451,7 +460,7 @@ function assertPathPolicy(method: HttpMethod, path: string, policy: EndpointPoli
         /^\/api\/v1\/projects\/[^/]+\/cli-grants(?:\/[^/]+)?$/u.test(path)
       ))
   )
-    throw contractError("policy_conflict", "只有授权读取入口可以选择委托协议");
+    throw contractError("policy_conflict", "只有授权读取、预览和批准入口可以选择委托协议");
   const isWrite = !SAFE_METHODS.has(method);
   if (isWrite && path.startsWith("/api/v1/") && policy.csrf !== "required") {
     throw contractError("policy_conflict", "/api/v1/* 写请求必须显式要求 CSRF");
@@ -544,7 +553,8 @@ function buildHeaders(prepared: PreparedRequest, csrfToken: string | undefined):
   const headers = new Headers();
   headers.set("Accept", prepared.policy.response === "sse" ? "text/event-stream" : "application/json");
   headers.set("X-Trace-Id", prepared.context.traceId);
-  if (prepared.policy.cliReadVersion === 2) headers.set("X-Maestro-Version", "2");
+  if (prepared.policy.cliReadVersion)
+    headers.set("X-Maestro-Version", String(prepared.policy.cliReadVersion));
   if (prepared.bodyText !== undefined) {
     headers.set("Content-Type", "application/json");
   }
@@ -579,7 +589,7 @@ async function fetchOnce(
 
 async function fetchBeforeResponse(input: string, init: RequestInit): Promise<Response> {
   try {
-    return await globalThis.fetch(input, init);
+    return await workbenchFetch(input, init);
   } catch (cause: unknown) {
     const signal = init.signal;
     if (signal?.aborted === true) {
@@ -744,7 +754,8 @@ async function parseSuccessEnvelope<TResponseSchema extends z.ZodType>(
 ): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
   const rawBody = await readJsonBody(response);
   const bookPage =
-    request?.policy.cliReadVersion === 2 &&
+    request?.method === "GET" &&
+    request.policy.cliReadVersion !== undefined &&
     /^\/api\/v1\/projects\/[^/]+\/cli-grants$/u.test(request.pathname);
   const envelopeResult = (bookPage ? CLI_BOOK_PAGE_SCHEMA : SUCCESS_ENVELOPE_SHELL_SCHEMA).safeParse(rawBody);
   if (!envelopeResult.success || !hasOwn(envelopeResult.data, "data")) {
@@ -1175,7 +1186,7 @@ export async function requestAuthLifecycleJson<
   if (
     prepared.method !== "POST" ||
     (capability.kind === "login"
-      ? prepared.pathname !== "/api/auth/dev-login"
+      ? prepared.pathname !== (isWorkbench() ? "/api/auth/login" : "/api/auth/dev-login")
       : prepared.pathname !== "/api/auth/logout")
   ) {
     throw contractError(

@@ -35,7 +35,7 @@ async function prepare(page: Page, id: string, assistant: CliAssistant, name: st
   const dialog = await open(page);
   const first = assistant === "codex";
   if (!first) await button(page, "新增授权").click();
-  await dialog.getByLabel("配对码").fill(tool.code);
+  await dialog.getByLabel("作品分享码").fill(tool.code);
   await dialog.getByLabel("想请助手做什么").fill(question);
   await dialog.getByRole("checkbox", { name: "让外部助手接着聊" }).check();
   if (first) await dialog.getByRole("checkbox", { name: "讨论建议" }).check();
@@ -162,7 +162,7 @@ async function switchBook(context: BrowserContext, other: BrowserContext, width:
     await review.dialog.screenshot({
       path: join(shots, String(width) + "-grant-" + phase + ".png"),
       animations: "disabled",
-      mask: [review.dialog.getByText(/^配对码 /u)]
+      mask: [review.dialog.getByText(/^作品分享码 /u)]
     });
   };
   await shot(a, "review");

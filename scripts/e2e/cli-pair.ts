@@ -36,7 +36,7 @@ async function denied(terminal: Terminal): Promise<void> {
   }
 }
 async function emptyQuestion(dialog: Locator, code: string): Promise<void> {
-  await dialog.getByLabel("配对码").fill(code);
+  await dialog.getByLabel("作品分享码").fill(code);
   await dialog.getByLabel("想请助手做什么").fill("请帮我看看这个故事的开场。");
 }
 async function cleanShot(dialog: Locator, label: string): Promise<void> {
@@ -79,7 +79,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
   const samePath = "/api/v1/projects/" + same.chapter.project_id + "/cli-grants";
   const peerPage = await peer.newPage();
   await peerPage.goto(env.web + "/projects/" + same.chapter.project_id + "/chapters");
-  await (await open(peerPage)).getByLabel("配对码").waitFor();
+  await (await open(peerPage)).getByLabel("作品分享码").waitFor();
   await button(peerPage, "取消").click();
   assert.equal((await request.get(samePath)).status(), 404);
   const project = fixture.chapter.project_id;
@@ -149,20 +149,20 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await denied(first);
       assert.equal(writes, 0);
       dialog = await open(page);
-      assert.equal(await dialog.getByLabel("配对码").inputValue(), "");
+      assert.equal(await dialog.getByLabel("作品分享码").inputValue(), "");
       assert.equal(
-        await dialog.getByLabel("配对码").getAttribute("placeholder"),
-        "外部 Agent 助手获取的配对码"
+        await dialog.getByLabel("作品分享码").getAttribute("placeholder"),
+        "粘贴外部助手提供的作品分享码"
       );
       assert.doesNotMatch(
         await dialog.innerText(),
         /刚在本机|他人发来|刚启动的本机工具|仅粘贴|本机获取的码/u
       );
-      const pairInput = dialog.getByLabel("配对码");
+      const pairInput = dialog.getByLabel("作品分享码");
       assert.equal(await pairInput.getAttribute("aria-describedby"), null);
       await pairInput.fill("不完整");
       assert.equal(await pairInput.getAttribute("aria-invalid"), "true");
-      await dialog.getByText("配对码格式不对，请重新复制完整的配对码。").waitFor();
+      await dialog.getByText("作品分享码格式不对，请重新复制完整的作品分享码。").waitFor();
       await pairInput.clear();
       assert.equal(await pairInput.getAttribute("aria-describedby"), null);
       assert.ok(await dialog.getByRole("checkbox", { name: "讨论建议" }).isEnabled());
@@ -186,7 +186,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "返回修改").click();
-      await dialog.getByLabel("配对码").fill(second.code);
+      await dialog.getByLabel("作品分享码").fill(second.code);
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await dialog.getByText("未分享书稿或旧对话。").waitFor();
@@ -326,7 +326,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "确认授权").click();
-      await dialog.getByText(/这个配对码已用过/u).waitFor();
+      await dialog.getByText(/这个作品分享码已用过/u).waitFor();
       await denied(first);
       await button(page, "关闭").click();
       assert.equal(writes, 4);
@@ -447,7 +447,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       });
       assert.equal(login.status(), 200);
       await page.goto("/projects/" + same.chapter.project_id + "/chapters");
-      assert.equal(await (await open(page)).getByLabel("配对码").inputValue(), "");
+      assert.equal(await (await open(page)).getByLabel("作品分享码").inputValue(), "");
       await denied(pending);
       await denied(active);
     });

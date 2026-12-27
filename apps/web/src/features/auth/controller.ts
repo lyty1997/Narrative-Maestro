@@ -4,6 +4,7 @@
  * 文件摘要：编排 Auth epoch capability、auth/me 对账、session 资源清理与外部 Tab reload。
  */
 
+import { isWorkbench } from "../../api/workbench.ts";
 import {
   AuthMeResponseSchema,
   createUuidV7,
@@ -27,6 +28,7 @@ import { qk } from "../../api/query-keys.ts";
 import type { SessionQueryClientOwner } from "../../api/session-query-client.ts";
 import {
   DevCredentialsSchema,
+  BrowserCredentialsSchema,
   fetchCurrentAuthSession,
   reconcileCurrentAuthSession,
   submitDevLogin,
@@ -578,7 +580,7 @@ export function createAuthSessionController(
 
     login(credentials): Promise<void> {
       if (state.kind !== "anonymous" || stopped) return Promise.resolve();
-      const parsed = DevCredentialsSchema.safeParse(credentials);
+      const parsed = (isWorkbench() ? BrowserCredentialsSchema : DevCredentialsSchema).safeParse(credentials);
       if (!parsed.success) {
         transition({
           type: "login_validation_failed",

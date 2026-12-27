@@ -38,7 +38,7 @@ export async function findSample(
       await button(page, "允许查找书名").click();
       const dialog = page.getByRole("dialog", { name: "允许查找书名" });
       await dialog
-        .getByLabel("配对码")
+        .getByLabel("作品分享码")
         .fill(t.code)
         .catch(() => {
           throw new Error("无法填写临时书目码");

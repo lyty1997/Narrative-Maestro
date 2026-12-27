@@ -54,8 +54,8 @@ it("有后页时只按全书活动指针取本人本书详情。页内和空位�
   expect(
     fetch.mock.calls.map(([url, init]) => [url, new Headers(init?.headers).get("x-maestro-version")])
   ).toEqual([
-    [path + "?limit=20", "2"],
-    [path + "/" + current.grant_id, "2"]
+    [path + "?limit=20", "3"],
+    [path + "/" + current.grant_id, "3"]
   ]);
   mock(head());
   const view = await grantOverview(project, { traceId: uuid() });
@@ -68,6 +68,14 @@ it("有后页时只按全书活动指针取本人本书详情。页内和空位�
   const empty = mock(page([], null));
   expect(await read()).toBeNull();
   expect(empty).toHaveBeenCalledTimes(1);
+});
+it("v3 页外详情保留设备共享范围，不填入旧助手身份", async () => {
+  const shared: CliBoundGrant = {
+    ...current,
+    binding: { sharing: "device", device_name: "电脑", mode: "independent", session_id: uuid() }
+  };
+  mock(head(), shared);
+  expect(await read()).toStrictEqual(shared);
 });
 it.each(["其他作品", "其他授权", "已收回"] as const)("页外详情为%s时不能拿旧快照确认", async (why) => {
   mock(head(), {

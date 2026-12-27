@@ -4,7 +4,7 @@
  * 文件摘要：为受管 Next 开发进程注入子进程归组配置。
  */
 import { cp, symlink, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 
 const preload = new URL("./managed-next.mjs", import.meta.url).href;
 
@@ -33,7 +33,7 @@ export async function prepareTestWebApp(web, directory) {
   await writeFile(
     join(directory, "tsconfig.json"),
     JSON.stringify({
-      extends: relative(directory, join(web, "tsconfig.json")),
+      extends: relative(directory, join(web, "tsconfig.json")).split(sep).join("/"),
       compilerOptions: { tsBuildInfoFile: "./.next/cache/web.tsbuildinfo" },
       include: ["next-env.d.ts", "**/*.ts", "**/*.tsx"],
       exclude: ["node_modules"]

@@ -274,6 +274,41 @@ describe("requestJson", () => {
     expect(calls.map((call) => headersOf(call).get("x-maestro-version"))).toEqual(["2", "2"]);
   });
 
+  it("v3 单书授权接受 201 单条回执，同路径列表仍须包含分页和当前授权", async () => {
+    const path = "/api/v1/projects/" + PROJECT_ID + "/cli-grants";
+    const { calls } = stubFetch((call) =>
+      call.input === "/api/auth/csrf"
+        ? csrfEnvelope("csrf-one")
+        : successEnvelope({ value: "ok" }, call.init?.method === "POST" ? 201 : 200)
+    );
+    const endpoint = {
+      path: () => path,
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      responseSchema: VALUE_SCHEMA
+    };
+    const created = await requestJson(
+      defineEndpoint({
+        ...endpoint,
+        method: "POST",
+        body: (input) => input,
+        policy: { csrf: "required", idempotency: "required", response: "json", cliReadVersion: 3 }
+      }),
+      { input: {}, context: { traceId: TRACE_ID, idempotencyKey: createIdempotencyKey("cli.grant.create") } }
+    );
+    expect(created.data.value).toBe("ok");
+    await expect(
+      requestJson(
+        defineEndpoint({
+          ...endpoint,
+          method: "GET",
+          policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 3 }
+        }),
+        { input: {}, context: { traceId: TRACE_ID } }
+      )
+    ).rejects.toMatchObject({ reason: "malformed_success_envelope" });
+    expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(1);
+  });
+
   it("required/forbidden 写请求按显式 policy 注入 CSRF/key，不从 method 猜幂等", async () => {
     const { calls } = stubFetch((_call, index) =>
       index === 0 ? csrfEnvelope("csrf-one") : successEnvelope({ value: "written" })

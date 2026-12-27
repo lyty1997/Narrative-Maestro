@@ -11,7 +11,7 @@ import type { CliBoundGrant, CliGrantRequest, ProjectResource } from "@narrative
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { CliLauncher, useGrantClocks } from "./launcher.tsx";
-import { createGrant, grantOverview, grantPage, revokeGrant, type CliMutation } from "./api.ts";
+import { createGrant, extendGrant, grantOverview, grantPage, revokeGrant, type CliMutation } from "./api.ts";
 import { GrantEditor } from "./grant-editor.tsx";
 import { Suggestions } from "./suggestions.tsx";
 import { announceGrantChange, cliMutation, type CliLifetime } from "./lifetime.ts";
@@ -55,8 +55,10 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
   const historyButton = React.useRef<HTMLButtonElement>(null);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(true);
+  const [extension, setExtension] = React.useState({ id: "", until: "" });
   const saving = React.useRef(false);
   const pending = React.useRef<{ input: string | CliGrantRequest; operation: CliMutation } | null>(null);
+  const extending = React.useRef<{ intent: string; operation: CliMutation } | null>(null);
   const id = project.id;
   const refresh = React.useCallback(
     async (cursor: string | null, signal: AbortSignal, keepEditing = false): Promise<void> => {
@@ -106,20 +108,53 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
       current?.close();
     };
   }, [id, owner, refresh]);
+  const extend = async (grant: CliBoundGrant) => {
+    if (busy || saving.current || extension.id !== grant.grant_id) return;
+    const next = Date.parse(extension.until);
+    if (!(next > Date.parse(grant.expires_at))) return;
+    saving.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const intent = JSON.stringify([grant.grant_id, grant.expires_at, next]);
+      const operation = cliMutation(
+        owner,
+        "cli.grant.extend",
+        extending.current?.intent === intent ? extending.current.operation : undefined
+      );
+      extending.current = { intent, operation };
+      await extendGrant(grant, new Date(next).toISOString(), operation);
+      owner.check();
+      extending.current = null;
+      setExtension({ id: "", until: "" });
+      await refresh(null, owner.signal);
+    } catch {
+      if (!owner.signal.aborted) {
+        setError("未确认延期结果，请核对写作机上的最新截止时间。");
+        await refresh(null, owner.signal);
+      }
+    } finally {
+      saving.current = false;
+      if (!owner.signal.aborted) setBusy(false);
+    }
+  };
   const save = async (
     input: CliGrantRequest | string,
-    recheck?: (message: string) => void
+    recheck?: (message: string) => void,
+    shared = false
   ): Promise<void> => {
     if (saving.current || busy) return;
     saving.current = true;
     setBusy(true);
     setError("");
     try {
-      // 返回编辑后再次核对会生成新快照。仅同一份确认或同一条撤回可重试原操作。
+      // 确认页会重新组合周期对象，逐字段相同的快照重试时保留原幂等键。
       const operation = cliMutation(
         owner,
         typeof input === "string" ? "cli.grant.revoke" : "cli.grant.create",
-        pending.current?.input === input ? pending.current.operation : undefined
+        pending.current && JSON.stringify(pending.current.input) === JSON.stringify(input)
+          ? pending.current.operation
+          : undefined
       );
       pending.current = { input, operation };
       if (typeof input === "string") {
@@ -128,7 +163,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
         if (displayed.current === input) displayed.current = null;
         setItems((prev) => prev.map((g) => (g.grant_id === input ? { ...g, ...revoked } : g)));
       } else {
-        await createGrant(id, input, operation);
+        await createGrant(id, input, operation, shared);
         owner.check();
         setEditing(false);
         await refresh(null, owner.signal);
@@ -208,8 +243,8 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
             menu={menu}
             menuFailed={menuFailed}
             busy={busy}
-            submit={(body, recheck) => {
-              void save(body, recheck);
+            submit={(body, recheck, shared) => {
+              void save(body, recheck, shared);
             }}
             cancel={() => {
               pending.current = null;
@@ -249,7 +284,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
               </div>
             ) : null}
             {items.some((row) => clocks.current(row).state === "active") ? (
-              <p>你在这本书里写作或操作时，分享会继续。连续 1 小时没有操作，系统会停止分享。</p>
+              <p>授权按显示的截止时间结束。关闭网页不会停止本次创作。</p>
             ) : null}
             {clocks.uncertain ? <p role="status">暂时无法确认分享期限，请重新打开核对。</p> : null}
             {items.map((item) => {
@@ -289,7 +324,49 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                     <p>没有附上书稿</p>
                   )}
                   {grant.state === "active" ? (
-                    <p>若无新操作，将于 {when(grant.expires_at)} 自动收回</p>
+                    <p>
+                      {grant.period_kind ? "本次创作" : "旧版授权"}截止于 {when(grant.expires_at)}
+                    </p>
+                  ) : null}
+                  {grant.state === "active" && grant.period_kind === "creation" ? (
+                    extension.id === grant.grant_id ? (
+                      <fieldset disabled={busy}>
+                        <legend>延长至（本地时间）</legend>
+                        <input
+                          type="datetime-local"
+                          aria-label="新截止时间"
+                          value={extension.until}
+                          onChange={(e) => {
+                            setExtension({ id: grant.grant_id, until: e.target.value });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={!(Date.parse(extension.until) > Date.parse(grant.expires_at))}
+                          onClick={() => void extend(grant)}
+                        >
+                          确认延长
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExtension({ id: "", until: "" });
+                          }}
+                        >
+                          取消
+                        </button>
+                      </fieldset>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setExtension({ id: grant.grant_id, until: "" });
+                        }}
+                      >
+                        延长
+                      </button>
+                    )
                   ) : null}
                   {grant.state === "active" ? (
                     <button
@@ -299,7 +376,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                         void save(grant.grant_id);
                       }}
                     >
-                      收回授权
+                      {grant.period_kind ? "结束本次创作" : "收回授权"}
                     </button>
                   ) : null}
                 </article>

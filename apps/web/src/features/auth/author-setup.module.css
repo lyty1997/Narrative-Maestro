@@ -1,0 +1,118 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在写作机设置中分开设备连接与账号管理，清晰展示本人信息和一次性设置码。
+ */
+
+.switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 0.25rem;
+  background: #eff1ea;
+  gap: 0.25rem;
+  border-radius: 0.85rem;
+  margin-bottom: 1.4rem;
+}
+.switch button[aria-pressed] {
+  border: 1px solid transparent;
+  background: transparent;
+  color: #53665c;
+  white-space: normal;
+  padding: 0.45rem;
+}
+.switch button[aria-pressed="true"] {
+  background: #fffefa;
+  color: #214f3e;
+  border-color: #d6e1d6;
+  box-shadow: 0 1px 3px #19382e12;
+}
+.panel,
+.result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+.panel p {
+  color: #47594f;
+  text-wrap: pretty;
+}
+.headline,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+.headline {
+  justify-content: space-between;
+}
+.headline h3 {
+  font-size: 1.1rem;
+}
+.headline span {
+  font-size: 0.8rem;
+  color: #345c49;
+  background: #ebf2eb;
+  border-radius: 2rem;
+  padding: 0.22rem 0.68rem;
+}
+.panel dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.45rem 1.1rem;
+  padding: 0.95rem 1rem;
+  border-radius: 0.85rem;
+  background: #f4f4ee;
+}
+.panel dt {
+  color: #58695e;
+  font-size: 0.88rem;
+}
+.panel dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-weight: 550;
+}
+.actions button.go {
+  background: #255543;
+  color: white;
+  border-color: #255543;
+}
+.actions button.go:hover:not(:disabled) {
+  background: #183b2e;
+}
+.panel button {
+  white-space: normal;
+}
+.result {
+  background: #edf4ed;
+  padding: 1rem;
+  border: 1px solid #d0dfd3;
+  border-radius: 0.85rem;
+  gap: 0.6rem;
+}
+.result code {
+  display: block;
+  user-select: all;
+  color: #153d30;
+  overflow-wrap: anywhere;
+  font:
+    600 clamp(0.9rem, 3.9vw, 1.3rem)/1.6 ui-monospace,
+    monospace;
+}
+.result button {
+  justify-self: start;
+}
+@media (max-width: 26rem) {
+  .panel dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.2rem;
+  }
+  .panel dd + dt {
+    margin-top: 0.5rem;
+  }
+  .actions button {
+    flex: 1 0 100%;
+  }
+}

@@ -18,6 +18,8 @@ import { useAuthSession } from "./provider.tsx";
 import { createLoginRedirect, resolveAuthNextPath } from "./redirect.ts";
 import type { AuthSessionState } from "./state.ts";
 import styles from "./auth.module.css";
+import { isWorkbench } from "../../api/workbench.ts";
+import { AuthorLogin } from "./author-login.tsx";
 
 function currentBrowserPath(pathname: string): string {
   if (typeof window === "undefined" || window.location.pathname !== pathname) return pathname;
@@ -242,19 +244,21 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
 }
 
 export function AuthGate({ children }: Readonly<{ children: React.ReactNode }>): React.ReactNode {
+  const workbench = isWorkbench();
   const auth = useAuthSession();
   const pathname = useAppPathname();
   const router = useAppRouter();
 
   useEffect(() => {
-    if (auth.state.kind !== "anonymous") return;
+    if (auth.state.kind !== "anonymous" || workbench) return;
     const target =
       auth.state.reason === "logout" ? "/login" : createLoginRedirect(currentBrowserPath(pathname));
     router.replace(target);
-  }, [auth.state, pathname, router]);
+  }, [auth.state, pathname, router, workbench]);
 
   if (auth.state.kind === "authenticated") return children;
   if (auth.state.kind === "anonymous") {
+    if (workbench) return <AuthorLogin />;
     return (
       <main className={styles["page"]}>
         <AppState

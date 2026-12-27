@@ -19,6 +19,16 @@ export interface Terminal {
   readonly code: string;
   readonly send: (input: object) => Promise<unknown>;
 }
+
+// Windows 的 pnpm.cmd 需要命令解释器。直接使用同一 Node 入口，不把参数拼到 shell 字符串。
+export const testCli =
+  process.platform === "win32"
+    ? {
+        file: process.execPath,
+        args: ["--disable-warning=ExperimentalWarning", "--experimental-strip-types", "scripts/maestro.ts"]
+      }
+    : { file: "pnpm", args: ["--silent", "maestro"] };
+
 export async function withTerminal(
   origin: string,
   work: (terminal: Terminal) => Promise<void>,
@@ -37,8 +47,8 @@ export async function withTerminal(
         "--experimental-strip-types",
         "scripts/maestro.ts"
       ]
-    : ["--silent", "maestro"];
-  const child = spawn(direct ? process.execPath : "pnpm", [...args, "--api", origin, "--jsonl"], {
+    : testCli.args;
+  const child = spawn(direct ? process.execPath : testCli.file, [...args, "--api", origin, "--jsonl"], {
     shell: false,
     env: direct
       ? { NODE_ENV: "test" }
