@@ -163,11 +163,14 @@ export async function independentTrials(
         terminate: interrupted.signal
       });
       await c.restart();
-      await c.error("submit draft", submit, "request.idempotency_in_progress");
+      // 查回前，同号改稿冲突，换号重投被阻止。原号同参只能取回已记录的回执。
+      await c.error("submit draft", { ...submit, text: "另一稿" }, "request.idempotency_conflict");
       await c.error("submit draft", { ...submit, operation_id: uuid() }, "request.idempotency_in_progress");
+      assert.deepEqual(await c.run("submit draft", submit), saved);
       const receipt = await c.run("receipt", { op: "receipt", session_id, operation_id });
       assert.deepEqual(receipt, saved);
-      await Promise.all([c.run("submit draft", submit), c.run("submit draft", submit)]);
+      const retried = await Promise.all([c.run("submit draft", submit), c.run("submit draft", submit)]);
+      assert.deepEqual(retried, [saved, saved]);
       assert.equal(writes, 1);
 
       // 退出期间已有读取即使拿到有效的原始响应，也不得把正文交给助手。
