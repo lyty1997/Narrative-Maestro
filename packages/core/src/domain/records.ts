@@ -11,6 +11,7 @@
  * 这是 domain 形状，不是 wire DTO；A.05 落 Drizzle 时补「Drizzle $inferSelect == 本 record」一致性测试。
  * microunits：PG 列是 bigint，M1 用 number（§1.5.1 安全区间，远低于 2^53）。
  */
+import type { WritingBasis, WritingReference } from "./director-writing.ts";
 import type {
   ChapterStatus,
   CurrencyCode,
@@ -88,6 +89,8 @@ export type ConversationMessageRole = "user" | "director";
 
 // conversation_messages：正文逐行保存；同 task 的 user/director 通过 replyToMessageId 精确配对。
 export interface ConversationMessageRecord {
+  workspaceContext?: WritingBasis | null;
+  proposal?: WritingReference | null;
   id: ConversationMessageId;
   tenantId: TenantId;
   projectId: ProjectId;
@@ -135,6 +138,13 @@ export interface RuleRecord {
   updatedAt: Date;
 }
 
+export type SourceRange = Readonly<
+  { start: number; end: number } & (
+    | { source: "author" | "unknown" }
+    | { source: "writer" | "external_cli"; sourceId: string; sourceStart: number }
+  )
+>;
+
 // chapters 表（正文走 git，不在此表）
 export interface ChapterRecord {
   id: ChapterId;
@@ -142,13 +152,18 @@ export interface ChapterRecord {
   projectId: ProjectId;
   volumeId: VolumeId; // chapters.volume_id；真实卷 UUID，NOT NULL + 同 tenant/project 复合 FK
   chapterNumber: number;
+  /** 持久化的仓库相对路径，与可变的目录和显示号无关。 */
+  readonly filePath: string;
   title: string;
   status: ChapterStatus;
   draftSubstate: DraftSubstate; // null | 'streaming' | 'paused' | 'done'
   gitRef: string | null;
+  /** 当前正式版本。旧文件证据不足时留空，不可据此猜测批准。 */
+  currentVersionId: UUIDv7 | null;
   storyArcId: StoryArcId | null; // chapters.story_arc_id；story_arcs 表 M1 未建，列可空、暂无 FK，一般为 null
   summary: string | null; // chapters.summary；章节摘要，创建时 null，由后续流程回填
   draftContentTemp: string | null;
+  readonly draftSources?: readonly SourceRange[] | null;
   draftRevision: number; // NOT NULL DEFAULT 1；「无草稿」用 has_unpublished_draft 表示（不靠 null）
   draftSessionId: UUIDv7 | null;
   draftUpdatedAt: Date | null;

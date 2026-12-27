@@ -12,6 +12,7 @@ import { useEffect, useState, type SubmitEvent } from "react";
 import { presentApiError } from "../../api/errors.ts";
 import { useAppPathname, useAppRouter } from "../../api/navigation.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import { ErrorReferences } from "../../ui/app-error-state.tsx";
 import { AuthInputError } from "./controller.ts";
 import { useAuthSession } from "./provider.tsx";
 import { createLoginRedirect, resolveAuthNextPath } from "./redirect.ts";
@@ -36,8 +37,8 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "loading",
-              title: "正在验证登录状态",
-              description: "只有 auth/me 确认当前用户与工作区后才会打开应用。",
+              title: "正在检查登录状态",
+              description: "正在准备你的创作工作台。",
               skeletonRows: 3
             }}
           />
@@ -49,8 +50,8 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "loading",
-              title: "正在建立安全会话",
-              description: "正在隔离上一 session epoch 并核对当前身份。",
+              title: "正在登录",
+              description: "正在确认你的账号。",
               skeletonRows: 2
             }}
           />
@@ -62,8 +63,8 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "loading",
-              title: "正在安全退出",
-              description: "本页已停止业务操作，正在保存本地 checkpoint 并清理内存数据。",
+              title: "正在退出登录",
+              description: "正在处理还没保存的修改。",
               skeletonRows: 2
             }}
           />
@@ -75,11 +76,11 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "loading",
-              title: "其他标签页已改变登录状态",
+              title: "你在另一个页面更改了登录状态",
               description:
                 state.phase === "settled"
-                  ? "旧页面数据已隔离，正在重新载入当前会话。"
-                  : "旧页面已被遮罩；等待发起方完成会话对账。",
+                  ? "正在重新打开工作台。"
+                  : "另一个页面完成登录或退出后，这里会自动更新。",
               skeletonRows: 2
             }}
           />
@@ -91,7 +92,7 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "error",
-              title: "尚未确认登录结果",
+              title: "还无法确认是否已登录",
               error: state.error,
               actions: [
                 {
@@ -114,7 +115,7 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "error",
-              title: "退出结果仍待确认",
+              title: "还无法确认是否已退出",
               error: state.error,
               actions: [
                 {
@@ -137,7 +138,7 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "error",
-              title: "登录安全边界不可用",
+              title: "暂时无法确认登录状态",
               error: state.error,
               actions: [
                 {
@@ -198,8 +199,8 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
     <main className={styles["page"]}>
       <section className={styles["loginCard"]} aria-labelledby="login-title">
         <p className={styles["brand"]}>Narrative Maestro</p>
-        <h1 id="login-title">开发环境登录</h1>
-        <p className={styles["lead"]}>使用当前环境配置的 dev credentials 进入创作工作台。</p>
+        <h1 id="login-title">登录创作工作台</h1>
+        <p className={styles["lead"]}>使用试用账号的邮箱和密码登录。</p>
         <form className={styles["form"]} onSubmit={submit} noValidate>
           <label className={styles["field"]}>
             邮箱
@@ -228,17 +229,7 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
           {displayedError === null ? null : (
             <div className={styles["error"]} role="alert">
               {displayedError}
-              {presentation?.kind === "api_error" ? <code>{presentation.errorCode}</code> : null}
-              {presentation?.kind === "api_error" ? (
-                <dl className={styles["errorReferences"]}>
-                  {presentation.references.map((reference) => (
-                    <div key={reference.kind}>
-                      <dt>{reference.label}</dt>
-                      <dd>{reference.shortId}</dd>
-                    </div>
-                  ))}
-                </dl>
-              ) : null}
+              {presentation && <ErrorReferences references={presentation.references} />}
             </div>
           )}
           <button className={styles["submit"]} type="submit">
@@ -270,7 +261,7 @@ export function AuthGate({ children }: Readonly<{ children: React.ReactNode }>):
           model={{
             kind: "unauthorized",
             title: "需要重新登录",
-            description: "正在转到登录页，并保留当前站内路径。",
+            description: "正在转到登录页。",
             actions: []
           }}
         />
@@ -296,7 +287,7 @@ export function RootAuthRoute(): React.ReactNode {
           model={{
             kind: "loading",
             title: "正在进入创作工作台",
-            description: "登录状态已确认，正在切换到对应入口。",
+            description: "正在打开页面。",
             skeletonRows: 2
           }}
         />

@@ -4,7 +4,13 @@
  * 文件摘要：读取章节游标页并校验请求、分页元数据与项目归属。
  */
 
-import { ChapterSummarySchema, UuidSchema, type ChapterSummary } from "@narrative-maestro/shared";
+import {
+  ChapterCatalogWithVolumesSchema,
+  ChapterSummarySchema,
+  UuidSchema,
+  type CatalogVolume,
+  type ChapterSummary
+} from "@narrative-maestro/shared";
 import { z } from "zod";
 
 import { ApiClientContractError, defineEndpoint, requestJson } from "../../api/client.ts";
@@ -14,6 +20,33 @@ import {
   type ChapterListPageRequest,
   type QueryOperationContext
 } from "../../api/query-options.ts";
+
+const catalogWithVolumes = defineEndpoint({
+  method: "GET",
+  path: (id) => "/api/v1/projects/" + id + "/catalog?include_volumes=true",
+  requestSchema: UuidSchema,
+  responseSchema: ChapterCatalogWithVolumesSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
+
+export async function fetchVolumeList(
+  projectId: string,
+  context: QueryOperationContext
+): Promise<readonly CatalogVolume[]> {
+  const { data } = await requestJson(catalogWithVolumes, { input: projectId, context });
+  const { volumes } = data;
+  if (
+    new Set(volumes.map((volume) => volume.volume_id.toLowerCase())).size !== volumes.length ||
+    new Set(volumes.map((volume) => volume.volume_number)).size !== volumes.length
+  ) {
+    throw new ChapterListIdentityError("目录中的分卷重复");
+  }
+  return volumes;
+}
+
+export function volumeName(volume: CatalogVolume): string {
+  return `第${volume.volume_number}卷` + (volume.title ? "「" + volume.title + "」" : "");
+}
 
 const ChapterListPageRequestSchema = z
   .object({

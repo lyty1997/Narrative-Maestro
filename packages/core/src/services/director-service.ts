@@ -40,6 +40,7 @@ import type {
   ProjectRecord
 } from "../domain/records.ts";
 import {
+  ConflictDomainError,
   ContentSafetyDomainError,
   ContentSafetyResultContractError,
   DomainError,
@@ -54,25 +55,42 @@ import {
 import type { IdempotencyBeginResult } from "../repositories/idempotency-repository.ts";
 import type { IdempotentOutcome } from "../db/transaction.ts";
 import type { AssembledContext, ContextOrchestrator } from "./context-orchestrator.ts";
-import { BudgetExceededError, ContextSourceContractError } from "./context-orchestrator.ts";
+import { BudgetExceededError, ContextSourceContractError, planningHistory } from "./context-orchestrator.ts";
+import {
+  appendMessageEvent,
+  DirectorLeaseLostError,
+  mainTurnGuard,
+  type LeaseExecution
+} from "./director-turn.ts";
 import { sha256Hex } from "./content-hash.ts";
 import type { ContentSafetyService } from "./content-safety-service.ts";
 import { parseContentSafetyResult } from "./content-safety-service.ts";
-import type {
-  DirectorLeaseRenewalSupervisor,
-  DirectorMainTurnLease,
-  DirectorMainTurnLeaseService
-} from "./director-main-turn-lease.ts";
+import type { DirectorMainTurnLeaseService } from "./director-main-turn-lease.ts";
 import {
   DirectorMainTurnLeaseServiceClosedError,
   DirectorMainTurnLeaseUnavailableError
 } from "./director-main-turn-lease.ts";
 import { computeRequestHash } from "./request-hash.ts";
 import type { GatewayAttemptEvidence } from "./llm-gateway-evidence.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
+import { readWriting, type WritingView } from "./writing-query.ts";
+import { planningInput, planningOutput } from "./director-planning.ts";
+import {
+  resolveWritingBasis,
+  recheckWritingBasis,
+  loadWritingMaterials,
+  requireWritingTarget,
+  type WritingSources
+} from "./writing-basis.ts";
+import type { WritingBasis, WritingPlan } from "../domain/director-writing.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
 
-const DIRECTOR_TASK_KIND = "director_inspiration" as const;
-export type DirectorGatewayTaskKind = "director_inspiration" | "director_side_query";
+const mainKinds = ["director_inspiration", "director_planning"] as const;
+type MainTaskKind = (typeof mainKinds)[number];
+function mainKind(command: Readonly<CreateDirectorMessageCommand>): MainTaskKind {
+  return command.workspace ? "director_planning" : "director_inspiration";
+}
+export type DirectorGatewayTaskKind = MainTaskKind | "director_side_query";
 const DIRECTOR_IDEMPOTENCY_TTL_MS = 15 * 60 * 1_000;
 const DIRECTOR_EVENT_READ_LIMIT = 10_000;
 const DIRECTOR_TASK_EVENT_READ_LIMIT = 256;
@@ -130,7 +148,7 @@ const AgentTaskStartedPayloadSchema = z
   .object({
     task_id: UuidSchema,
     agent_type: z.literal("director"),
-    task_kind: z.literal(DIRECTOR_TASK_KIND)
+    task_kind: z.enum(mainKinds)
   })
   .strict();
 
@@ -262,6 +280,7 @@ export type DirectorMessageOutcome =
   { readonly replayed: false; readonly result: DirectorTurnResult } | DirectorReplayOutcome;
 
 export interface DirectorService {
+  getWriting(ctx: TenantContext, projectId: ProjectId, writingId: string): Promise<WritingView>;
   listMessages(
     ctx: TenantContext,
     projectId: ProjectId,
@@ -283,6 +302,8 @@ export interface DirectorService {
 }
 
 export interface DirectorServiceDeps {
+  readonly writingSources?: WritingSources;
+  readonly onWritingQueued?: () => void;
   readonly withTenantTransaction: WithTenantTransaction;
   readonly contextOrchestrator: ContextOrchestrator;
   readonly gateway: DirectorLlmGatewayPort;
@@ -324,6 +345,7 @@ interface DirectorGatewayCompletionEvidence {
 }
 
 interface FailureSettlementContext {
+  readonly taskKind?: MainTaskKind;
   readonly ctx: TenantContext;
   readonly requestContext: RequestContext;
   readonly projectId: ProjectId;
@@ -334,34 +356,12 @@ interface FailureSettlementContext {
   readonly taskStartedAt: Date;
 }
 
-class DirectorLeaseLostError extends Error {
-  constructor(cause?: unknown) {
-    super("Director 主 turn 租约已失效", cause === undefined ? undefined : { cause });
-    this.name = "DirectorLeaseLostError";
-  }
-}
-
 function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
 function taskStreamId(taskId: UUIDv7): string {
   return `agent_task:${taskId}`;
-}
-
-function messageEventPayload(message: Readonly<ConversationMessageRecord>): unknown {
-  const base = {
-    conversation_id: message.conversationId,
-    message_id: message.id,
-    sequence: message.sequence,
-    role: message.role,
-    task_id: message.taskId,
-    content_hash: sha256Hex(message.content),
-    char_count: message.content.length
-  };
-  return message.role === "user"
-    ? { ...base, client_message_id: message.id }
-    : { ...base, reply_to_message_id: message.replyToMessageId };
 }
 
 function contentSafetyAuditPayload(
@@ -395,6 +395,7 @@ function exactUserMessage(
     message.conversationId === operation.conversation_id &&
     message.role === "user" &&
     message.content === command.content &&
+    jsonValuesEqual(message.workspaceContext?.workspace ?? null, command.workspace ?? null) &&
     message.taskId === operation.task_id &&
     message.replyToMessageId === null
   );
@@ -485,7 +486,11 @@ function classifyFailure(error: unknown): FrozenFailure {
       errorCode: error.code,
       httpStatus: error.httpStatus,
       params: error.params,
-      responseBody: { error_code: error.code, params: error.params }
+      responseBody: {
+        error_code: error.code,
+        params: error.params,
+        ...(error instanceof ConflictDomainError ? { current: error.current } : {})
+      }
     };
   }
   if (error instanceof DirectorGatewayError || error instanceof BudgetExceededError) {
@@ -561,7 +566,8 @@ function validateUsageRows(
   rows: readonly LlmUsageEventRecord[],
   ctx: Readonly<TenantContext>,
   projectId: ProjectId,
-  taskId: UUIDv7
+  taskId: UUIDv7,
+  taskKind: MainTaskKind
 ): void {
   if (
     rows.some(
@@ -571,7 +577,7 @@ function validateUsageRows(
         row.projectId !== projectId ||
         row.chapterId !== null ||
         row.taskId !== taskId ||
-        row.taskKind !== DIRECTOR_TASK_KIND
+        row.taskKind !== taskKind
     )
   ) {
     throw new IdempotencyCommittedResultMismatchError(
@@ -698,7 +704,7 @@ async function recoverTurnState(
     }),
     tx.usage.listProjectTaskUsage(operation.task_id, command.projectId)
   ]);
-  validateUsageRows(usageRows, ctx, command.projectId, operation.task_id);
+  validateUsageRows(usageRows, ctx, command.projectId, operation.task_id, mainKind(command));
 
   const userEvents = conversationEvents.filter(
     (event) =>
@@ -714,7 +720,7 @@ async function recoverTurnState(
     taskEvents,
     "agent.task_started",
     AgentTaskStartedPayloadSchema,
-    (payload) => payload.task_id === operation.task_id
+    (payload) => payload.task_id === operation.task_id && payload.task_kind === mainKind(command)
   );
   const completedEvents = matchingEvent(
     taskEvents,
@@ -767,7 +773,7 @@ async function recoverTurnState(
       return mismatch(operation, "anchor_partial_evidence");
     }
     if (
-      main.project.status !== "INSPIRATION" ||
+      main.project.status !== (userMessage.workspaceContext?.stage ?? "INSPIRATION") ||
       main.conversation.revision !== userMessage.sequence ||
       main.conversation.lastMessageId !== userMessage.id
     ) {
@@ -788,6 +794,16 @@ async function recoverTurnState(
   ) {
     return mismatch(operation, "successful_turn_event_cardinality");
   }
+  if (
+    Boolean(userMessage.workspaceContext?.action) !== Boolean(assistantMessage.proposal) ||
+    (assistantMessage.proposal &&
+      !(await tx.writings.matchesReply(
+        command.projectId,
+        assistantMessage.id,
+        assistantMessage.proposal.writingId
+      )))
+  )
+    return mismatch(operation, "writing_pair");
   validateCompletionEvidence(taskEvents, usageRows, operation.task_id);
   return {
     kind: "success",
@@ -795,31 +811,13 @@ async function recoverTurnState(
   };
 }
 
-async function appendMessageEvent(
-  tx: TenantDb,
-  ctx: Readonly<TenantContext>,
-  requestContext: Readonly<RequestContext>,
-  message: Readonly<ConversationMessageRecord>
-): Promise<void> {
-  await tx.eventStore.append({
-    tenantId: ctx.tenantId,
-    projectId: message.projectId,
-    kind: "conversation.message_added",
-    kindVersion: 2,
-    actorType: message.role === "user" ? "user" : "director",
-    actorId: ctx.userId,
-    entityRef: { kind: "conversation", id: message.conversationId },
-    payload: messageEventPayload(message),
-    traceId: requestContext.traceId
-  });
-}
-
 async function appendTaskStarted(
   tx: TenantDb,
   ctx: Readonly<TenantContext>,
   requestContext: Readonly<RequestContext>,
   projectId: ProjectId,
-  taskId: UUIDv7
+  taskId: UUIDv7,
+  taskKind: MainTaskKind
 ): Promise<void> {
   await tx.eventStore.append({
     tenantId: ctx.tenantId,
@@ -829,7 +827,7 @@ async function appendTaskStarted(
     actorType: "director",
     actorId: ctx.userId,
     entityRef: { kind: "agent_task", id: taskId },
-    payload: { task_id: taskId, agent_type: "director", task_kind: DIRECTOR_TASK_KIND },
+    payload: { task_id: taskId, agent_type: "director", task_kind: taskKind },
     traceId: requestContext.traceId
   });
 }
@@ -840,10 +838,11 @@ async function appendGatewayCompletion(
   requestContext: Readonly<RequestContext>,
   projectId: ProjectId,
   taskId: UUIDv7,
+  taskKind: MainTaskKind,
   evidence: Readonly<DirectorGatewayCompletionEvidence>
 ): Promise<void> {
   const usageRows = await tx.usage.listProjectTaskUsage(taskId, projectId);
-  validateUsageRows(usageRows, ctx, projectId, taskId);
+  validateUsageRows(usageRows, ctx, projectId, taskId, taskKind);
   const usageEventIds = usageRows.map((row) => row.id);
   const finalUsage = usageRows.at(-1);
   if (
@@ -893,6 +892,7 @@ async function appendFailureEvidence(
       settlement.requestContext,
       settlement.projectId,
       settlement.taskId,
+      settlement.taskKind ?? "director_inspiration",
       settlement.gatewayCompletion
     );
   }
@@ -919,7 +919,13 @@ async function appendFailureEvidence(
     settlement.gatewayCompletion === undefined
   ) {
     const usageRows = await tx.usage.listProjectTaskUsage(settlement.taskId, settlement.projectId);
-    validateUsageRows(usageRows, settlement.ctx, settlement.projectId, settlement.taskId);
+    validateUsageRows(
+      usageRows,
+      settlement.ctx,
+      settlement.projectId,
+      settlement.taskId,
+      settlement.taskKind ?? "director_inspiration"
+    );
     const usageEventIds = usageRows.map((row) => row.id);
     if (originalError.usageEventIds.some((id) => !usageEventIds.includes(id))) {
       throw new IdempotencyCommittedResultMismatchError(
@@ -958,7 +964,7 @@ async function appendFailureEvidence(
     taskEvents,
     "agent.task_started",
     AgentTaskStartedPayloadSchema,
-    (payload) => payload.task_id === settlement.taskId
+    (payload) => payload.task_id === settlement.taskId && payload.task_kind === settlement.taskKind
   );
   const completed = matchingEvent(
     taskEvents,
@@ -1076,13 +1082,6 @@ async function settleFailureUntilDurable(
   }
 }
 
-interface LeaseExecution {
-  readonly lease: DirectorMainTurnLease;
-  readonly signal: AbortSignal;
-  readonly assertActive: () => Promise<void>;
-  readonly loss: () => Error | null;
-}
-
 async function withMainTurnLease<T>(
   deps: Readonly<DirectorServiceDeps>,
   ctx: Readonly<TenantContext>,
@@ -1090,59 +1089,13 @@ async function withMainTurnLease<T>(
   fn: (execution: Readonly<LeaseExecution>) => Promise<T>,
   onFailure: (failure: unknown) => Promise<T>
 ): Promise<T> {
-  let lease: DirectorMainTurnLease | undefined;
-  let supervisor: DirectorLeaseRenewalSupervisor | undefined;
-  let loss: Error | null = null;
-  const controller = new AbortController();
-  let watcher: Promise<void> | undefined;
-  const assertNotLost = (): void => {
-    if (loss !== null) throw new DirectorLeaseLostError(loss);
-  };
+  const guard = mainTurnGuard(deps, ctx, conversationId);
   try {
-    const acquired = await deps.leaseService.acquire(ctx.tenantId, conversationId);
-    if (!acquired.acquired) {
-      throw new DomainError("director.turn_in_progress", {
-        params: { conversation_id: conversationId },
-        idempotencyFinal: false
-      });
-    }
-    const acquiredLease = acquired.lease;
-    lease = acquiredLease;
-    supervisor = deps.leaseService.startRenewal(acquiredLease);
-    watcher = supervisor.outcome.then((outcome) => {
-      if (outcome.kind === "stopped") return;
-      loss = outcome.kind === "dependency_unavailable" ? outcome.error : new DirectorLeaseLostError();
-      controller.abort(loss);
-    });
-    return await fn({
-      lease: acquiredLease,
-      signal: controller.signal,
-      loss: () => loss,
-      assertActive: async () => {
-        assertNotLost();
-        const owned = await deps.leaseService.isOwner(acquiredLease);
-        // renewal watcher 可能在 owner probe await 期间已判定失权；旧 probe 的 true 不能重新放行业务写。
-        assertNotLost();
-        if (!owned) {
-          loss = new DirectorLeaseLostError();
-          controller.abort(loss);
-          throw loss;
-        }
-      }
-    });
+    return await fn(await guard.acquire());
   } catch (failure) {
-    // 失败处理仍位于 finally 之前，因此续租与 owner token 会持有到幂等终态持久化。
     return await onFailure(failure);
   } finally {
-    if (supervisor !== undefined) await supervisor.stop();
-    if (watcher !== undefined) await watcher;
-    if (lease !== undefined) {
-      try {
-        await deps.leaseService.release(lease);
-      } catch (releaseError) {
-        deps.onBackgroundError?.("director.lease.release", releaseError);
-      }
-    }
+    await guard.close();
   }
 }
 
@@ -1224,6 +1177,15 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
       });
     }
     const main = await loadMain(ctx, command.projectId);
+    const taskKind = mainKind(command);
+    const workspace = command.workspace;
+    const sources = deps.writingSources;
+    if (workspace) {
+      if (!sources) throw new ContextSourceContractError("工作区缺少正文读取端口");
+      await deps.withTenantTransaction(ctx, (tx) =>
+        requireWritingTarget(tx, command.projectId, workspace.chapterId, "share")
+      );
+    }
     const candidate: DirectorMessageOperationContextV1 = {
       v: 1,
       conversation_id: main.conversation.id,
@@ -1278,6 +1240,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           ctx,
           requestContext,
           projectId: command.projectId,
+          taskKind,
           conversationId: operation?.conversation_id ?? main.conversation.id,
           recordId,
           ...(failureTaskId === undefined ? {} : { taskId: failureTaskId }),
@@ -1351,6 +1314,39 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           withMainTurnLease(deps, ctx, operation.conversation_id, fn, handleFailure);
         leasedOperation = executeLeasedTurn(async (execution) => {
           await execution.assertActive();
+          const superseded = () =>
+            new DomainError("director.turn_superseded", {
+              params: {
+                conversation_id: operation.conversation_id,
+                anchor_message_id: operation.user_message_id
+              }
+            });
+          const expected =
+            recovery.state.kind === "anchor" ? recovery.state.userMessage.workspaceContext : null;
+          const verify = async (tx: TenantDb, basis: WritingBasis) => {
+            if (!sources) throw new ContextSourceContractError("工作区缺少依据");
+            const current = await recheckWritingBasis(
+              tx,
+              ctx,
+              command.projectId,
+              command.content,
+              basis,
+              sources
+            );
+            if (!current) throw superseded();
+            return current;
+          };
+          const frozen =
+            workspace && sources
+              ? await deps.withTenantTransaction(ctx, (tx) =>
+                  expected
+                    ? verify(tx, expected)
+                    : resolveWritingBasis(tx, ctx, command.projectId, workspace, command.content, sources)
+                )
+              : null;
+          const materials =
+            frozen && sources ? await loadWritingMaterials(ctx, sources, frozen, execution.signal) : null;
+          if (frozen) await execution.assertActive();
           const prepared = await deps.withTenantTransaction(ctx, async (tx) => {
             const currentState = await recoverTurnState(tx, ctx, command, operation);
             if (currentState.kind === "success") {
@@ -1372,6 +1368,23 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
                 }
               });
             }
+            if (frozen && workspace && sources) {
+              if (currentState.kind === "anchor") {
+                if (!jsonValuesEqual(currentState.userMessage.workspaceContext, frozen.basis))
+                  throw superseded();
+                await verify(tx, frozen.basis);
+              } else {
+                const latest = await resolveWritingBasis(
+                  tx,
+                  ctx,
+                  command.projectId,
+                  workspace,
+                  command.content,
+                  sources
+                );
+                if (!jsonValuesEqual(latest.basis, frozen.basis)) throw superseded();
+              }
+            }
             if (currentState.kind === "anchor") {
               return { kind: "anchor" as const, message: currentState.userMessage };
             }
@@ -1380,13 +1393,21 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               projectId: command.projectId,
               conversationId: operation.conversation_id,
               clientMessageId: operation.user_message_id,
+              ...(frozen ? { workspaceContext: frozen.basis } : {}),
               content: command.content,
               taskId: operation.task_id
             });
             switch (appended.kind) {
               case "appended":
                 await appendMessageEvent(tx, ctx, requestContext, appended.message);
-                await appendTaskStarted(tx, ctx, requestContext, command.projectId, operation.task_id);
+                await appendTaskStarted(
+                  tx,
+                  ctx,
+                  requestContext,
+                  command.projectId,
+                  operation.task_id,
+                  taskKind
+                );
                 return { kind: "anchor" as const, message: appended.message };
               case "reused": {
                 const reread = await recoverTurnState(tx, ctx, command, operation);
@@ -1433,7 +1454,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
 
           const toolbox = deps.toolRegistry.getToolbox({
             agent: "director",
-            task_kind: DIRECTOR_TASK_KIND,
+            task_kind: taskKind,
             project_id: command.projectId,
             task_id: operation.task_id
           });
@@ -1444,36 +1465,65 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           const existingUsageRows = await deps.withTenantTransaction(ctx, (tx) =>
             tx.usage.listProjectTaskUsage(operation.task_id, command.projectId)
           );
-          validateUsageRows(existingUsageRows, ctx, command.projectId, operation.task_id);
+          validateUsageRows(existingUsageRows, ctx, command.projectId, operation.task_id, taskKind);
           assertDirectorGatewayUsageCapacity(existingUsageRows.length);
 
-          const plan = deps.gateway.planCall({ taskKind: DIRECTOR_TASK_KIND });
-          const assembled = await deps.contextOrchestrator.assemble(
-            ctx,
-            {
-              projectId: command.projectId,
-              agent: "director",
-              taskKind: DIRECTOR_TASK_KIND,
-              conversationId: operation.conversation_id,
-              anchorMessageId: anchor.id,
-              inputBudgetTokens: plan.inputBudgetTokens,
-              taskId: operation.task_id
-            },
-            { executionSignal: execution.signal }
-          );
-          if (
-            assembled.metadata.sourceSnapshot.kind !== "director_inspiration" ||
-            assembled.metadata.sourceSnapshot.anchorMessageId !== anchor.id ||
-            assembled.metadata.sourceSnapshot.anchorSequence !== anchor.sequence
-          ) {
-            throw new ContextSourceContractError("Director Context source snapshot 与 user anchor 不一致");
-          }
+          const plan = deps.gateway.planCall({ taskKind });
+          const assembleLegacy = async () => {
+            const context = await deps.contextOrchestrator.assemble(
+              ctx,
+              {
+                projectId: command.projectId,
+                agent: "director",
+                taskKind: "director_inspiration",
+                conversationId: operation.conversation_id,
+                anchorMessageId: anchor.id,
+                inputBudgetTokens: plan.inputBudgetTokens,
+                taskId: operation.task_id
+              },
+              { executionSignal: execution.signal }
+            );
+            if (
+              context.metadata.sourceSnapshot.kind !== "director_inspiration" ||
+              context.metadata.sourceSnapshot.anchorMessageId !== anchor.id ||
+              context.metadata.sourceSnapshot.anchorSequence !== anchor.sequence
+            ) {
+              throw new ContextSourceContractError("Director Context source snapshot 与 user anchor 不一致");
+            }
+            return context;
+          };
+          // 已有锚点不足以证明上次规划未执行，不能用超时或空流水当成零费用许可。
+          if (frozen && (expected || existingUsageRows.length !== 0))
+            throw new DomainError("system.dependency_unavailable", {
+              params: { dependency: "director_planning" },
+              idempotencyFinal: false
+            });
+          const prior =
+            frozen?.basis.workspace.scope === "book"
+              ? planningHistory(
+                  await deps.withTenantTransaction(ctx, (tx) =>
+                    tx.conversations.listMessagesThroughAnchor({
+                      projectId: command.projectId,
+                      conversationId: operation.conversation_id,
+                      anchorMessageId: anchor.id
+                    })
+                  ),
+                  anchor
+                )
+              : [];
+          const assembled = frozen
+            ? planningInput(frozen.basis, command.content, materials, plan.inputBudgetTokens, prior)
+            : await assembleLegacy();
           await deps.quotaPreflight.assertAllowed(
             ctx,
             { projectId: command.projectId },
             { executionSignal: execution.signal }
           );
 
+          if (frozen) {
+            await deps.withTenantTransaction(ctx, (tx) => verify(tx, frozen.basis));
+            await execution.assertActive();
+          }
           const contentChunks: string[] = [];
           const usageAttempts: DirectorGatewayUsageAttempt[] = [];
           let gatewayResult: DirectorGatewayStreamResult;
@@ -1487,7 +1537,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               },
               {
                 taskId: operation.task_id,
-                taskKind: DIRECTOR_TASK_KIND,
+                taskKind,
                 model: plan.model,
                 messages: assembled.messages,
                 inputTokensEstimate: assembled.metadata.totalTokensUsed,
@@ -1541,10 +1591,30 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
             usageEventIds: gatewayResult.usageEventIds,
             totalChunks: contentChunks.length
           };
+          const parsed: { reply: string; plan: WritingPlan } | null = frozen
+            ? planningOutput(aggregatedContent, frozen.basis)
+            : { reply: aggregatedContent, plan: {} };
+          if (!parsed)
+            throw new DirectorGatewayError(
+              "llm.schema_validation_failed",
+              false,
+              {},
+              gatewayResult.usageEventIds,
+              gatewayResult.finalAttempt
+            );
           gatewayCompletion = completionEvidence;
+          for (const text of [parsed.plan.outline, parsed.plan.chapterPlan]) {
+            if (text === undefined) continue;
+            const safe = parseContentSafetyResult(
+              await deps.contentSafetyService.check(text, "inspiration", {
+                executionSignal: execution.signal
+              })
+            );
+            if (!safe.ok) throw new ContentSafetyDomainError("inspiration", safe);
+          }
 
           const outputSafety = parseContentSafetyResult(
-            await deps.contentSafetyService.check(aggregatedContent, "inspiration", {
+            await deps.contentSafetyService.check(parsed.reply, "inspiration", {
               executionSignal: execution.signal
             })
           );
@@ -1554,11 +1624,17 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           await execution.assertActive();
 
           const result = await deps.withTenantTransaction(ctx, async (tx) => {
+            if (frozen) await verify(tx, frozen.basis);
+            const proposal = frozen?.basis.action
+              ? ({ v: 1, kind: "writing", writingId: createUuidV7() } as const)
+              : null;
             const appended = await tx.conversations.appendDirectorMessageIfCurrent({
+              ...(frozen ? { workspaceContext: frozen.basis } : {}),
+              ...(proposal ? { proposal } : {}),
               projectId: command.projectId,
               conversationId: operation.conversation_id,
               directorMessageId: operation.director_message_id,
-              content: aggregatedContent,
+              content: parsed.reply,
               taskId: operation.task_id,
               anchorMessageId: anchor.id,
               anchorSequence: anchor.sequence
@@ -1594,6 +1670,22 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               );
             }
 
+            if (proposal && frozen?.basis.action) {
+              await tx.writings.enqueue({
+                id: proposal.writingId,
+                writerTaskId: createUuidV7(),
+                traceId: requestContext.traceId,
+                userId: ctx.userId,
+                tenantId: ctx.tenantId,
+                projectId: command.projectId,
+                chapterId: frozen.basis.workspace.chapterId,
+                conversationId: operation.conversation_id,
+                replyId: appended.message.id,
+                action: frozen.basis.action,
+                basis: frozen.basis,
+                plan: parsed.plan
+              });
+            }
             await appendMessageEvent(tx, ctx, requestContext, appended.message);
             await appendGatewayCompletion(
               tx,
@@ -1601,6 +1693,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               requestContext,
               command.projectId,
               operation.task_id,
+              taskKind,
               completionEvidence
             );
             await tx.eventStore.append({
@@ -1760,6 +1853,14 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
   };
 
   return {
+    getWriting(ctx, projectId, writingId) {
+      assertOpen();
+      return deps.withTenantTransaction(
+        ctx,
+        (tx) => readWriting(tx, ctx, { projectId, id: writingId }, deps, "snapshot"),
+        { readSnapshot: true }
+      );
+    },
     listMessages(ctx, projectId, query) {
       assertOpen();
       return deps.withTenantTransaction(ctx, async (tx) => {
@@ -1773,7 +1874,19 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
     },
     createMessage(ctx, requestContext, command, commandContext) {
       assertOpen();
-      return track(executeCreateMessage(ctx, requestContext, command, commandContext));
+      return track(
+        executeCreateMessage(ctx, requestContext, command, commandContext).then((outcome) => {
+          // 回复、引用和回执均已提交，主会话租约已经释放。通知失败只影响唤醒，后台按持久请求恢复。
+          if (!outcome.replayed && outcome.result.assistantMessage.proposal) {
+            try {
+              deps.onWritingQueued?.();
+            } catch (error) {
+              deps.onBackgroundError?.("director.writing.wake", error);
+            }
+          }
+          return outcome;
+        })
+      );
     },
     advanceStage(ctx, requestContext, command, commandContext) {
       assertOpen();

@@ -26,6 +26,10 @@ import type {
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateChapterReviewDecisionCommand } from "../domain/commands.ts";
+import type { LastDraftAdoption } from "../repositories/material-repository.ts";
+import type { CurrentChapterApproval } from "../repositories/chapter-version-repository.ts";
+import type { ChapterCatalog } from "../repositories/catalog-repository.ts";
+import { readChapterPlan, type SelectedRule } from "./chapter-plan.ts";
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import type { ReviewReportRecord } from "../domain/review-report.ts";
 import { DomainError } from "../errors.ts";
@@ -40,7 +44,6 @@ import {
   type ChapterConflictErrorCode
 } from "./chapter-conflict.ts";
 import {
-  buildChapterFilePath,
   callGitea,
   type ChapterPublishResult,
   requireOwningProject,
@@ -59,12 +62,20 @@ import {
 import { type ChapterWriteMethods, createChapterOp } from "./chapter-version-write.ts";
 import { publishChapter } from "./chapter-publish.ts";
 import { revertChapter } from "./chapter-revert.ts";
+import { canWriteLockedDraft } from "./draft-write-guard.ts";
 
 // re-export 结果类型：拆分前它们定义并导出在本文件，包根 `export * from "./services/chapter-service.ts"`
 // 据此把它们暴露给 apps/api 的 wire mapper。拆分后类型迁到子模块，此处 re-export 保公开面不变（不改 index.ts）。
 export type { ChapterPublishResult, ChapterVersionContent, ChapterVersionDiff, ChapterVersionListItem };
 export type { ChapterConflictErrorCode };
 export type { ChapterReviewDecisionResult, DraftDiscardResult };
+
+export interface ChapterWorkbench extends CurrentChapterApproval {
+  readonly lastAdoption?: LastDraftAdoption | null;
+  readonly draftEditable?: boolean;
+  readonly review: AutoReviewSummary | null;
+  readonly report: ReviewReportRecord | null;
+}
 
 export interface ChapterDetail {
   readonly chapter: ChapterRecord;
@@ -93,6 +104,21 @@ export type ChapterDraft = Readonly<
 // 继承 ChapterWriteMethods / ChapterVersionReadMethods 而非重抄签名 → 子模块工厂返回类型与本契约同源、不漂移。
 export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadMethods, DraftWriteMethods {
   // 读：不存在 / 软删 / 跨租户 → chapter.not_found；列章节先校验 project 属租户（跨租户 404 而非空列表）。
+  getWorkbench(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    includeAdoptions?: boolean,
+    includeDraftEligibility?: boolean
+  ): Promise<ChapterWorkbench>;
+  getCatalog(ctx: TenantContext, projectId: ProjectId): Promise<ChapterCatalog>;
+  getChapterPlan(
+    ctx: TenantContext,
+    chapterId: ChapterId
+  ): Promise<{
+    projectId: ProjectId;
+    chapterId: ChapterId;
+    rule: SelectedRule | null;
+  }>;
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
   getDraft(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDraft>;
   // API 详情读取：在同一 tenant transaction 返回章节与最近未删除审核报告。
@@ -152,6 +178,36 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
   // 版本读三方法由工厂返回后展开。
   const versionRead = createChapterVersionReadMethods(deps);
   const drafts = createDraftWriteMethods(deps);
+  async function getWorkbench(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    includeAdoptions = false,
+    includeDraftEligibility = false
+  ): Promise<ChapterWorkbench> {
+    return deps.withTenantTransaction(
+      ctx,
+      async (tx) => {
+        const current = await tx.chapterVersions.readCurrentApproval(chapterId);
+        if (!current) throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        const { chapter } = current;
+        const summary = await readAutoReviewSummary(ctx, tx, chapter);
+        const report =
+          chapter.currentVersionId === null || chapter.gitRef === null
+            ? null
+            : await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id, chapter.gitRef);
+        return {
+          ...current,
+          report,
+          review: summary ?? null,
+          ...(includeAdoptions && {
+            lastAdoption: await tx.materials.latestAdoption(chapter.projectId, chapter.id)
+          }),
+          ...(includeDraftEligibility && { draftEditable: await canWriteLockedDraft(tx, ctx, chapter) })
+        };
+      },
+      { readSnapshot: true }
+    );
+  }
   function getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord> {
     return deps.withTenantTransaction(ctx, async (tx) => {
       const chapter = await requireVisibleChapter(tx, chapterId);
@@ -197,6 +253,26 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       checkDraftReplay(ctx, command.chapterId, drafts.discardDraft(ctx, requestContext, command, opts)),
 
     getChapter,
+    getWorkbench,
+    getChapterPlan(ctx, chapterId) {
+      return deps.withTenantTransaction(
+        ctx,
+        async (tx) => {
+          const chapter = await requireVisibleChapter(tx, chapterId);
+          await requireOwningProject(tx, chapter.projectId, chapterId);
+          const rule = await readChapterPlan(tx, chapter);
+          return { projectId: chapter.projectId, chapterId: chapter.id, rule };
+        },
+        { readSnapshot: true }
+      );
+    },
+    getCatalog(ctx, projectId) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const catalog = await tx.catalog.read(projectId);
+        if (!catalog) throw new DomainError("project.not_found", { params: { project_id: projectId } });
+        return catalog;
+      });
+    },
     async getDraft(ctx, chapterId) {
       // 工作流可能在保存后继续前进。恢复仅读章节同一行的 L2 快照，不依赖可编辑状态、Git 或审核进度。
       const {
@@ -245,7 +321,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           latestReview,
           ...(autoReview === undefined ? {} : { autoReview }),
           gitRepoPath: project.gitRepoPath,
-          filePath: buildChapterFilePath(chapter.chapterNumber),
+          filePath: chapter.filePath,
           gitRef: chapter.gitRef
         };
       });

@@ -456,7 +456,7 @@ describe("#210 交接与停止", () => {
     }
   });
 
-  it("同页交还再取得的锁也必须重新读取，旧的本地凭据不可复用", async () => {
+  it("同页交还再取得的锁也必须刷新，旧的本地凭据不可复用", async () => {
     const lease = await take(f.store.lock);
     const start = resolveEditorStartup(startup(f.store.read(), d.absent));
     lease.release();

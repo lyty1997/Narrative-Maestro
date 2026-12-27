@@ -17,7 +17,7 @@ import { useVersion, useVersionDiff } from "./use-versions.ts";
 import { VersionIdentityError, type DiffRequest, type HistoryItem, type VersionRequest } from "./api.ts";
 import styles from "./versions.module.css";
 
-export const sources = { author: "作者发布", writer: "生成", revert: "回退" } satisfies Record<
+export const sources = { author: "作者保存", writer: "AI 起草", revert: "恢复旧版" } satisfies Record<
   HistoryItem["source"],
   string
 >;
@@ -39,7 +39,7 @@ export function Waiting({ name }: { readonly name: string }): React.ReactElement
       <AppState
         model={{
           kind: "loading",
-          title: `正在读取${name}`,
+          title: `正在加载${name}`,
           description: "正在核对版本信息。",
           skeletonRows: 2
         }}
@@ -57,7 +57,7 @@ export function ReadFailure({
     {
       kind: "action",
       id: "retry-versions",
-      label: "重新读取",
+      label: "刷新",
       intent: "primary",
       onSelect: () => {
         void retry().catch(() => undefined);
@@ -129,16 +129,25 @@ export function diffText(diff: Readonly<ChapterDiffResource>): string {
   );
 }
 
-function ExportDiff({ diff }: Readonly<{ diff: ChapterDiffResource }>): React.ReactElement {
+function ExportDiff({
+  diff,
+  reading
+}: Readonly<{ diff: ChapterDiffResource; reading: string | null }>): React.ReactElement {
   const [failed, setFailed] = React.useState(false);
-  const text = diffText(diff);
+  const raw = reading === null;
+  const text = raw ? diffText(diff) : (diff.diff_truncated ? partial + "\n" : "") + reading;
+  const name = raw ? `版本对比-${diff.base_sha}-至-${diff.head_sha}` : "正文变化";
+  const label = raw
+    ? diff.diff_truncated
+      ? "不完整的原始差异"
+      : "原始差异"
+    : diff.diff_truncated
+      ? "不完整差异"
+      : "差异";
   function save(): void {
     setFailed(false);
     try {
-      downloadText(
-        text,
-        `版本对比-${diff.base_sha}-至-${diff.head_sha}${diff.diff_truncated ? "-不完整" : ""}.txt`
-      );
+      downloadText(text, name + (diff.diff_truncated ? "-不完整" : "") + ".txt");
     } catch {
       setFailed(true);
     }
@@ -148,10 +157,10 @@ function ExportDiff({ diff }: Readonly<{ diff: ChapterDiffResource }>): React.Re
       <CopyText
         text={text}
         success={diff.diff_truncated ? "已复制不完整差异" : "已复制"}
-        label={diff.diff_truncated ? "复制不完整差异" : "复制差异"}
+        label={"复制" + label}
       />
       <button type="button" onClick={save}>
-        {diff.diff_truncated ? "导出不完整差异" : "导出差异"}
+        导出{label}
       </button>
       {failed ? <span role="alert">未能导出，请复制差异。</span> : null}
     </div>
@@ -179,6 +188,7 @@ export function VersionDiff({ input }: Readonly<{ input: DiffRequest }>): React.
   if (query.isPending) return <Waiting name="版本差异" />;
   if (query.isError) return <ReadFailure name="版本差异" error={query.error} retry={query.refetch} />;
   const diff = query.data;
+  const content = original ? diff.diff_unified : reading;
   function copySelection(event: React.ClipboardEvent<HTMLPreElement>): void {
     if (!diff.diff_truncated) return;
     // 原生复制只能读取这份差异内的选区，避免把相邻工作稿带入剪贴板。
@@ -209,23 +219,27 @@ export function VersionDiff({ input }: Readonly<{ input: DiffRequest }>): React.
       </details>
       {diff.diff_truncated ? (
         <p className={styles["warning"]} role="alert">
-          对比不完整。差异已截断，统计为服务端返回的总行数。
+          只显示了部分改动，行数按全部改动统计。
         </p>
       ) : null}
-      <pre tabIndex={0} onCopy={copySelection} className={styles["text"]}>
-        {original || reading === null ? diff.diff_unified : reading}
-      </pre>
-      {reading !== null ? (
-        <button
-          type="button"
-          onClick={() => {
-            showOriginal(!original);
-          }}
-        >
-          {original ? "返回正文变化" : "查看原始差异"}
-        </button>
+      {content === null ? (
+        <p role="status">暂时无法显示正文变化，请查看原始差异。</p>
+      ) : (
+        <pre tabIndex={0} onCopy={copySelection} className={styles["text"]}>
+          {content}
+        </pre>
+      )}
+      <button
+        type="button"
+        onClick={() => {
+          showOriginal(!original);
+        }}
+      >
+        {original ? (reading === null ? "收起原始差异" : "返回正文变化") : "查看原始差异"}
+      </button>
+      {content !== null ? (
+        <ExportDiff key={original ? "original" : "reading"} diff={diff} reading={original ? null : reading} />
       ) : null}
-      <ExportDiff diff={diff} />
     </section>
   );
 }

@@ -6,13 +6,14 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
+import { migrateFixture } from "./lib/test-migrations.ts";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import postgres from "postgres";
 import { z } from "zod";
+import { interactiveCli } from "./lib/cli-input-mode.mjs";
 import { processRows, signalGroup, waitForGroup } from "./lib/process-group.mjs";
 import { testWebAppParent } from "./lib/next-options.mjs";
 import {
@@ -247,10 +248,6 @@ async function cleanup(info: Target, item: Resources): Promise<void> {
 }
 
 async function initialize(info: Target, item: Resources, shouldStop: () => boolean): Promise<void> {
-  const [{ checkReviewUpgrade, isReviewUpgrade }, { backfillAutoReviewWorkset }] = await Promise.all([
-    import("../packages/core/migrations/review-upgrade-preflight.ts"),
-    import("../packages/core/migrations/auto-review-workset-backfill.ts")
-  ]);
   const sql = connect(testDatabaseUrl(info.url, item.database));
   const roles = testRoles(item.appRole, item.systemRole);
   const expected = {
@@ -260,30 +257,12 @@ async function initialize(info: Target, item: Resources, shouldStop: () => boole
     marker: item.marker
   };
   try {
-    await runTestMigration(sql, expected, async (tx) => {
-      await tx`CREATE SCHEMA IF NOT EXISTS nm_meta`;
-      await tx`CREATE TABLE IF NOT EXISTS nm_meta.schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
-    });
-    const directory = join(root, "packages/core/migrations");
-    const files = (await readdir(directory))
-      .filter((name) => /^\d{4}_.+\.sql$/u.test(name) && !name.endsWith(".down.sql"))
-      .sort();
-    if (!files.length) throw new Error("未找到数据库迁移文件");
-    for (const file of files) {
-      if (shouldStop()) throw new Error("数据库测试已中止");
-      const version = file.slice(0, -4);
-      const migration = mapMigrationRoles(await readFile(join(directory, file), "utf8"), roles);
-      await runTestMigration(sql, expected, async (tx) => {
-        if (isReviewUpgrade(version)) await checkReviewUpgrade(tx, version);
-        if (version === "0018_auto_review_workset") {
-          await tx`LOCK TABLE projects, event_store IN SHARE MODE`;
-          await tx`SELECT set_config('nm.review_workset_backfill', '1', true)`;
-        }
-        await tx.unsafe(migration).simple();
-        if (version === "0018_auto_review_workset") await backfillAutoReviewWorkset(tx);
-        await tx`INSERT INTO nm_meta.schema_migrations(version) VALUES (${version})`;
-      });
-    }
+    await migrateFixture(
+      join(root, "packages/core/migrations"),
+      (apply) => runTestMigration(sql, expected, apply),
+      (migration) => mapMigrationRoles(migration, roles),
+      shouldStop
+    );
   } finally {
     await sql.end({ timeout: 2 });
   }
@@ -406,6 +385,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
     )
       throw new Error("测试 worker 没有监督者分配的独立进程组");
     const runtime = args[0] === "--runtime";
+    const interactive = runtime && interactiveCli(args.slice(1));
     const migration = args[0] === "--migration";
     const version = args[1];
     if (
@@ -468,7 +448,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
       cwd: root,
       env,
       shell: false,
-      stdio: runtime ? ["ignore", "inherit", "inherit", "ipc"] : "inherit"
+      stdio: runtime ? [interactive ? "inherit" : "ignore", "inherit", "inherit", "ipc"] : "inherit"
     });
     if (runtime) {
       child.on("message", (message: unknown) => {
@@ -524,6 +504,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
 }
 
 async function controller(args: readonly string[]): Promise<void> {
+  const interactive = args[0] === "--runtime" && interactiveCli(args.slice(1));
   const originalParent = process.ppid;
   const info = await target(databaseUrls().admin);
   const item = resources(randomBytes(12).toString("hex"), await needsTestGitea(args));
@@ -532,7 +513,7 @@ async function controller(args: readonly string[]): Promise<void> {
     cwd: root,
     detached: true,
     shell: false,
-    stdio: ["ignore", "inherit", "inherit", "ipc"]
+    stdio: [interactive ? "inherit" : "ignore", "inherit", "inherit", "ipc"]
   });
   const pgid = child.pid;
   if (!pgid) throw new Error("数据库测试监督者启动失败");

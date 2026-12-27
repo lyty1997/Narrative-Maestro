@@ -43,7 +43,7 @@ describe("#214 原生历史与应用导航", () => {
     const app = await t.open();
     const route = renderHook(useAppRouter, { wrapper: wrapper(app.guard) });
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     change(message);
     act(() => {
       route.result.current[mode]("/取消");
@@ -68,8 +68,8 @@ describe("#214 原生历史与应用导航", () => {
     const hook = renderHook(useAppRouter, { wrapper: wrapper(app.guard) });
     await click(mode === "冲突" ? "继续编辑" : entry);
     if (mode === "冲突") await click("稍后处理");
-    else if (mode === "损坏") await screen.findByText(/无法识别本机副本/u);
-    else await click("查看源码");
+    else if (mode === "损坏") await screen.findByText(/读不到这台设备上的草稿/u);
+    else await click("显示格式标记");
     act(() => {
       hook.result.current.replace("/列表");
     });

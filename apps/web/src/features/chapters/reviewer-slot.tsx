@@ -87,7 +87,7 @@ function Comparison({
   }
   return (
     <section aria-label="审核对象" className={styles["context"]}>
-      <p>本次决定只针对正式版 A。工作稿 B 已保留，尚未发布。</p>
+      <p>这次只审核正式版，工作稿会保留。</p>
       {state.kind === "closed" ? (
         <button type="button" ref={show} onClick={open}>
           对比正式版与工作稿
@@ -99,13 +99,13 @@ function Comparison({
           </button>
           {state.kind === "comparing" ? (
             <LocalComparison
-              base={{ label: "正式版 A", markdown }}
-              head={{ label: "工作稿 B", markdown: state.markdown }}
+              base={{ label: "正式版", markdown }}
+              head={{ label: "工作稿", markdown: state.markdown }}
             />
           ) : state.kind === "failed" ? (
             <p role="alert">{state.message}</p>
           ) : (
-            <p role="status">正在读取工作稿…</p>
+            <p role="status">正在加载工作稿…</p>
           )}
         </>
       )}

@@ -14,7 +14,13 @@ import type { DbTransaction, SystemDb, TenantDb } from "../../db/transaction.ts"
 import { PgAuthRepository } from "./auth-repository.ts";
 import { PgAutoReviewScanRepository } from "./auto-review-scan-repository.ts";
 import { PgAutoReviewProjectionRepository } from "./auto-review-projection-repository.ts";
+import { PgWritingAttemptRepository } from "./writing-attempts.ts";
+import { PgWritingRepository } from "./writing-repository.ts";
+import { PgMaterialRepository } from "./material-repository.ts";
+import { PgCatalogRepository } from "./catalog-repository.ts";
 import { PgChapterRepository } from "./chapter-repository.ts";
+import { PgCliIdentityReader } from "./cli-pair.ts";
+import { PgCliRepository } from "./cli-repository.ts";
 import { PgChapterVersionRepository } from "./chapter-version-repository.ts";
 import { PgConversationRepository } from "./conversation-repository.ts";
 import { PgEventStoreRepository } from "./eventstore-repository.ts";
@@ -28,14 +34,19 @@ import { PgTenantMemberReader } from "./tenant-member-reader.ts";
 import { PgUsageRepository } from "./usage-repository.ts";
 import { PgVolumeRepository } from "./volume-repository.ts";
 
-export function buildTenantDb(tx: DbTransaction): TenantDb {
+export function buildTenantDb(tx: DbTransaction, materialClock?: () => Date): TenantDb {
   return {
+    cli: new PgCliRepository(tx),
     projects: new PgProjectRepository(tx),
     conversations: new PgConversationRepository(tx),
     volumes: new PgVolumeRepository(tx),
     rules: new PgRuleRepository(tx),
     outlines: new PgOutlineRepository(tx),
     chapters: new PgChapterRepository(tx),
+    catalog: new PgCatalogRepository(tx),
+    writings: new PgWritingRepository(tx),
+    writingAttempts: new PgWritingAttemptRepository(tx),
+    materials: new PgMaterialRepository(tx, materialClock),
     chapterVersions: new PgChapterVersionRepository(tx),
     reviewReports: new PgReviewReportRepository(tx),
     usage: new PgUsageRepository(tx),
@@ -52,6 +63,7 @@ export function buildSystemDb(tx: DbTransaction): SystemDb {
   return {
     tenants: new PgTenantRepository(tx),
     auth: new PgAuthRepository(tx),
+    cliIdentity: new PgCliIdentityReader(tx),
     autoReviewScan: new PgAutoReviewScanRepository(tx)
   };
 }

@@ -25,7 +25,7 @@ import {
   writerRule
 } from "./writer-fixture.ts";
 import { latest, revision, initial, historyReply, versionBody, difference } from "./versions.ts";
-import { writerFailure, writerJson } from "./writer-stream.ts";
+import { planReply, writerFailure, writerJson } from "./writer-stream.ts";
 
 export const api = "/api/v1/chapters/" + CHAPTER;
 export const route = { projectId: PROJECT, chapterId: CHAPTER };
@@ -91,7 +91,7 @@ export function revertServer() {
     versions: [latest, revision, initial] as ChapterVersionResource[]
   };
   const server = {
-    rule: (): Response | Promise<Response> => historyReply(state.rule ? [state.rule] : []),
+    rule: (): Response | Promise<Response> => planReply(state.rule),
     info: (): Response | Promise<Response> => writerJson(state.chapter),
     body: (): Response | Promise<Response> =>
       writerJson({
@@ -133,7 +133,7 @@ export function revertServer() {
       if (path === body) return server.body();
       if (path === draft) return server.draft();
       if (path === history) return server.history();
-      if (path.startsWith("/api/v1/projects/" + PROJECT + "/rules?")) return server.rule();
+      if (path === api + "/plan") return server.rule();
       if (path.startsWith(api + "/versions/")) {
         const version = state.versions.find((item) => path.endsWith("/" + item.sha));
         if (version) return server.version(version);

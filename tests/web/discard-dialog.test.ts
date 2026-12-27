@@ -14,7 +14,7 @@ import { DiscardDialog } from "../../apps/web/src/features/editor/discard-dialog
 import { useDiscard, type BoundDiscard } from "../../apps/web/src/features/editor/use-discard.ts";
 import { DraftConflictPanel } from "../../apps/web/src/features/editor/conflict-panel.tsx";
 import { LocalComparison } from "../../apps/web/src/features/versions/local-comparison.tsx";
-import { canRequestDiscard } from "../../apps/web/src/features/editor/discard.ts";
+import { canRequestDiscard, undoNotice } from "../../apps/web/src/features/editor/discard.ts";
 import { setupEditorDialogs } from "../helpers/editor-dialog.ts";
 import { DiscardFixture } from "../helpers/discard.ts";
 import { blocked, denied } from "../helpers/draft-sync.ts";
@@ -71,6 +71,7 @@ function Fixture({ editor }: { editor: DiscardFixture }) {
       : null,
     h(DraftConflictPanel, {
       sync,
+      notice: active.kind === "conflict" ? undoNotice(state, active.error) : undefined,
       compare: LocalComparison,
       onRequestDiscard: (conflict) => {
         if (active.kind === "conflict" && active.conflict === conflict) controller.request(active);
@@ -89,6 +90,25 @@ const confirm = "确认丢弃";
 const cancel = "取消丢弃";
 
 describe("#212 丢弃确认与服务端结果", () => {
+  it("撤销遇到正式版更新，明确提示未确认恢复并保留原稿对照", async () => {
+    await f.open(d.known);
+    render(ui());
+    act(() => {
+      bound?.controller.request(f.state, "undo");
+    });
+    expect(dialog()).toHaveTextContent("保留原来的正式版");
+    f.reply = () => {
+      f.changes = { revision: 8, git_ref: "b".repeat(40), content_markdown: "B" };
+      return Promise.reject(denied(409, "chapter.revision_conflict"));
+    };
+    click("确认撤销");
+    await tick();
+    expect(dialog()).toHaveAccessibleDescription(/章节版本已变，这次没有撤销采纳/u);
+    expect(screen.queryByText(/已撤销这次采纳/u)).toBeNull();
+    expect(f.draft).toEqual(d.known);
+    expect(f.commands).toHaveLength(1);
+  });
+
   it.each(["取消", "Escape"])("实际展示三份不同的原文，%s 还原焦点且无副作用", async (method) => {
     const sync = await f.open(d.known, pending);
     sync.change("未落盘的部分\r\n");
@@ -98,7 +118,7 @@ describe("#212 丢弃确认与服务端结果", () => {
     click("丢弃");
     expect(button(cancel)).toHaveFocus();
     expect(dialog()).toHaveTextContent("草稿第 4 版");
-    expect(dialog()).toHaveTextContent("不会先上传");
+    expect(dialog()).toHaveTextContent("本页的修改不会保存");
     expect(dialog()).not.toHaveTextContent(backup.content);
     expect(Array.from(dialog().querySelectorAll("pre"), (el) => el.textContent)).toEqual([
       "未落盘的部分\r\n",
@@ -120,9 +140,11 @@ describe("#212 丢弃确认与服务端结果", () => {
       await f.open(draft, null, { revision: 8, status: "APPROVED" });
       const raw = f.raw;
       render(ui());
-      click("丢弃云端草稿…");
+      click("丢弃已保存的草稿…");
       expect(dialog()).toHaveTextContent("确认丢弃草稿");
-      expect(dialog()).toHaveTextContent(draft === d.unknown ? "原始依据未知" : "正文未变，章节状态已更新");
+      expect(dialog()).toHaveTextContent(
+        draft === d.unknown ? "无法确定已保存的草稿是从哪一版开始写的" : "正文未变，章节状态已更新"
+      );
       expect(dialog()).toHaveTextContent(SHA);
       expect(dialog().querySelector("pre")?.textContent).toBe(draft.draft_content_temp || "（空内容）");
       expect(dialog()).not.toHaveTextContent(backup.content);
@@ -131,7 +153,7 @@ describe("#212 丢弃确认与服务端结果", () => {
       expect(f.raw).toBe(raw);
       const again = screen.queryByRole("button", { name: "查看草稿冲突" });
       if (again) fireEvent.click(again);
-      click("丢弃云端草稿…");
+      click("丢弃已保存的草稿…");
       const yes = button(confirm);
       fireEvent.click(yes);
       fireEvent.click(yes);
@@ -147,12 +169,12 @@ describe("#212 丢弃确认与服务端结果", () => {
     render(ui());
     click("丢弃");
     expect(dialog()).toHaveTextContent("（空内容）");
-    expect(dialog()).toHaveTextContent("云端当前没有草稿");
+    expect(dialog()).toHaveTextContent("当前没有草稿");
     expect(f.commands).toHaveLength(0);
     click(confirm);
     await tick();
     expect(f.reads).toBe(1);
-    expect(screen.getByRole("status")).toHaveTextContent("已确认云端无稿");
+    expect(screen.getByRole("status")).toHaveTextContent("作品中已没有草稿");
     expect(f.copies.working).toBeNull();
     expect(f.copies.backup).toEqual(backup);
   });
@@ -171,18 +193,18 @@ describe("#212 丢弃确认与服务端结果", () => {
     click(confirm);
     await tick();
     const warning = screen.getByRole("alert");
-    expect(warning).toHaveTextContent("丢弃结果未知");
+    expect(warning).toHaveTextContent("丢弃是否成功还不确定");
     expect(warning.querySelectorAll("dd")).toHaveLength(2);
     expect(button("丢弃")).toBeDisabled();
     expect(f.raw).toBe(before);
     click("继续核对丢弃结果");
     await tick();
     expect(f.commands[0]).toBe(f.commands[1]);
-    expect(screen.getByRole("alert")).toHaveTextContent("仍需重读");
+    expect(screen.getByRole("alert")).toHaveTextContent("还需确认");
     expect(f.raw).toBe(before);
     expect(screen.queryByRole("button", { name: "继续核对丢弃结果" })).toBeNull();
     f.read = () => Promise.resolve(f.snapshot());
-    click("重新读取草稿");
+    click("重新查看草稿");
     await tick();
     expect(f.commands).toHaveLength(2);
     expect(f.reads).toBe(2);
@@ -252,8 +274,8 @@ describe("#212 丢弃确认与服务端结果", () => {
 it("#212 二审 真正换版的旧稿仍展示不同引用，明确状态撤权后 Escape 必须移除旧稿", async () => {
   await f.open(d.known, null, { revision: 8, status: "APPROVED", git_ref: "b".repeat(40) });
   render(ui());
-  click("丢弃云端草稿…");
-  expect(dialog()).toHaveTextContent("云端草稿所依据的正式版已变化");
+  click("丢弃已保存的草稿…");
+  expect(dialog()).toHaveTextContent("写下这份草稿后，正式版有了变化");
   expect(dialog()).toHaveTextContent(SHA);
   expect(dialog()).toHaveTextContent("b".repeat(40));
   f.authorised = false;

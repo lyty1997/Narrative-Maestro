@@ -25,7 +25,7 @@ function Confirm({
   trigger: Element | null;
 }>): React.ReactNode {
   const { seen, policy, suggestion } = proposal;
-  const [subject, setSubject] = React.useState(proposal.subject);
+  const [subject, setSubject] = React.useState("");
   const [submit, setSubmit] = React.useState(proposal.initialSubmit);
   const note = React.useId(),
     explain = React.useId();
@@ -59,7 +59,7 @@ function Confirm({
     >
       <p>
         {proposal.edit.content === seen.published
-          ? "正文与当前正式版相同，保存时仍会同步这份原文。"
+          ? "正文与当前正式版相同，保存后会沿用原版本。"
           : "先同步这份工作稿，再保存为正式版。"}
       </p>
       <details className={styles["copy"]}>
@@ -73,7 +73,7 @@ function Confirm({
           <input
             value={subject}
             autoComplete="off"
-            placeholder={proposal.subject}
+            placeholder="留空使用默认备注"
             onChange={(e) => {
               setSubject(e.currentTarget.value);
             }}
@@ -88,9 +88,9 @@ function Confirm({
         </p>
       ) : null}
       <details className={styles["copy"]}>
-        <summary>查看保存依据</summary>
+        <summary>查看本次保存的版本</summary>
         <p className={styles["basis"]}>
-          {basisLabel(seen.baseline)} · 规则第 {policy.rule?.revision} 版
+          {basisLabel(seen.baseline)} · 本章安排第 {policy.rule?.revision} 版
         </p>
       </details>
       <label className={styles["choice"]}>
@@ -107,9 +107,7 @@ function Confirm({
       </label>
       <div id={explain} aria-live="polite">
         {policy.forced ? (
-          <p className={styles["warning"]}>
-            当前规则或创作意图与已有审核依据不一致，或缺少可核验的报告。必须重新提交审核。
-          </p>
+          <p className={styles["warning"]}>没有适用于当前安排和创作意图的审核报告，保存后会重新送审。</p>
         ) : suggestion.reason ? (
           <p className={styles["suggestion"]}>{suggestion.reason}，建议重审。</p>
         ) : null}
@@ -120,9 +118,7 @@ function Confirm({
         ) : submit ? (
           <p>审核完成后，请查看新报告再作决定。</p>
         ) : (
-          <p className={styles["warning"]}>
-            如果保存产生新版本，原报告将不能用于审核决定。勾选上方选项即可重新提交审核。
-          </p>
+          <p className={styles["warning"]}>保存为新版本后，旧报告只供查看。想审核新稿，请勾选上方选项。</p>
         )}
       </div>
     </EditorDialog>
@@ -140,13 +136,13 @@ function Failure({ error }: Readonly<{ error: unknown }>): React.ReactElement {
 export function PublishDialog({ controller, state, trigger }: Readonly<BoundPublish>): React.ReactNode {
   switch (state.kind) {
     case "preparing":
-      return <p role="status">正在核对本章规则…</p>;
+      return <p role="status">正在查看本章安排…</p>;
     case "confirming":
       return <Confirm controller={controller} proposal={state} trigger={trigger} />;
     case "flushing":
-      return <p role="status">正在备份本机工作稿、同步正文并核实规则…</p>;
+      return <p role="status">正在备份工作稿并同步正文…</p>;
     case "sending":
-      return <p role="status">正在提交保存版本请求…</p>;
+      return <p role="status">正在保存正式版…</p>;
     case "checking":
       return <p role="status">正在核对正式版、草稿与审核进度…</p>;
     case "succeeded":
@@ -165,12 +161,12 @@ export function PublishDialog({ controller, state, trigger }: Readonly<BoundPubl
         <div role="alert" className={styles["notice"]}>
           <p>
             {state.kind === "unknown"
-              ? "保存版本结果未知，继续核对只会使用原请求。"
+              ? "还不能确定正式版是否已保存。可以继续查看这次的保存结果。"
               : state.kind === "read_failed"
-                ? "已收到成功回执，仍需重读核实正式版和草稿。"
-                : "未完成保存版本，请核对当前正文和规则。"}
+                ? "保存已完成，还需确认正式版和草稿的最新内容。"
+                : "未能保存正式版，请查看当前正文和本章安排。"}
           </p>
-          <p>尚未替换本机发布备份。</p>
+          <p>本机的正式版备份没有更新。</p>
           <Failure error={state.error} />
           {state.kind === "failed" && state.readError !== undefined ? (
             <Failure error={state.readError} />
@@ -182,7 +178,7 @@ export function PublishDialog({ controller, state, trigger }: Readonly<BoundPubl
           ) : null}
           {state.kind === "read_failed" ? (
             <button type="button" onClick={() => void controller.recheck(state)}>
-              重新读取版本
+              刷新版本
             </button>
           ) : null}
         </div>
@@ -207,16 +203,16 @@ export function Published({
   return (
     <div role="status">
       <p>
-        已保存版本。{reused ? "已复用原版本。" : null}
+        已保存版本。{reused ? "正文没有变化，已沿用原版本。" : null}
         {submitted ? "已提交审核，请查看最新审核进度。" : null}
       </p>
       {backedUp ? (
-        <p>已更新本机发布备份，保留 7 天。</p>
+        <p>正式版已备份到本机，保留 7 天。</p>
       ) : (
         <p className={styles["warning"]}>
           {matched
-            ? "未能确认本机发布备份，请检查本机存储及工作稿。"
-            : "服务器已有后续修改，未替换本机备份。"}
+            ? "还不能确定这台设备是否备份了新版本，请查看工作稿。"
+            : "作品里已有更新的版本。本机仍保留上次的备份。"}
         </p>
       )}
     </div>

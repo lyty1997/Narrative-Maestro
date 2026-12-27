@@ -55,16 +55,16 @@ const FALLBACK_CONFLICT_MODEL: NormalizedConflictDialogModel = Object.freeze<Nor
   kind: "conflict",
   integrity: "fallback",
   title: "存在内容冲突",
-  description: "无法安全读取冲突详情。请刷新后重新查看；当前不会执行任何写操作。",
+  description: "暂时无法对比这两份内容。已暂停保存，请刷新后再试。",
   serverSnapshot: {
     kind: "unavailable",
-    label: "服务端版本",
-    description: "快照不可用"
+    label: "已保存的版本",
+    description: "暂时无法显示内容"
   },
   localSnapshot: {
     kind: "unavailable",
-    label: "本地版本",
-    description: "快照不可用"
+    label: "我的修改",
+    description: "暂时无法显示内容"
   },
   actions: []
 });
@@ -205,7 +205,7 @@ export function ConflictDialog({
         关闭
       </button>
       <div className={styles["dialogHeader"]}>
-        <p className={styles["eyebrow"]}>检测到版本冲突</p>
+        <p className={styles["eyebrow"]}>对比版本</p>
         <h2 className={styles["title"]} id={titleId}>
           {normalized.title}
         </h2>
@@ -220,7 +220,7 @@ export function ConflictDialog({
       {/* 仅给已核实且显式提供动作的调用方补充来源、选择和只读比较。 */}
       {normalized.integrity === "verified" && normalized.actions.length > 0 ? children : null}
       {normalized.actions.length === 0 ? (
-        <p className={styles["readOnlyNote"]}>当前为只读视图，未提供可执行动作。</p>
+        <p className={styles["readOnlyNote"]}>当前只能查看，无法修改。</p>
       ) : (
         <AppStateActions actions={normalized.actions} />
       )}

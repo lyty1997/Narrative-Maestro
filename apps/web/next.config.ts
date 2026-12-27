@@ -48,12 +48,13 @@ export default function createNextConfig(phase: string): NextConfig {
   return {
     ...runtimeConfig,
     rewrites() {
-      return Promise.resolve([
-        {
-          source: "/api/:path*",
-          destination: `${proxyTarget}/api/:path*`
-        }
-      ]);
+      // 仅代理网页契约。/api/cli/v1 的上游即使只监听回环，也不能借 Next 转发。
+      return Promise.resolve(
+        ["/api/auth/:path*", "/api/v1/:path*"].map((source) => ({
+          source,
+          destination: `${proxyTarget}${source}`
+        }))
+      );
     }
   };
 }

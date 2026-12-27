@@ -10,6 +10,7 @@
  * Hono bodyLimit 同时覆盖可信 Content-Length 快拒与未知长度/chunked 增量计数；onError 只抛 AppError，
  * 由全局错误处理器生成统一 JSON 封套，避免纯文本 413 或误落 system.unknown。
  */
+import { DRAFT_REQUEST_BYTES } from "@narrative-maestro/shared";
 import type { MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 
@@ -20,7 +21,7 @@ export const JSON_BODY_LIMIT_BYTES = {
   compact: 32 * 1024,
   project: 64 * 1024,
   longConfig: 256 * 1024,
-  draft: 4 * 1024 * 1024
+  draft: DRAFT_REQUEST_BYTES
 } as const;
 
 export type JsonBodyLimitTier = keyof typeof JSON_BODY_LIMIT_BYTES;
@@ -40,6 +41,8 @@ function normalizedPath(path: string): string {
 export function selectJsonBodyLimitTier(method: string, rawPath: string): JsonBodyLimitTier {
   const verb = method.toUpperCase();
   const path = normalizedPath(rawPath);
+  if (verb === "POST" && (path === "/api/cli/v1/contributions" || path === "/api/cli/v1/session"))
+    return "draft";
   if (verb === "PATCH" && DRAFT_RE.test(path)) return "draft";
   if (
     (verb === "POST" && (RULE_CREATE_RE.test(path) || OUTLINE_CREATE_RE.test(path))) ||

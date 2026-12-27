@@ -11,12 +11,16 @@ import styles from "./editor.module.css";
 
 export function DraftBanner({
   updated,
+  readOnly = false,
   children
-}: React.PropsWithChildren<{ readonly updated: string | null }>): React.ReactElement {
+}: React.PropsWithChildren<{
+  readonly updated: string | null;
+  readonly readOnly?: boolean;
+}>): React.ReactElement {
   return (
     <div className={styles["draft"]}>
       <p>
-        <strong>有未发布的云端草稿</strong>
+        <strong>{readOnly ? "这章有已保存的草稿" : "这章有草稿，可以继续写"}</strong>
         {updated ? (
           <span>
             {" "}
@@ -31,8 +35,9 @@ export function DraftBanner({
 
 export function LocalPrivacy(): React.ReactElement {
   return (
-    <p className={styles["hint"]}>
-      本机副本是明文，仅在应用内按账号隔离。能访问此设备存储的人也可能读取正文。
-    </p>
+    <details className={styles["hint"]}>
+      <summary>本机备份说明</summary>
+      <p>备份保存在这台设备的浏览器里。工作台按账号分开显示，设备上的备份未加密。</p>
+    </details>
   );
 }

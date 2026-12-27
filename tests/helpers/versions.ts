@@ -58,7 +58,7 @@ export function difference(base = BASE, head = SHA, truncated = false): ChapterD
     chapter_id: CHAPTER,
     base_sha: base,
     head_sha: head,
-    diff_unified: "--- " + base + "\n+++ " + head + "\n-灯\n+舟\n",
+    diff_unified: "--- " + base + "\n+++ " + head + "\n@@ -1,1 +1,1 @@\n-灯\n+舟\n",
     stats: { added_lines: 31, removed_lines: 17 },
     diff_truncated: truncated
   };

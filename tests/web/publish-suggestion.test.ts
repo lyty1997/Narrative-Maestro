@@ -62,6 +62,8 @@ describe("#213 原始版本备注", () => {
     const prefix = publishMessage("USER_REVIEW", "a", submit).slice(0, -1);
     const text = "𠮷".repeat(160 - prefix.length);
     expect(publishMessage("USER_REVIEW", text, submit)).toBe(prefix + text);
-    expect(() => publishMessage("USER_REVIEW", text + "𠮷", submit)).toThrow("160");
+    expect(() => publishMessage("USER_REVIEW", text + "𠮷", submit)).toThrow(
+      `最多可写 ${160 - prefix.length} 个字符`
+    );
   });
 });

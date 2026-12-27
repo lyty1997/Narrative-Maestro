@@ -85,54 +85,57 @@ try {
     return (await response.json()).data;
   };
   assert.equal((await readTree()).nodes.length, 0, "浏览器验收只允许对空的隔离测试项目执行写入");
-  await page.getByRole("button", { name: "创建首个节点" }).click();
-  let create = page.getByRole("form", { name: "创建大纲节点" });
+  await page.getByRole("button", { name: "写第一段大纲" }).click();
+  let create = page.getByRole("form", { name: "创建大纲段落" });
   await create.getByLabel("标题").fill("E2E 根");
   const firstResponse = page.waitForResponse(
     (r) => r.request().method() === "POST" && r.url().endsWith("/outlines")
   );
-  await create.getByRole("button", { name: "创建节点", exact: true }).click();
+  await create.getByRole("button", { name: "添加段落", exact: true }).click();
   const first = await firstResponse;
   assert.equal(first.status(), 201, await first.text());
   const root = (await first.json()).data;
   assert.equal(root.title, "E2E 根");
-  await page.getByRole("region", { name: "当前节点" }).getByRole("heading", { name: "E2E 根" }).waitFor();
+  await page.getByRole("region", { name: "当前段落" }).getByRole("heading", { name: "E2E 根" }).waitFor();
   await page.getByRole("button", { name: "继续新建" }).click();
   await create.getByLabel("标题").fill("E2E 子");
-  assert.equal(await create.getByLabel("父节点").inputValue(), root.id);
+  assert.equal(await create.getByLabel("上级段落").inputValue(), root.id);
   const secondResponse = page.waitForResponse(
     (r) => r.request().method() === "POST" && r.url().endsWith("/outlines")
   );
-  await create.getByRole("button", { name: "创建节点", exact: true }).click();
+  await create.getByRole("button", { name: "添加段落", exact: true }).click();
   const second = await secondResponse;
   assert.equal(second.status(), 201, await second.text());
   const child = (await second.json()).data;
   assert.equal(child.parent_id, root.id);
-  await page.getByRole("region", { name: "当前节点" }).getByRole("heading", { name: "E2E 子" }).waitFor();
+  await page.getByRole("region", { name: "当前段落" }).getByRole("heading", { name: "E2E 子" }).waitFor();
   await page.getByRole("button", { name: "收起", exact: true }).click();
-  let form = page.getByRole("form", { name: "编辑大纲节点" });
+  let form = page.getByRole("form", { name: "编辑大纲段落" });
   await form.getByLabel("标题").fill("E2E 子已编辑");
   await form.getByLabel("正文").fill("正文真实往返");
-  assert.equal(await form.getByLabel("Metadata JSON").isVisible(), false);
+  assert.equal(await form.getByLabel("排列顺序").isVisible(), false);
   await form.getByText("更多设置（可选）").click();
-  await form.getByLabel("数字排序").fill("7");
-  await form.getByLabel("Metadata JSON").fill('{"mood":"紧张"}');
+  await form.getByLabel("排列顺序").fill("7");
+  assert.doesNotMatch(await form.innerText(), /JSON|Metadata|node_type/iu);
   const editResponse = page.waitForResponse(
     (r) => r.request().method() === "PATCH" && r.url().endsWith("/" + child.id)
   );
   await form.getByRole("button", { name: "保存", exact: true }).click();
   const edited = await editResponse;
   assert.equal(edited.status(), 200, await edited.text());
-  assert.deepEqual((await edited.json()).data.metadata, { mood: "紧张" });
+  assert.equal(Object.hasOwn(edited.request().postDataJSON(), "metadata"), false);
+  const saved = (await edited.json()).data;
+  assert.equal(saved.order_index, 7);
+  assert.deepEqual(saved.metadata, child.metadata);
   await page
-    .getByRole("region", { name: "当前节点" })
+    .getByRole("region", { name: "当前段落" })
     .getByRole("heading", { name: "E2E 子已编辑" })
     .waitFor();
   const secondTab = await ctx.newPage();
   watch(secondTab);
   await secondTab.goto(base + path);
   await secondTab.getByRole("button", { name: "E2E 子已编辑" }).click();
-  let form2 = secondTab.getByRole("form", { name: "编辑大纲节点" });
+  let form2 = secondTab.getByRole("form", { name: "编辑大纲段落" });
   await form2.getByLabel("标题").fill("E2E 本地冲突值");
   await form.getByLabel("标题").fill("E2E 服务端版本");
   const advancePromise = page.waitForResponse(
@@ -142,7 +145,7 @@ try {
   const advanced = await advancePromise;
   assert.equal(advanced.status(), 200, await advanced.text());
   await page
-    .getByRole("region", { name: "当前节点" })
+    .getByRole("region", { name: "当前段落" })
     .getByRole("heading", { name: "E2E 服务端版本" })
     .waitFor();
   const beforeStalePatch = writes.length;
@@ -152,17 +155,17 @@ try {
   await form2.getByRole("button", { name: "保存", exact: true }).click();
   const patchConflict = await stalePatch;
   assert.equal(patchConflict.status(), 409, await patchConflict.text());
-  let dialog = secondTab.getByRole("dialog", { name: "大纲节点已发生版本冲突" });
+  let dialog = secondTab.getByRole("dialog", { name: "这段大纲有两个版本" });
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /E2E 本地冲突值/);
   assert.match(await dialog.innerText(), /E2E 服务端版本/);
   assert.equal(writes.length, beforeStalePatch + 1, "PATCH 冲突后不得自动重写");
   assert.equal((await readTree()).nodes[0].children[0].title, "E2E 服务端版本");
   assert.equal(writes.length, beforeStalePatch + 1, "读取冲突结果期间不得自动重写");
-  await dialog.getByRole("button", { name: "加载服务端版本" }).click();
+  await dialog.getByRole("button", { name: "打开最新版本" }).click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await form2.getByLabel("标题").inputValue(), "E2E 服务端版本");
-  assert.equal(writes.length, beforeStalePatch + 1, "加载服务端版本不得发写请求");
+  assert.equal(writes.length, beforeStalePatch + 1, "打开最新版本不得发写请求");
   await form2.getByLabel("标题").fill("E2E 手工重做");
   const redoPromise = secondTab.waitForResponse(
     (r) => r.request().method() === "PATCH" && r.url().endsWith("/" + child.id)
@@ -171,18 +174,18 @@ try {
   const redo = await redoPromise;
   assert.equal(redo.status(), 200, await redo.text());
   await secondTab
-    .getByRole("region", { name: "当前节点" })
+    .getByRole("region", { name: "当前段落" })
     .getByRole("heading", { name: "E2E 手工重做" })
     .waitFor();
   const beforeStaleDelete = writes.length;
   const staleDelete = page.waitForResponse(
     (r) => r.request().method() === "POST" && r.url().endsWith("/" + child.id + "/delete")
   );
-  await page.getByRole("button", { name: "删除节点", exact: true }).click();
+  await page.getByRole("button", { name: "删除段落", exact: true }).click();
   await page.getByRole("button", { name: "确认删除", exact: true }).click();
   const deleteConflict = await staleDelete;
   assert.equal(deleteConflict.status(), 409, await deleteConflict.text());
-  dialog = page.getByRole("dialog", { name: "大纲节点已发生版本冲突" });
+  dialog = page.getByRole("dialog", { name: "这段大纲有两个版本" });
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /E2E 服务端版本/);
   assert.match(await dialog.innerText(), /E2E 手工重做/);
@@ -191,10 +194,10 @@ try {
   assert.equal(writes.length, beforeStaleDelete + 1, "读取删除冲突结果期间不得自动重写");
   const failedDelete = writes.at(-1);
   assert.ok(failedDelete?.body, "缺少删除冲突请求");
-  await dialog.getByRole("button", { name: "加载服务端版本" }).click();
+  await dialog.getByRole("button", { name: "打开最新版本" }).click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(writes.length, beforeStaleDelete + 1, "加载删除冲突不得写入");
-  await page.getByRole("button", { name: "删除节点", exact: true }).click();
+  await page.getByRole("button", { name: "删除段落", exact: true }).click();
   const deletedPromise = page.waitForResponse(
     (r) => r.request().method() === "POST" && r.url().endsWith("/" + child.id + "/delete")
   );
@@ -205,8 +208,8 @@ try {
   assert.ok(confirmedDelete?.body, "缺少确认后的删除请求");
   assert.notEqual(confirmedDelete.key, failedDelete.key);
   assert.notEqual(confirmedDelete.body.revision, failedDelete.body.revision);
-  await page.getByRole("heading", { name: "选择一个节点" }).waitFor();
-  assert.equal(await page.getByRole("form", { name: "编辑大纲节点" }).count(), 0);
+  await page.getByRole("heading", { name: "选择一段大纲" }).waitFor();
+  assert.equal(await page.getByRole("form", { name: "编辑大纲段落" }).count(), 0);
   const tree = await readTree();
   assert.equal(tree.nodes.length, 1);
   assert.equal(tree.nodes[0].id, root.id);
@@ -224,7 +227,7 @@ try {
   await mobile.goto(base + path);
   await mobile.getByRole("heading", { name: "大纲规划" }).waitFor();
   await mobile.getByRole("button", { name: "E2E 根" }).click();
-  const title = mobile.getByRole("form", { name: "编辑大纲节点" }).getByLabel("标题");
+  const title = mobile.getByRole("form", { name: "编辑大纲段落" }).getByLabel("标题");
   await title.waitFor();
   assert.ok(
     await title.evaluate((node) => {
@@ -242,7 +245,7 @@ try {
   await mobile.screenshot({ path: join(artifacts, "mobile.png"), fullPage: true });
   // 成功路径把唯一剩余的根节点也删掉，使隔离 fixture 可重跑；失败时保留现场供诊断。
   await page.getByRole("button", { name: "E2E 根" }).click();
-  await page.getByRole("button", { name: "删除节点", exact: true }).click();
+  await page.getByRole("button", { name: "删除段落", exact: true }).click();
   const rootDeletePromise = page.waitForResponse(
     (r) => r.request().method() === "POST" && r.url().endsWith("/" + root.id + "/delete")
   );

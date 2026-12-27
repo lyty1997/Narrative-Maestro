@@ -75,7 +75,7 @@ function ProjectCard({
   return (
     <li className={styles["projectItem"]}>
       <a
-        aria-label={`进入项目：${project.title}`}
+        aria-label={`打开作品：${project.title}`}
         className={styles["projectLink"]}
         href={projectInspirationPath(project.id)}
       >
@@ -113,8 +113,8 @@ function ProjectListRegion({
       <AppState
         model={{
           kind: "loading",
-          title: "正在读取项目",
-          description: "正在从当前工作区加载权威项目列表。",
+          title: "正在加载作品",
+          description: "正在查找你的作品。",
           skeletonRows: 3
         }}
       />
@@ -126,7 +126,7 @@ function ProjectListRegion({
       <AppState
         model={{
           kind: "error",
-          title: "项目列表加载失败",
+          title: "作品列表加载失败",
           error: list.error,
           actions: [
             {
@@ -150,7 +150,7 @@ function ProjectListRegion({
         model={{
           kind: "empty",
           title: "从第一个故事开始",
-          description: "当前工作区还没有项目。填写创建表单，建立你的第一部作品。",
+          description: "给故事起个名字，开始写第一本书。",
           actions: [
             {
               kind: "action",
@@ -168,7 +168,7 @@ function ProjectListRegion({
   const continuationFailed = list.isFetchNextPageError || list.isError;
   return (
     <>
-      <ul className={styles["projectList"]} aria-label="项目列表">
+      <ul className={styles["projectList"]} aria-label="作品列表">
         {list.projects.map((project) => (
           <ProjectCard key={project.id} project={project} timeZone={timeZone} />
         ))}
@@ -179,7 +179,7 @@ function ProjectListRegion({
           <AppState
             model={{
               kind: "error",
-              title: list.isFetchNextPageError ? "更多项目加载失败" : "项目列表刷新失败",
+              title: list.isFetchNextPageError ? "未能加载更多作品" : "作品列表刷新失败",
               error: list.error,
               actions: [
                 {
@@ -209,7 +209,7 @@ function ProjectListRegion({
           {list.isFetchingNextPage ? "正在加载…" : "加载更多"}
         </button>
       ) : (
-        <p className={styles["listEnd"]}>已显示当前工作区的全部项目</p>
+        <p className={styles["listEnd"]}>已显示全部作品</p>
       )}
     </>
   );
@@ -237,8 +237,8 @@ export function ProjectsHubView({
       <header className={styles["header"]}>
         <div>
           <p className={styles["brand"]}>Narrative Maestro</p>
-          <h1 className={styles["pageTitle"]}>创作项目</h1>
-          <p className={styles["pageLead"]}>从一个清晰的起点，逐步完成灵感、大纲与正文。</p>
+          <h1 className={styles["pageTitle"]}>作品</h1>
+          <p className={styles["pageLead"]}>打开作品继续写，或开始一个新故事。</p>
         </div>
         {accountAction === undefined ? null : <div className={styles["accountAction"]}>{accountAction}</div>}
       </header>
@@ -246,15 +246,12 @@ export function ProjectsHubView({
       <div className={styles["hubGrid"]}>
         <section className={styles["listPanel"]} aria-labelledby="project-list-title">
           <div className={styles["panelHeader"]}>
-            <div>
-              <p className={styles["panelEyebrow"]}>Workspace</p>
-              <h2 className={styles["panelTitle"]} id="project-list-title">
-                你的项目
-              </h2>
-            </div>
+            <h2 className={styles["panelTitle"]} id="project-list-title">
+              你的作品
+            </h2>
             {list.isPending ? null : (
               <span className={styles["projectCount"]} aria-live="polite">
-                {list.isRefetching ? "正在同步" : `已加载 ${list.projects.length} 个`}
+                {list.isRefetching ? "正在同步" : `已显示 ${list.projects.length} 本`}
               </span>
             )}
           </div>
@@ -269,11 +266,10 @@ export function ProjectsHubView({
           ref={createPanelRef}
           tabIndex={-1}
         >
-          <p className={styles["panelEyebrow"]}>New story</p>
           <h2 className={styles["panelTitle"]} id="project-create-title">
-            创建新项目
+            新建作品
           </h2>
-          <p className={styles["createLead"]}>选择故事起点与协作方式。项目建立后会直接进入灵感构思。</p>
+          <p className={styles["createLead"]}>先起个书名，再选择题材和引导方式。</p>
           <CreateProjectForm controller={createController} />
         </section>
       </div>

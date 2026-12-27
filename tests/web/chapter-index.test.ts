@@ -249,7 +249,7 @@ describe("Chapter Index", () => {
       await screen.findByRole("link", { name: /进入第 1 章/u });
       const form = fillForm();
       if (source !== "规则选择") fireEvent.click(form.getByRole("button", { name: "创建章节" }));
-      expect(await screen.findByText("找不到该项目")).toBeVisible();
+      expect(await screen.findByText("找不到这本书")).toBeVisible();
       expect(screen.queryByRole("link", { name: /进入第 1 章/u })).not.toBeInTheDocument();
       expect(screen.queryByRole("form", { name: "创建章节" })).not.toBeInTheDocument();
       expect(screen.queryByText(/仍可不选规则创建/u)).not.toBeInTheDocument();
@@ -276,7 +276,7 @@ describe("Chapter Index", () => {
     const { client, view } = mount();
     await screen.findByRole("link", { name: /进入第 1 章/u });
     fillForm();
-    await screen.findByText("找不到该项目");
+    await screen.findByText("找不到这本书");
     view.unmount();
     mount(PROJECT, client);
     try {
@@ -285,7 +285,7 @@ describe("Chapter Index", () => {
     } finally {
       held.resolve(failure("project.not_found", 404));
     }
-    expect(await screen.findByText("找不到该项目")).toBeVisible();
+    expect(await screen.findByText("找不到这本书")).toBeVisible();
   });
 
   it.each(["创建", "规则选择", "成功后刷新"])(
@@ -307,7 +307,7 @@ describe("Chapter Index", () => {
       await screen.findByRole("link", { name: /进入第 1 章/u });
       const form = fillForm();
       if (source !== "规则选择") fireEvent.click(form.getByRole("button", { name: "创建章节" }));
-      await screen.findByText("找不到该项目");
+      await screen.findByText("找不到这本书");
       view.unmount();
       recovered = true;
       mount(PROJECT, client);
@@ -337,7 +337,7 @@ describe("Chapter Index", () => {
     });
     expect(client.getQueryState(queryKey)?.error).toMatchObject({ httpStatus: 503 });
     expect(screen.queryByRole("form")).not.toBeInTheDocument();
-    expect(screen.getByText("找不到该项目")).toBeVisible();
+    expect(screen.getByText("找不到这本书")).toBeVisible();
     act(() => {
       client.setQueryData(queryKey, cached);
     });
@@ -348,7 +348,7 @@ describe("Chapter Index", () => {
   });
 
   it.each(["留在原页", "重新进入"] as const)(
-    "规则 404 后%s，更新的章节列表确认项目恢复，原章号可以重新读取",
+    "规则 404 后%s，更新的章节列表确认项目恢复，原章号可以刷新",
     async (mode) => {
       const api = backend([chapter(1)]);
       let ruleReads = 0;
@@ -360,7 +360,7 @@ describe("Chapter Index", () => {
       const { client, view } = mount();
       await screen.findByRole("link", { name: /进入第 1 章/u });
       fillForm();
-      await screen.findByText("找不到该项目");
+      await screen.findByText("找不到这本书");
       if (mode === "留在原页") {
         await act(() => client.refetchQueries({ queryKey: qk.chapters(PROJECT) }));
       } else {
@@ -369,9 +369,9 @@ describe("Chapter Index", () => {
       }
       await screen.findByRole("link", { name: /进入第 1 章/u });
       fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
-      expect(await screen.findByText("本章暂无规则。")).toBeVisible();
+      expect(await screen.findByText("这一章还没有安排。")).toBeVisible();
       expect(ruleReads).toBe(2);
-      expect(screen.queryByText("找不到该项目")).not.toBeInTheDocument();
+      expect(screen.queryByText("找不到这本书")).not.toBeInTheDocument();
       expect(screen.getByRole("form", { name: "创建章节" })).toBeVisible();
     }
   );
@@ -390,7 +390,7 @@ describe("Chapter Index", () => {
       const { client } = mount();
       await screen.findByRole("link", { name: /进入第 1 章/u });
       fireEvent.click(fillForm().getByRole("button", { name: "创建章节" }));
-      await screen.findByText("找不到该项目");
+      await screen.findByText("找不到这本书");
       recovered = true;
       await act(() => client.refetchQueries({ queryKey: qk.chapters(PROJECT) }));
       expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
@@ -414,7 +414,7 @@ describe("Chapter Index", () => {
     const request = client.refetchQueries({ queryKey });
     try {
       fillForm();
-      await screen.findByText("找不到该项目");
+      await screen.findByText("找不到这本书");
     } finally {
       await act(async () => {
         block = false;
@@ -426,7 +426,7 @@ describe("Chapter Index", () => {
     await act(() => client.refetchQueries({ queryKey }));
     expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
     fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
-    expect(await screen.findByText("找不到该项目")).toBeVisible();
+    expect(await screen.findByText("找不到这本书")).toBeVisible();
   });
 
   it("已失效的并行规则读取在列表恢复后才返回项目 404，不能再次关闭创建", async () => {
@@ -454,7 +454,7 @@ describe("Chapter Index", () => {
       await started.promise;
       missing = true;
       await act(refresh);
-      expect(await screen.findByText("找不到该项目")).toBeVisible();
+      expect(await screen.findByText("找不到这本书")).toBeVisible();
       missing = false;
       await act(refresh);
       expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
@@ -464,7 +464,7 @@ describe("Chapter Index", () => {
         await expect(rules).rejects.toThrow();
       });
     }
-    expect(screen.queryByText("找不到该项目")).not.toBeInTheDocument();
+    expect(screen.queryByText("找不到这本书")).not.toBeInTheDocument();
     expect(screen.getByRole("form", { name: "创建章节" })).toBeVisible();
   });
 
@@ -479,8 +479,8 @@ describe("Chapter Index", () => {
     await screen.findByText("从第一章开始");
     const form = fillForm();
     const error = await form.findByRole("alert");
-    expect(error).toHaveTextContent("依赖服务暂时不可用，请稍后再试。");
-    expect(error).toHaveTextContent("仍可不选规则创建");
+    expect(error).toHaveTextContent("服务暂时不可用，请稍后再试。");
+    expect(error).toHaveTextContent("你也可以先创建章节");
     expect(error).toHaveTextContent("018f0000…0b05");
     expect(error).toHaveTextContent("018f0000…0b06");
     expect(error).not.toHaveTextContent(REQUEST);
@@ -506,7 +506,7 @@ describe("Chapter Index", () => {
     });
     await screen.findByText("章节加载失败");
     fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
-    expect(await screen.findByText("找不到该项目")).toBeVisible();
+    expect(await screen.findByText("找不到这本书")).toBeVisible();
     expect(screen.queryByRole("form")).not.toBeInTheDocument();
   });
 
@@ -546,7 +546,7 @@ describe("Chapter Index", () => {
         });
         expect(api.writes).toHaveLength(0);
         expect(controller.getSnapshot().kind).toBe("editing");
-        expect(await screen.findByText("找不到该项目")).toBeVisible();
+        expect(await screen.findByText("找不到这本书")).toBeVisible();
         expect(push).not.toHaveBeenCalled();
       } finally {
         csrf.resolve(success({ csrf_token: "late" }));
@@ -574,7 +574,7 @@ describe("Chapter Index", () => {
     });
     rules.resolve(failure("project.not_found", 404));
     try {
-      expect(await screen.findByText("找不到该项目")).toBeVisible();
+      expect(await screen.findByText("找不到这本书")).toBeVisible();
     } finally {
       await act(async () => {
         csrf.resolve(success({ csrf_token: "late" }));
@@ -604,7 +604,7 @@ describe("Chapter Index", () => {
       expect(error).not.toHaveTextContent(TRACE);
       expect(await screen.findByRole("link", { name: /进入第 1 章/u })).toBeVisible();
       expect(form.getByLabelText("章节号")).toBeEnabled();
-      expect(form.queryByText("继续确认")).not.toBeInTheDocument();
+      expect(form.queryByText("查看创建结果")).not.toBeInTheDocument();
     }
   );
 
@@ -612,7 +612,7 @@ describe("Chapter Index", () => {
     const held = deferred<Response>();
     vi.stubGlobal("fetch", () => held.promise);
     mount();
-    expect(screen.getByText("正在读取章节")).toBeVisible();
+    expect(screen.getByText("正在加载章节")).toBeVisible();
     expect(screen.queryByText("从第一章开始")).not.toBeInTheDocument();
     await act(async () => {
       held.resolve(success([], { cursor: null, next_cursor: null, limit: 50, has_more: false }));
@@ -651,7 +651,7 @@ describe("Chapter Index", () => {
     expect(first).toHaveTextContent("生成草稿");
     expect(first).toHaveTextContent("生成已暂停");
     expect(first).toHaveTextContent("已有版本");
-    expect(first).toHaveTextContent("有未发布草稿");
+    expect(first).toHaveTextContent("有工作稿");
     expect(first).toHaveTextContent("2026-08-02");
     expect(screen.getAllByRole("listitem")).toHaveLength(50);
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
@@ -682,7 +682,7 @@ describe("Chapter Index", () => {
 
   it.each([
     ["auth.session_expired", 401, "登录状态已失效"],
-    ["project.not_found", 404, "找不到该项目"]
+    ["project.not_found", 404, "找不到这本书"]
   ] as const)("后续页收到 %s 时隐藏旧行和创建表单", async (code, status, title) => {
     const api = backend(Array.from({ length: 51 }, (_, i) => chapter(i + 1)));
     vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
@@ -743,10 +743,10 @@ describe("Chapter Index", () => {
     await screen.findByText("从第一章开始");
     const form = fillForm();
     fireEvent.click(form.getByRole("button", { name: "创建章节" }));
-    expect(await form.findByText(/尚未确认创建结果/u)).toBeVisible();
+    expect(await form.findByText(/可能已经创建成功/u)).toBeVisible();
     expect(push).not.toHaveBeenCalled();
     expect(screen.queryByRole("link", { name: /新章节/u })).not.toBeInTheDocument();
-    fireEvent.click(form.getByRole("button", { name: "继续确认" }));
+    fireEvent.click(form.getByRole("button", { name: "查看创建结果" }));
     await waitFor(() => {
       expect(push).toHaveBeenCalledWith(`/projects/${PROJECT}/chapters/${CREATED}`);
     });
@@ -821,7 +821,7 @@ describe("Chapter Index", () => {
 
   it.each([
     ["auth.session_expired", 401, "登录状态已失效"],
-    ["project.not_found", 404, "找不到该项目"],
+    ["project.not_found", 404, "找不到这本书"],
     ["system.dependency_unavailable", 503, "章节加载失败"]
   ] as const)("列表读取 %s 时展示正确状态", async (code, status, title) => {
     vi.stubGlobal("fetch", () => Promise.resolve(failure(code, status)));

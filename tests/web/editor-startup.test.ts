@@ -32,6 +32,15 @@ function outcome(value: StartupInput): unknown {
 }
 
 describe("#209 恢复矩阵", () => {
+  it.each([d.absent, d.known])("暂停状态不能证明直写已安全结束，不能开空稿或接续已有稿 %#", (draft) => {
+    const read = startup(localRead(), draft, {
+      status: "DRAFTING",
+      draft_substate: "paused",
+      git_ref: draft.has_unpublished_draft ? SHA : null
+    });
+    expect(resolve(read)).toEqual({ kind: "read_only", reason: "status" });
+  });
+
   for (const committed of [null, backup]) {
     for (const draft of [d.known, d.absent, d.empty]) {
       const cloud = draft.draft_content_temp;
@@ -264,7 +273,10 @@ describe("#209 只交付已授权的一致读取", () => {
   });
 
   it("已退出可编辑状态时不提供跨登录检查入口", () => {
-    const invalid = startup({ kind: "needs_confirmation" }, d.known, { status: "BLOCKED" });
+    const invalid = startup({ kind: "needs_confirmation" }, d.known, {
+      status: "DRAFTING",
+      draft_substate: "streaming"
+    });
     expect(resolve(invalid)).toEqual({ kind: "read_only", reason: "status" });
   });
   it("确认前章节身份或状态交接时，先重读且不交付入口", () => {
@@ -277,15 +289,35 @@ describe("#209 只交付已授权的一致读取", () => {
     });
   });
 
-  it.each(["REVISING", "DRAFTING", "BACKLOG", "REVIEWING", "BLOCKED"] as const)(
-    "章节 %s 停止恢复",
-    (status) => {
-      expect(resolve(startup(localRead(pending), d.known, { status }))).toEqual({
-        kind: "read_only",
-        reason: "status"
-      });
-    }
-  );
+  it("仅在能核实本地和云端均无稿时新开，真实空稿和没有读到本地副本是另外两种情况", () => {
+    const blank = { status: "BACKLOG" as const, git_ref: null };
+    expect(resolve(startup(localRead(), d.absent, blank))).toMatchObject({
+      kind: "blank",
+      source: "blank",
+      content: "",
+      snapshot: { published: null }
+    });
+    expect(resolve(startup(localRead(), { ...d.unpublished, draft_content_temp: "" }, blank))).toMatchObject({
+      kind: "load_l2",
+      content: ""
+    });
+    expect(resolve(startup(localRead({ ...pending, base_git_ref: null }), d.absent, blank))).toMatchObject({
+      kind: "restore_local",
+      content: pending.content
+    });
+    expect(resolve(startup({ kind: "failure", reason: "storage" }, d.absent, blank))).toMatchObject({
+      kind: "read_only"
+    });
+    expect(resolve(startup({ kind: "needs_confirmation" }, d.absent, blank))).toMatchObject({
+      kind: "needs_confirmation"
+    });
+  });
+  it.each(["DRAFTING", "BACKLOG"] as const)("章节 %s 停止恢复", (status) => {
+    expect(resolve(startup(localRead(pending), d.known, { status }))).toEqual({
+      kind: "read_only",
+      reason: "status"
+    });
+  });
   it.each([
     ["denied", deny],
     ["foreign", deny],
@@ -424,7 +456,7 @@ describe("#209 变形与确定性", () => {
       else {
         expect(result).toMatchObject({ kind: "read_only", reason: "text" });
         if (!("snapshot" in result)) throw new Error("缺少超限原稿");
-        expect(result.snapshot.textIssue).toContain("500,000");
+        expect(result.snapshot.textIssue).toContain("50 万个字符");
       }
     }
   });

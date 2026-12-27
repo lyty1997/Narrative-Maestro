@@ -20,7 +20,10 @@ import type {
 } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -146,12 +149,14 @@ function sideService(overrides: Partial<DirectorSideService> = {}): DirectorSide
 
 function app(service: DirectorSideService) {
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     projectService,
     chapterService,
     ruleService,
     outlineService: createUnexpectedOutlineService(),
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

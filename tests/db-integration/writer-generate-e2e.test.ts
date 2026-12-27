@@ -21,10 +21,10 @@ import {
   DirectorMessageCreateResponseSchema,
   ProjectResourceSchema,
   ReviewReportSummarySchema,
-  RuleResourceSchema,
-  WriterSseChunkSchema
+  RuleResourceSchema
 } from "@narrative-maestro/shared";
-import type { WriterSseChunk } from "@narrative-maestro/shared";
+import { journeys, verifyJourney } from "./writing-journey.ts";
+import { readSseChunks } from "./writer-sse.ts";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
@@ -101,16 +101,6 @@ async function readData<T>(response: Response, schema: RuntimeSchema<T>): Promis
   return schema.parse(envelope.data);
 }
 
-function readSseChunks(text: string): readonly WriterSseChunk[] {
-  return text
-    .split("\n")
-    .filter((line) => line.startsWith("data: "))
-    .map((line) => {
-      const value: unknown = JSON.parse(line.slice("data: ".length));
-      return WriterSseChunkSchema.parse(value);
-    });
-}
-
 function payloadString(payload: unknown, key: string): string {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     throw new Error(`事件 payload 非对象：${JSON.stringify(payload)}`);
@@ -158,6 +148,7 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
       authService: container.authService,
       projectService: container.projectService,
       chapterService: container.chapterService,
+      materialService: container.materialService,
       ruleService: container.ruleService,
       outlineService: container.outlineService,
       directorService: container.directorService,
@@ -173,6 +164,14 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
     for (const repo of createdRepos) await deleteRepoBestEffort(repo);
     if (ready) await container.close();
   });
+
+  it.each(journeys)(
+    "#380 主会话委托与原稿回读 %s",
+    async (mode) => {
+      await verifyJourney({ container, app, login, cleanup: (id) => createdRepos.push(id) }, mode);
+    },
+    95000
+  );
 
   it("Director 多轮与显式推进 → Writer → Reviewer → USER_REVIEW → 显式 APPROVED", async () => {
     const session = await login();
@@ -606,6 +605,7 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
         decisionTraceEvents,
         staleDecisionTraceEvents,
         reports: reports.items,
+        registeredVersion: await db.chapterVersions.findByGitRef(chapter.id, writerGitRef),
         currentChapter: await db.chapters.findChapterById(chapter.id),
         firstDirectorUsage: await db.usage.listProjectTaskUsage(firstTurn.task_id, project.id),
         secondDirectorUsage: await db.usage.listProjectTaskUsage(secondTurn.task_id, project.id),
@@ -779,7 +779,9 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
       reviewedGitRef: writerGitRef,
       conclusion: "must_revise"
     });
+    expect(evidence.registeredVersion?.id).toBeDefined();
     expect(evidence.currentChapter).toMatchObject({
+      currentVersionId: evidence.registeredVersion?.id,
       id: chapter.id,
       status: "APPROVED",
       revision: writerChapterRevision + 2,

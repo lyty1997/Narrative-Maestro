@@ -9,13 +9,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { presentApiError } from "../../api/errors.ts";
 import { qk } from "../../api/query-keys.ts";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
+import { canReadDraft } from "../chapters/draft-basis.ts";
 import {
   ChapterReadBehindError,
   hasConflictingChapterBody,
   readCurrentChapterDetail,
   useChapterDetail
 } from "../chapters/use-chapter-detail.ts";
-import { useExactRule } from "../rules/use-rule-list.ts";
+import { useChapterPlan } from "../rules/chapter-plan.ts";
 import { deriveWriterAction, prepareWriterOperation, type WriterOperation } from "./action.ts";
 import { canStartWriter, IDLE_WRITER, readWriterChapter, WriterFlow, type WriterView } from "./flow.ts";
 
@@ -67,7 +68,7 @@ export function useWriter({
   const chapterId = chapter.id.toLowerCase();
   const [view, setView] = useState(IDLE_WRITER);
   const ref = useRef<WriterFlow | null>(null);
-  const source = { projectId, chapterId, chapter, rules: undefined, interactive: true };
+  const source = { projectId, chapterId, chapter, plan: undefined, interactive: true };
   const entry = deriveWriterAction(source);
   const background = entry.kind === "streaming";
   const ready = canStartWriter(view);
@@ -146,27 +147,32 @@ export function useWriterEntry(
 ): WriterEntryModel {
   const [changed, setChanged] = useState(false);
   const client = useQueryClient();
-  const rules = useExactRule(projectId, chapter.chapter_number, chapter.volume_id.toLowerCase());
+  const rules = useChapterPlan(chapter);
   const chapterId = chapter.id.toLowerCase();
   if (rules.isPending || rules.isFetching) return { kind: "pending" };
-  if (rules.isError)
+  if (rules.isError || !rules.plan)
     return {
       kind: "error",
-      message: presentApiError(rules.error).message,
+      message: rules.isError ? presentApiError(rules.error).message : "本章安排已变化，请刷新。",
       refresh: () => {
         void rules.refetch();
       }
     };
-  const source = { projectId, chapterId, chapter, interactive: true, rules: rules.rules };
+  const source = { projectId, chapterId, chapter, interactive: true, plan: rules.plan };
   const action = deriveWriterAction(source);
-  if (action.kind !== "ready")
+  if (action.kind !== "ready") {
+    const lead =
+      canReadDraft(chapter) && chapter.status !== "DRAFTING"
+        ? "可以先自己写。想请助手生成正文时，再到"
+        : "想请助手生成正文时，请先到";
     return {
       kind: "missing",
       message:
         action.kind === "unavailable" && action.reason === "empty_outline"
-          ? `请先到「创作规则」补充第 ${chapter.chapter_number} 章写什么，保存后回到这里生成正文。`
-          : `请先到「创作规则」新建第 ${chapter.chapter_number} 章的安排。用几句话告诉 AI 这章写什么，保存后回到这里生成正文。`
+          ? `${lead}“章节安排”补充第 ${chapter.chapter_number} 章写什么。`
+          : `${lead}“章节安排”用几句话安排第 ${chapter.chapter_number} 章写什么。`
     };
+  }
   return {
     kind: "action",
     label: action.label,
@@ -179,7 +185,7 @@ export function useWriterEntry(
         chapterId,
         interactive,
         chapter: readWriterChapter(client, { projectId, chapterId }),
-        rules: rules.readCurrentRules()
+        plan: rules.readCurrent()
       });
       setChanged(prepared.kind === "blocked");
       if (prepared.kind === "start") generate(prepared.operation);

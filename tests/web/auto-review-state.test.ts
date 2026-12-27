@@ -30,8 +30,8 @@ const withSummary = (auto_review: unknown) => ({ ...writerReviewing(), auto_revi
 describe("#248 自动审核只读投影", () => {
   describe.each([
     ["writer_generated", "章节生成"],
-    ["author_publish", "作者发布"],
-    ["chapter_revert", "版本回退"]
+    ["author_publish", "保存正式版"],
+    ["chapter_revert", "恢复旧版"]
   ] as const satisfies readonly (readonly [AutoReviewSource, string])[])("%s 来源", (source, sourceLabel) => {
     it.each(["queued", "running", "retrying", "failed"] as const)("%s 只暴露该阶段字段", (kind) => {
       const raw = withSummary({

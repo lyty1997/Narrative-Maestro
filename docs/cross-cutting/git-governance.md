@@ -32,7 +32,7 @@ Phase 1 章节正文走 Gitea 仓库存储，git 操作对用户**完全不可�
   - source：`writer` / `author` / `system` / `graphbuilder` / `stylist`
   - action：`draft` / `edit` / `revert` / `re-review` / `merge`
   - 示例：`[writer] draft: chapter 1 first version` / `[author] edit: typo fix in paragraph 3` / `[author] re-review: revised character motivation after approved` / `[system] revert: rollback to ch-01-003-approved-r1` / `[graphbuilder] merge: pending patch 42 merged after approved`
-  - `source` 表示本次提交来源。作者保存过的稿件可能包含采纳的 AI 片段，导出时另核对[实际采纳情况](content-safety.md)。
+  - `source` 表示本次提交来源。导出时另核对[建议采纳记录](content-safety.md)。提交人与采纳历史都不能证明成稿字句的归属。
 - **commit author**：用户的显示名 + 内部邮箱 `<user_id@nm.local>`（外部不可见）
 - **commit committer**：平台账号 `narrative-maestro <noreply@nm.local>`
 - **commit body**：可选，作者填写的版本备注（../frontend/editor-and-author-mode.md A4 决议中的"版本备注"输入框）

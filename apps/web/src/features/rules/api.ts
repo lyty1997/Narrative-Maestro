@@ -5,6 +5,8 @@
  */
 
 import {
+  MaterialEntrySchema,
+  type PlanVersionResource,
   RuleListFiltersSchema,
   RuleResourceSchema,
   UuidSchema,
@@ -19,6 +21,44 @@ import {
   type QueryOperationContext,
   type RuleListPageRequest
 } from "../../api/query-options.ts";
+
+export const planTarget = z.strictObject({ projectId: UuidSchema, ruleId: UuidSchema });
+export function planPath({ projectId, ruleId }: z.infer<typeof planTarget>): string {
+  return `/api/v1/projects/${projectId}/materials/chapter_plan/${ruleId}`;
+}
+const versions = defineEndpoint({
+  method: "GET",
+  path: (input) =>
+    planPath(input) +
+    "/versions?limit=100" +
+    (input.cursor ? "&cursor=" + encodeURIComponent(input.cursor) : ""),
+  requestSchema: planTarget.extend({ cursor: z.string().nullable() }),
+  responseSchema: z.array(MaterialEntrySchema).max(100),
+  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
+
+// 关联不会随安排编辑而改变。必须查到关联或读完所有历史，目录缺章和首屏无记录都不能证明可选。
+export async function findPlanLink(
+  scope: z.infer<typeof planTarget>,
+  context: QueryOperationContext
+): Promise<PlanVersionResource | null> {
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const { data, page } = await requestJson(versions, { input: { ...scope, cursor }, context });
+    const meta = validateCursorPageMeta(page, { limit: 100, ...(cursor ? { cursor } : {}) }, data.length);
+    if (data.some((item) => item.kind !== "chapter_plan" || item.material_id !== scope.ruleId))
+      throw new RuleListIdentityError("安排身份不符");
+    const link = data.find((item) => item.operation === "link");
+    if (link) return link;
+    cursor = meta.next_cursor;
+    if (cursor !== null) {
+      if (seen.has(cursor)) throw new RuleListIdentityError("安排历史游标重复");
+      seen.add(cursor);
+    }
+  } while (cursor !== null);
+  return null;
+}
 
 const RuleListPageRequestSchema = RuleListFiltersSchema.extend({
   project_id: UuidSchema.refine((id) => id === id.toLowerCase(), { error: "project_id 必须为规范 UUID" }),

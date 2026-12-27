@@ -11,6 +11,7 @@ import {
   DIRECTOR_FINAL_REPLAY_HEADER,
   DIRECTOR_FINAL_REPLAY_VALUE,
   ErrorCodeSchema,
+  permitsCliGrantKey,
   SseFramingLimitsSchema,
   UuidSchema,
   type ContentSafetyBlockedTerm,
@@ -42,6 +43,7 @@ export interface EndpointPolicy {
   readonly csrf: CsrfPolicy;
   readonly idempotency: IdempotencyPolicy;
   readonly response: ResponseKind;
+  readonly cliReadVersion?: 2;
 }
 
 export interface JsonEndpointPolicy extends EndpointPolicy {
@@ -110,6 +112,7 @@ export interface EndpointRequestOptions<TRequestSchema extends z.ZodType, TPolic
 export interface ResponseMeta {
   readonly request_id: UUIDv7;
   readonly trace_id: UUIDv7;
+  readonly active_grant_id?: string | null;
 }
 
 export interface PageMeta {
@@ -261,6 +264,11 @@ const SUCCESS_ENVELOPE_SHELL_SCHEMA = z
   })
   .strict();
 
+const CLI_BOOK_PAGE_SCHEMA = SUCCESS_ENVELOPE_SHELL_SCHEMA.extend({
+  page: PAGE_META_SCHEMA,
+  meta: RESPONSE_META_SCHEMA.extend({ active_grant_id: UuidSchema.nullable() })
+});
+
 const ERROR_PARAM_VALUE_SCHEMA = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 const ERROR_ENVELOPE_SCHEMA = z
   .object({
@@ -295,8 +303,10 @@ function assertEndpointDefinition(definition: RuntimeEndpointDefinition): void {
   }
   const rawCsrfPolicy: unknown = Reflect.get(definition.policy, "csrf");
   const rawIdempotencyPolicy: unknown = Reflect.get(definition.policy, "idempotency");
+  const version: unknown = Reflect.get(definition.policy, "cliReadVersion");
   const rawResponseKind: unknown = Reflect.get(definition.policy, "response");
   if (
+    (version !== undefined && version !== 2) ||
     (rawCsrfPolicy !== "required" && rawCsrfPolicy !== "none") ||
     (rawIdempotencyPolicy !== "required" && rawIdempotencyPolicy !== "forbidden") ||
     (rawResponseKind !== "json" && rawResponseKind !== "sse")
@@ -432,6 +442,16 @@ function canonicalApiPathname(path: string): string {
 }
 
 function assertPathPolicy(method: HttpMethod, path: string, policy: EndpointPolicy): void {
+  if (
+    policy.cliReadVersion !== undefined &&
+    (method !== "GET" ||
+      policy.response !== "json" ||
+      !(
+        path === "/api/v1/cli-catalog-grants" ||
+        /^\/api\/v1\/projects\/[^/]+\/cli-grants(?:\/[^/]+)?$/u.test(path)
+      ))
+  )
+    throw contractError("policy_conflict", "只有授权读取入口可以选择委托协议");
   const isWrite = !SAFE_METHODS.has(method);
   if (isWrite && path.startsWith("/api/v1/") && policy.csrf !== "required") {
     throw contractError("policy_conflict", "/api/v1/* 写请求必须显式要求 CSRF");
@@ -501,7 +521,10 @@ function prepareRequest<TRequestSchema extends z.ZodType, TPolicy extends Endpoi
   const pathname = canonicalApiPathname(path);
   assertPathPolicy(endpoint.method, pathname, endpoint.policy);
 
-  const rawContext: unknown = options.context;
+  const context = prepareContext(options.context, endpoint.policy.idempotency);
+  if (!permitsCliGrantKey(endpoint.method, path, context.idempotencyKey)) {
+    throw contractError("policy_conflict", "授权操作号与请求入口不匹配");
+  }
   const assertActive = options.assertActive;
   if (assertActive !== undefined && typeof assertActive !== "function") {
     throw contractError("invalid_request_context", "assertActive 必须是函数");
@@ -511,7 +534,7 @@ function prepareRequest<TRequestSchema extends z.ZodType, TPolicy extends Endpoi
     path,
     pathname,
     bodyText: serializeBody(body),
-    context: prepareContext(rawContext, endpoint.policy.idempotency),
+    context,
     policy: endpoint.policy,
     assertActive
   };
@@ -521,6 +544,7 @@ function buildHeaders(prepared: PreparedRequest, csrfToken: string | undefined):
   const headers = new Headers();
   headers.set("Accept", prepared.policy.response === "sse" ? "text/event-stream" : "application/json");
   headers.set("X-Trace-Id", prepared.context.traceId);
+  if (prepared.policy.cliReadVersion === 2) headers.set("X-Maestro-Version", "2");
   if (prepared.bodyText !== undefined) {
     headers.set("Content-Type", "application/json");
   }
@@ -715,10 +739,14 @@ function isDirectorMessageResponse(prepared: PreparedRequest): boolean {
 
 async function parseSuccessEnvelope<TResponseSchema extends z.ZodType>(
   response: Response,
-  responseSchema: TResponseSchema
+  responseSchema: TResponseSchema,
+  request?: PreparedRequest
 ): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
   const rawBody = await readJsonBody(response);
-  const envelopeResult = SUCCESS_ENVELOPE_SHELL_SCHEMA.safeParse(rawBody);
+  const bookPage =
+    request?.policy.cliReadVersion === 2 &&
+    /^\/api\/v1\/projects\/[^/]+\/cli-grants$/u.test(request.pathname);
+  const envelopeResult = (bookPage ? CLI_BOOK_PAGE_SCHEMA : SUCCESS_ENVELOPE_SHELL_SCHEMA).safeParse(rawBody);
   if (!envelopeResult.success || !hasOwn(envelopeResult.data, "data")) {
     throw contractError("malformed_success_envelope", "success envelope 未通过通用 schema 校验");
   }
@@ -1128,7 +1156,7 @@ export async function requestJson<
   return runWithinBusinessAuthBoundary(prepared.pathname, async () => {
     const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
     return consumeResponseWithinSessionEpoch(response, epochCoordinator, sessionEpoch, () =>
-      parseSuccessEnvelope(response, endpoint.responseSchema)
+      parseSuccessEnvelope(response, endpoint.responseSchema, prepared)
     );
   });
 }

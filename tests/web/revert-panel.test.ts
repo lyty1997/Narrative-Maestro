@@ -10,7 +10,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { installChapterLocks, delayedRead } from "../helpers/browser-chapter-locks.ts";
-import { mountChapterWorkspace, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
+import { openVersionText, mountChapterWorkspace, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
 import { ChapterWriting } from "../../apps/web/src/features/chapters/chapter-writing.ts";
 import { userSession, copies, take, input } from "../helpers/local-drafts.ts";
 import { draftSamples } from "../helpers/draft-fixture.ts";
@@ -61,9 +61,9 @@ afterEach(() => {
   else Object.defineProperty(HTMLDialogElement.prototype, "close", close);
 });
 setupChapterBrowser();
-const restore = "回退到此版本";
-const submit = "确认回退";
-const cancel = "取消回退";
+const restore = "恢复此版本";
+const submit = "确认恢复";
+const cancel = "取消恢复";
 const option = "恢复后重新提交审核";
 const chooseElement = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => {
@@ -72,14 +72,14 @@ const click = (name: string) => {
 const start = async (name: string) => {
   fireEvent.click(await screen.findByRole("button", { name }));
 };
-const rendered = () => screen.findByRole("dialog", { name: "确认回退版本" });
+const rendered = () => screen.findByRole("dialog", { name: "恢复到这个版本？" });
 const absent = (name: string) => expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
-const result = () => screen.getByRole("region", { name: "版本回退" });
+const result = () => screen.getByRole("region", { name: "恢复旧版" });
 const setup = async (f = revertServer(), sha = BASE) => {
   const locks = installChapterLocks();
   const view = await mountChapterWorkspace(f.serve, true, "OUTLINE");
   await start("查看版本历史");
-  await start("查看正文 " + sha);
+  await openVersionText(sha);
   await screen.findByRole("region", { name: "历史正文" });
   return {
     ...f,
@@ -97,11 +97,14 @@ describe("#216 从真实版本浏览器选择目标", () => {
     const f = await setup();
     const dialog = await open();
     expect(chooseElement(cancel)).toHaveFocus();
+    expect(dialog.getByText(SHA)).not.toBeVisible();
+    expect(dialog.getByText(BASE)).not.toBeVisible();
+    fireEvent.click(dialog.getByText("查看两个版本的编号"));
     expect(dialog.getByText(SHA)).toBeVisible();
     expect(dialog.getByText(BASE)).toBeVisible();
     expect(dialog.getByText(revision.message)).toBeVisible();
     expect(dialog.getByText("7")).toBeVisible();
-    expect(dialog.getByText(/回退会保留草稿/u)).toBeVisible();
+    expect(dialog.getByText(/现有草稿会保留/u)).toBeVisible();
     expect(dialog.getByRole("checkbox", { name: option })).toBeChecked();
     expect(dialog.getByRole("checkbox", { name: option })).toBeEnabled();
     const field = dialog.getByRole("textbox", { name: "恢复说明" });
@@ -109,7 +112,8 @@ describe("#216 从真实版本浏览器选择目标", () => {
     expect(field).toHaveAttribute("aria-invalid", "true");
     expect(chooseElement(submit)).toBeDisabled();
     fireEvent.change(field, { target: { value: "恢复渡口" } });
-    expect(dialog.getByText(forward.message)).toBeVisible();
+    expect(field).toHaveValue("恢复渡口");
+    expect(dialog.queryByText(forward.message)).toBeNull();
     expect(f.locks.held.size).toBe(1);
     const button = chooseElement(submit);
     if (mode === "取消") click(cancel);
@@ -131,8 +135,8 @@ describe("#216 从真实版本浏览器选择目标", () => {
     fireEvent.change(dialog.getByRole("textbox"), { target: { value: "恢复渡口" } });
     const n = f.requests.length;
     click(submit);
-    await screen.findByText(/回退已确认，已记录新版本/u);
-    expect(result()).toHaveTextContent(/草稿已保留.*需确认/u);
+    await screen.findByText(/已恢复正文并保存为新版本/u);
+    expect(result()).toHaveTextContent(/草稿已保留.*对比两份稿件/u);
     expect(f.posts).toHaveLength(1);
     expect(f.posts[0]?.body).toEqual({
       chapter_revision: 7,
@@ -141,7 +145,7 @@ describe("#216 从真实版本浏览器选择目标", () => {
       submit_for_review: false
     });
     expect(f.state.draft).toBe(draftSamples.known);
-    await screen.findByText(/本次审核对应旧版本/u);
+    await screen.findByText(/这份报告对应旧版/u);
     absent("准备审核决定");
     const diff = await screen.findByRole("region", { name: "历史版本差异" });
     expect(screen.getByLabelText("起点版本")).toHaveValue(SHA);
@@ -172,9 +176,9 @@ describe("#216 从真实版本浏览器选择目标", () => {
     const check = dialog.getByRole("checkbox", { name: option });
     expect(check).toBeDisabled();
     expect(check).toBeChecked();
-    expect(dialog.getByText(/必须重新提交审核/u)).toBeVisible();
+    expect(dialog.getByText(/会重新送审/u)).toBeVisible();
     click(submit);
-    await screen.findByText(/回退已确认，已记录新版本/u);
+    await screen.findByText(/已恢复正文并保存为新版本/u);
     expect(f.posts[0]?.body).toMatchObject({
       chapter_revision: 7,
       target_sha: BASE,
@@ -196,7 +200,7 @@ describe("#216 从真实版本浏览器选择目标", () => {
     expect(dialog.queryByText(/旧报告/u)).toBeNull();
     click(submit);
     await screen.findByText(/正文相同，沿用原版本/u);
-    expect(result()).toHaveTextContent("草稿来源仍匹配当前正式版");
+    expect(result()).toHaveTextContent("草稿仍然对应当前正式版");
     expect(f.posts).toHaveLength(1);
     expect(f.posts[0]?.body).toMatchObject({ submit_for_review: false, target_sha: SHA });
     expect(f.requests.some((r) => r.path.includes("/diff?"))).toBe(false);
@@ -225,7 +229,7 @@ describe("#216 只读、接手、异常和对账", () => {
       } else f.locks.state.busy = true;
       const n = f.requests.length;
       await start(restore);
-      await screen.findByText(/本章的编辑权已被占用/u);
+      await screen.findByText(/本章正在另一页编辑/u);
       expect(f.requests).toHaveLength(n);
       expect(screen.queryByRole("dialog")).toBeNull();
       fireEvent.change(screen.getByLabelText("起点版本"), { target: { value: BASE } });
@@ -250,7 +254,7 @@ describe("#216 只读、接手、异常和对账", () => {
         f.locks.drop();
         await Promise.resolve();
       });
-      await screen.findByText(/章节、规则、目标版本或编辑权已变化/u);
+      await screen.findByText(/章节、本章安排或编辑权限已变化/u);
       expect(screen.queryByRole("dialog")).toBeNull();
       fireEvent.click(old);
       expect(f.posts).toHaveLength(0);
@@ -261,11 +265,11 @@ describe("#216 只读、接手、异常和对账", () => {
     const f = await setup();
     f.locks.state.busy = true;
     await start(restore);
-    await screen.findByText(/本章的编辑权已被占用/u);
+    await screen.findByText(/本章正在另一页编辑/u);
     f.locks.state.busy = false;
     f.state.chapter = { ...current, revision: 8, status: "APPROVED" };
     click("接手并重新核对版本");
-    await screen.findByText(/章节、规则、目标版本或编辑权已变化/u);
+    await screen.findByText(/章节、本章安排或编辑权限已变化/u);
     expect(screen.queryByRole("dialog")).toBeNull();
     const dialog = await open();
     expect(dialog.getByText("8")).toBeVisible();
@@ -288,29 +292,40 @@ describe("#216 只读、接手、异常和对账", () => {
     });
     click("收起版本历史");
     delayed.resolve(revertFailure("gitea.unavailable"));
-    await screen.findByText(/回退结果尚未确认/u);
+    await screen.findByText(/还不能确定是否已恢复/u);
     expect(result()).toHaveFocus();
     click("查看版本历史");
-    await start("查看正文 " + BASE);
+    await openVersionText(BASE);
     await screen.findByRole("region", { name: "历史正文" });
     absent(restore);
     f.server.revert = () => receipt();
-    click("继续确认原回退");
-    await screen.findByText(/回退已确认，已记录新版本/u);
+    click("查看恢复结果");
+    await screen.findByText(/已恢复正文并保存为新版本/u);
     expect(f.posts).toHaveLength(2);
     expect(f.posts[0]).toEqual(f.posts[1]);
     expect(f.state.versions).toHaveLength(4);
     expect(await screen.findByRole("region", { name: "历史正文" })).toHaveTextContent(forward.sha);
     expect(f.locks.held.size).toBe(0);
   });
+  it("恢复时章节有变化且刷新失败，分别说明未能恢复和无法打开最新版", async () => {
+    const f = await setup();
+    await open();
+    f.server.revert = () => revertFailure("chapter.revision_conflict");
+    f.server.info = () => writerFailure("system.dependency_unavailable", 503);
+    click(submit);
+    await screen.findByText(/暂时无法打开最新版本/u);
+    expect(result()).toHaveTextContent("章节已被更新");
+    expect(result()).toHaveTextContent("服务暂时不可用");
+    expect(f.posts).toHaveLength(1);
+  });
   it("明确拦截不展示敏感词，只保留当前工作，手工新确认才允许写", async () => {
     const f = await setup();
     f.server.revert = () => revertFailure("content_safety.revert_blocked");
     await open();
     click(submit);
-    await screen.findByText(/目标历史版本未通过安全检查/u);
+    await screen.findByText(/这版正文未通过安全检查/u);
     expect(result()).not.toHaveTextContent("违禁词");
-    absent("继续确认原回退");
+    absent("查看恢复结果");
     expect(f.state.draft).toBe(draftSamples.known);
     expect(f.state.chapter).toBe(current);
     expect(f.state.versions).toHaveLength(3);
@@ -325,13 +340,13 @@ describe("#216 只读、接手、异常和对账", () => {
     const dialog = await open();
     fireEvent.click(dialog.getByRole("checkbox", { name: option }));
     click(submit);
-    await screen.findByText(/回退已确认，读取最新状态失败/u);
+    await screen.findByText(/已恢复正文，暂时无法显示最新版本/u);
     absent(restore);
-    absent("继续确认原回退");
+    absent("查看恢复结果");
     f.state.draft = draftSamples.unknown;
     f.server.draft = read;
-    click("重新读取回退结果");
-    await screen.findByText(/来源未知，继续编辑前需确认/u);
+    click("重新加载恢复结果");
+    await screen.findByText(/还不确定它从哪一版开始写/u);
     expect(f.state.draft).toBe(draftSamples.unknown);
     expect(f.posts).toHaveLength(1);
     expect(f.reads(draft)).toBe(2);
@@ -380,9 +395,9 @@ describe("#216 与自动审核并发交接", () => {
         expect(polls).toBe(2);
       });
       if (initial) lag.resolve(initial);
-      await screen.findByText(/回退已确认/u);
-      expect(result()).not.toHaveTextContent(/读取最新状态失败/u);
-      expect(result()).toHaveTextContent(/需确认草稿来源/u);
+      await screen.findByText(/已恢复正文|已恢复。正文相同/u);
+      expect(result()).not.toHaveTextContent(/暂时无法打开最新版本/u);
+      expect(result()).toHaveTextContent(/对比两份稿件/u);
       expect(f.posts).toHaveLength(1);
       await screen.findByRole("button", { name: "准备审核决定" });
       expect(f.client.getQueryData(qk.chapter(CHAPTER, true))).toMatchObject(f.state.chapter);
@@ -409,7 +424,7 @@ describe("#216 恢复说明和草稿提示边界", () => {
     expect(chooseElement(submit)).toBeEnabled();
     expect(field).toHaveValue(exact);
     click(submit);
-    await screen.findByText(/回退已确认，已记录新版本/u);
+    await screen.findByText(/已恢复正文并保存为新版本/u);
     expect(f.posts).toHaveLength(1);
     expect(f.posts[0]?.body.commit_message).toBe("[author] revert: " + exact);
   });
@@ -419,11 +434,12 @@ describe("#216 恢复说明和草稿提示边界", () => {
     web.state.versions[1] = { ...revision, source: "writer", message };
     const f = await setup(web);
     const dialog = await open();
-    expect(dialog.getByText(BASE)).toBeVisible();
+    expect(dialog.getByText(BASE)).not.toBeVisible();
     expect(dialog.getByText("按本章安排生成的正文")).toBeVisible();
-    expect(dialog.getByText(/NM-Task-Id/u)).not.toBeVisible();
-    fireEvent.click(dialog.getByText("查看完整记录"));
-    expect(dialog.getByText(/NM-Task-Id/u).textContent).toBe(message);
+    expect(dialog.queryByText(/NM-Task-Id|\[writer\]/u)).toBeNull();
+    fireEvent.click(dialog.getByText("查看两个版本的编号"));
+    expect(dialog.getByText(BASE)).toBeVisible();
+    expect(dialog.queryByText(/NM-Task-Id|\[writer\]/u)).toBeNull();
     click(cancel);
     expect(f.posts).toEqual([]);
   });
@@ -434,13 +450,15 @@ describe("#216 恢复说明和草稿提示边界", () => {
     web.state.versions[1] = { ...revision, message: "" };
     const f = await setup(web);
     const dialog = await open();
-    expect(dialog.queryByText(/回退会保留草稿/u)).toBeNull();
-    expect(dialog.getByText("未提供版本说明")).toBeVisible();
-    expect(dialog.getByRole("textbox")).toHaveValue("恢复到 " + BASE.slice(0, 10));
+    expect(dialog.queryByText(/现有草稿会保留/u)).toBeNull();
+    expect(dialog.getByText("未填写备注")).toBeVisible();
+    expect(dialog.getByRole("textbox")).toHaveValue(
+      "恢复到 " + dialog.getByText((_, element) => element?.tagName === "TIME").textContent + " 的版本"
+    );
     click(cancel);
     expect(f.posts).toEqual([]);
   });
-  it("历史中有目标，重新读取列表失败时不复用保留项", async () => {
+  it("历史中有目标，刷新列表失败时不复用保留项", async () => {
     const f = await setup();
     const read = f.server.history;
     const sha = qk.chapterVersionContent(CHAPTER, BASE);
@@ -454,7 +472,7 @@ describe("#216 恢复说明和草稿提示边界", () => {
     absent(restore);
     expect(f.client.getQueryData(sha)).toBe(target);
     f.server.history = read;
-    click("重新读取");
+    click("刷新");
     expect(await screen.findByRole("button", { name: restore })).toBeVisible();
     expect(f.client.getQueryData(sha)).toBe(target);
     expect(f.posts).toEqual([]);
@@ -503,8 +521,8 @@ describe("#216 本机工作稿和上一份发布备份", () => {
     const dialog = await open();
     fireEvent.click(dialog.getByRole("checkbox", { name: option }));
     click(submit);
-    await screen.findByText(/回退已确认，已记录新版本/u);
-    expect(result()).toHaveTextContent(/需确认草稿来源/u);
+    await screen.findByText(/已恢复正文并保存为新版本/u);
+    expect(result()).toHaveTextContent(/对比两份稿件/u);
     expect(f.state.chapter).toMatchObject({ revision: 8, git_ref: forward.sha });
     expect(f.state.draft).toBe(draftSamples.known);
     expect(window.localStorage.getItem(store.key)).toBe(raw);

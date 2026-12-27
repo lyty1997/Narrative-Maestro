@@ -13,6 +13,7 @@ import type { PublishChapterCommand, RevertChapterCommand } from "../domain/comm
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { reviewSubmissionStream } from "./auto-review-trigger.ts";
+import { linkStatus, selectChapterRule } from "./chapter-plan.ts";
 import { freezeReviewBasis } from "./frozen-review-basis.ts";
 
 type ReviewCommand = Readonly<PublishChapterCommand | RevertChapterCommand>;
@@ -38,14 +39,6 @@ const OperationContextSchema = z
   });
 
 export type ChapterReviewOperationContext = z.infer<typeof OperationContextSchema>;
-
-function belongsToChapter(rule: Readonly<RuleRecord>, chapter: Readonly<ChapterRecord>): boolean {
-  return (
-    rule.projectId === chapter.projectId &&
-    rule.volumeId === chapter.volumeId &&
-    rule.chapterNumber === chapter.chapterNumber
-  );
-}
 
 /** 候选不抛资源错误：begin 先决定 replay/conflict，首次执行再给出原有资源错误。 */
 export async function prepareChapterReviewContext(
@@ -79,9 +72,8 @@ export async function prepareChapterReviewContext(
       return empty;
     const chapter = await tx.chapters.findChapterById(command.chapterId);
     if (chapter?.deletedAt !== null || chapter.revision !== command.chapterRevision) return empty;
-    const rule = await tx.rules.findRuleById(reviewRuleId);
-    if (rule === null || !belongsToChapter(rule, chapter) || rule.revision !== command.reviewRuleRevision)
-      return empty;
+    const rule = await selectChapterRule(tx, chapter, reviewRuleId);
+    if (rule === null || rule.revision !== command.reviewRuleRevision) return empty;
     try {
       return {
         ...empty,
@@ -121,23 +113,10 @@ export async function requireReviewedCurrentRule(
   chapter: Readonly<ChapterRecord>,
   lockRule: boolean
 ): Promise<void> {
-  const rules = await tx.rules.listRules(chapter.projectId, {
-    chapterNumber: chapter.chapterNumber,
-    volumeId: chapter.volumeId,
-    limit: 2
-  });
-  const candidate = rules.items[0];
-  if (candidate === undefined || rules.items.length !== 1)
-    throw new DomainError("review.intent_requires_review");
-  const rule = lockRule ? await tx.rules.lockRuleForReviewBasis(candidate.id) : candidate;
   const report = await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id);
-  if (
-    rule === null ||
-    !belongsToChapter(rule, chapter) ||
-    report?.reviewedRuleId !== rule.id ||
-    report.reviewedRuleRevision !== rule.revision ||
-    report.reviewedAuthorIntentIds === null
-  )
+  if (!report?.reviewedRuleId) throw new DomainError("review.intent_requires_review");
+  const rule = await selectChapterRule(tx, chapter, report.reviewedRuleId, lockRule);
+  if (report.reviewedRuleRevision !== rule?.revision || report.reviewedAuthorIntentIds === null)
     throw new DomainError("review.intent_requires_review");
   let intentIds: readonly string[];
   try {
@@ -166,11 +145,10 @@ export async function validateChapterReviewBasis(args: {
   }
 
   if (context?.review_basis !== null && context?.review_basis !== undefined) {
-    if (
-      context.project_id !== chapter.projectId ||
-      context.volume_id !== chapter.volumeId ||
-      context.chapter_number !== chapter.chapterNumber
-    )
+    const link = await linkStatus(tx, chapter, context.review_basis.rule_id);
+    if (link === "conflict" || (link === "unbound" && context.volume_id !== chapter.volumeId))
+      throw new DomainError("rule.not_found", { params: { rule_id: context.review_basis.rule_id } });
+    if (context.project_id !== chapter.projectId || context.chapter_number !== chapter.chapterNumber)
       throw new Error("发布审核快照的章节归属不一致");
     // publish/revert 在这段只读事务之后才会提交 Git，已存在的流冲突须在此拒绝。
     await reviewSubmissionStream(tx, chapter);
@@ -178,8 +156,9 @@ export async function validateChapterReviewBasis(args: {
   }
 
   // 无效候选用于保留首次预检错误；如果资源随后变得有效，也绝不以 current Rule 冒充先前快照。
-  const rule = command.reviewRuleId === undefined ? null : await tx.rules.findRuleById(command.reviewRuleId);
-  if (rule === null || !belongsToChapter(rule, chapter))
+  const rule =
+    command.reviewRuleId === undefined ? null : await selectChapterRule(tx, chapter, command.reviewRuleId);
+  if (rule === null)
     throw new DomainError("rule.not_found", { params: { rule_id: command.reviewRuleId ?? null } });
   if (rule.revision !== command.reviewRuleRevision) {
     let current: unknown;

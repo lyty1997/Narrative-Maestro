@@ -14,7 +14,7 @@ import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { currentReviewPair } from "../../apps/web/src/features/reviewer/decision-authority.ts";
 import { readCurrentChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
 import { installChapterLocks, delayedRead } from "../helpers/browser-chapter-locks.ts";
-import { mountChapterWorkspace, pageReply, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
+import { mountChapterWorkspace, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
 import { userSession } from "../helpers/local-drafts.ts";
 import {
   CHAPTER,
@@ -29,7 +29,13 @@ import {
   writerRule,
   writerOperation
 } from "../helpers/writer-fixture.ts";
-import { writerFailure, writerJson, writerStream, writerSuccess } from "../helpers/writer-stream.ts";
+import {
+  planReply,
+  writerFailure,
+  writerJson,
+  writerStream,
+  writerSuccess
+} from "../helpers/writer-stream.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({
   useAuthSession: () => ({
     registerMemoryConsumer: () => () => undefined,
@@ -71,7 +77,7 @@ describe("#247 Writer、自动审核与正式正文交接", () => {
         progress = 0;
       const { client, requests, rendered } = await mountChapterWorkspace(
         (path, init) => {
-          if (path.includes("/rules?")) return pageReply([writerRule()]);
+          if (path.endsWith("/plan")) return planReply(writerRule());
           if (path === api + "/generate") {
             done = true;
             return success(init);
@@ -126,7 +132,7 @@ describe("#247 Writer、自动审核与正式正文交接", () => {
         expect(currentReviewPair(client, route)).toBeNull();
         expect(screen.queryByText(prepare)).toBeNull();
         expect(auto()).toBeEmptyDOMElement();
-        expect(screen.getAllByText("历史报告，审核基线不可验证")).toHaveLength(1);
+        expect(screen.getAllByText("旧报告没有记录当时审核的版本。")).toHaveLength(1);
         if (mode === "handoff-slow") {
           stale.resolve(old);
           await advance(1500);
@@ -188,13 +194,13 @@ describe("#247 直接进入与失效", () => {
       "OUTLINE"
     );
     try {
-      expect(screen.getByText("正在读取章节")).toBeVisible();
+      expect(screen.getByText("正在加载章节")).toBeVisible();
       await waitFor(() => {
         expect(requests.length).toBe(1);
       });
       expect(screen.queryByText(prepare)).toBeNull();
       first.resolve(writerJson(reviewed));
-      await screen.findByText("历史报告，审核基线不可验证");
+      await screen.findByText("旧报告没有记录当时审核的版本。");
       expect(requests.map((r) => r.path)).toEqual([metadata, body]);
       expect(currentReviewPair(client, route)).toBeNull();
       expect(screen.queryByText(prepare)).toBeNull();
@@ -210,7 +216,7 @@ describe("#247 直接进入与失效", () => {
       ).toEqual([
         ["确认通过", "false"],
         ["修改章节", "false"],
-        ["阻塞并修复上游", "false"]
+        ["暂停自动生成", "false"]
       ]);
       expect(requests.map((r) => r.path)).toEqual([metadata, body, metadata, body]);
       expect(currentReviewPair(client, route)?.target.revision).toBe(6);
@@ -243,11 +249,11 @@ describe("#247 直接进入与失效", () => {
         });
       });
       await waitFor(() => {
-        expect(screen.queryByText(/正在读取章节|正在读取正式正文/u)).toBeNull();
+        expect(screen.queryByText(/正在加载章节|正在加载正式正文/u)).toBeNull();
       });
       if (mode === "不存在") {
-        expect(await screen.findByText("尚未取得本章审核报告。")).toBeVisible();
-        expect(screen.getByText("重新读取正文与报告")).toBeVisible();
+        expect(await screen.findByText("还没有本章的审核报告。")).toBeVisible();
+        expect(screen.getByText("刷新正文和报告")).toBeVisible();
       } else {
         await screen.findByRole("alert");
         if (mode === "未授权") expect(screen.getByText(/登录状态已失效/u)).toBeVisible();

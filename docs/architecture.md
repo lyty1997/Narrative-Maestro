@@ -100,7 +100,10 @@ Phase 1 的核心目标是：
 | [作者主动使用外部 Agent #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) | 作者授权检索书目和阅读材料。当前 Codex 可自行或委派子代理承担 Director，与网页共享主会话、交回候选和审阅建议 | 产品直接启动、反向调度或控制第三方 Agent，代管个人订阅登录态，自动批准，隐性追加平台审核费用 |
 | [可选本地常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) | 监听作者选定的 Markdown，双向同步、本地缓存与索引、提醒。可配合 Obsidian、VS Code、Typora | 静默覆盖别处新稿、跨账号索引、擅自切换作品、因文件内容执行指令 |
 
-- 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。M1 先验当前 Codex 主动调用项目 CLI 及网页回读。外部建议注明来源，不能替代正式审核、作者批准或真实模型计量。[配对和权限](cross-cutting/security-boundary.md)与[业务接口](backend/api/m1-api-contract.md)分别定义。MCP、独立 Skill、更多客户端及会员权益另定。
+- 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。M1 先验当前 Codex 主动调用项目 CLI 及网页回读。外部建议注明来源，不能替代正式审核、作者批准或真实模型计量。[配对和权限](cross-cutting/security-boundary.md)与[业务接口](backend/api/m1-api-contract.md)分别定义。会员权益另定。
+- **#348 产品和技术契约已确认，按子项验收。** [独立客户端](backend/services/agent-tools-spec.md#35-发现与连接提案)提供持续输入和分次命令。安装时按所选助手登记官方 Skill 与固定工具。客户端经[受限 SSH](cross-cutting/security-boundary.md#22-两台自管机器提案)访问自管 Linux 写作机。业务接口保持回环，作品、登录和最终权限裁决留在写作机。MCP 另议。
+- 设备登记只建立连接。作者在写作机网页决定分享范围。[单书交接](backend/api/m1-api-contract.md#单书交接和委托绑定)成功后旧权限立即失效，失败保留原状。每本书最多一份有效授权，Codex 与其隔离子代理共用，回答和贡献逐条标示声明来源。换书、换助手均不隐式迁移授权。
+- [连续一小时无操作自动收回](cross-cutting/security-boundary.md#作者离开后自动收回授权)按书和书目分别计算。Windows 提醒程序只在协作期间运行，需本人确认才延时，不随系统登录启动。原登录失效、设备移除和手动撤回优先。详见[交付顺序与证据](implementation-plan.md#348-m1-增补验收)。
 - 后台若要进一步处理手机发起的任务，可另评估按 Token 计费的正式模型 API。尚未确定付费主体、授权和上限。不得自动切换到收费路径。平台调用继续遵守[模型网关](backend/services/llm-gateway-spec.md)与[用量规则](cross-cutting/quota-billing.md)。
 - 本地推理只提供约定接口，用户自备 Ollama 等服务。不承诺安装、托管、逐模型适配、硬件支持或调优。按[Ollama 兼容说明](https://docs.ollama.com/api/openai-compatibility)核对所需能力，缺失时明确提示，禁止静默改用云端。接口细节另行确认。
 
@@ -928,7 +931,7 @@ Phase 1 支持以下导出对象
 **所有导出走后端 API，前端只触发 + 下载**：
 
 - DOCX 是二进制格式，服务端用稳定 lib（`docx` npm 包或 pandoc 子进程）生成；前端做不可靠
-- 服务端按[来源标识要求](cross-cutting/content-safety.md)核实实际采纳情况。M1 单章直接取原文，来源说明在预览页面展示且可另存，完整资料包附说明。
+- 服务端按[来源标识要求](cross-cutting/content-safety.md)核实所选版本的建议采纳历史，保留采纳前原稿，不逐字追踪。M1 单章直接取原文，说明在预览页面展示且可另存，完整资料包附说明。
 - 项目数据包 zip 含 git bundle + JSON 元数据，前端拿不到 git 数据
 - 大型导出（整卷 / 整项目）需 SSE 流式或 chunked transfer，避免内存爆
 - 已提交正文沿用提交时检查。未提交工作稿、预写等材料不能假定已走过相同流程，随导出契约核对材料来源、标识与保真。预览与实际下载须对应同一份[导出清单](frontend/editor-and-author-mode.md)。
@@ -1096,6 +1099,7 @@ interface EventEnvelope<K extends EventKind, P = unknown> {
 LLM provider 的上游 SSE 只由 Gateway 消费；Gateway 用 transport-neutral observer 把实时 delta 交给
 Writer / API，HTTP 层再分配从 1 开始的 wire `sequence`。客户端断开只 detach 下游订阅，后台继续生成、
 计量和落盘。M1 不把正文 chunk 写入 EventStore，也不提供 chunk 重放；刷新读取章节最终状态。
+正式生成期间作者确认的章节安排优先，冲突时暂停旧任务，Git 已写时保留对账证据，见[生成接口 §7.5](backend/api/m1-api-contract.md#75-chapters--draft--versions)。
 
 浏览器侧同样分层：typed client 完成 POST SSE 握手与非 2xx `ApiError`；纯 parser 只把 byte stream 变成 typed chunk；纯 Writer
 reducer 才处理 sequence / usage / terminal / partial preview；feature hook 最后消费 reducer effect 做 refetch 与页面收敛。parser

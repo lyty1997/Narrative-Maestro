@@ -63,12 +63,17 @@ export interface ChapterStreamLeaseService {
   renew(lease: Readonly<ChapterStreamLease>): Promise<boolean>;
   isOwner(lease: Readonly<ChapterStreamLease>): Promise<boolean>;
   release(lease: Readonly<ChapterStreamLease>): Promise<boolean>;
-  startRenewal(lease: Readonly<ChapterStreamLease>): LeaseRenewalSupervisor;
+  startRenewal(
+    lease: Readonly<ChapterStreamLease>,
+    renewFence?: () => Promise<boolean>
+  ): LeaseRenewalSupervisor;
   close(): Promise<void>;
 }
 
 export interface ChapterStreamLeaseServiceDeps {
   readonly client: ValkeyClient;
+  /** 使用写作任务 ID 作为资源键，与正式章节流的租约隔离。 */
+  readonly purpose?: "writer-proposal";
   readonly createOwnerToken?: () => UUIDv7;
 }
 
@@ -127,10 +132,14 @@ function isValkeyReady(client: ValkeyClient): boolean {
   return client.isReady;
 }
 
-export function chapterStreamLeaseKey(tenantId: TenantId, chapterId: ChapterId): string {
+export function chapterStreamLeaseKey(
+  tenantId: TenantId,
+  chapterId: ChapterId,
+  purpose: "writer-proposal" | "chapter-stream" = "chapter-stream"
+): string {
   requireUuid(tenantId, "tenantId");
   requireUuid(chapterId, "chapterId");
-  return `nm:v1:lease:chapter-stream:${tenantId}:${chapterId}`;
+  return `nm:v1:lease:${purpose}:${tenantId}:${chapterId}`;
 }
 
 /**
@@ -172,7 +181,7 @@ export function createChapterStreamLeaseService(
       if (!isValkeyReady(deps.client)) {
         throw new ChapterStreamLeaseUnavailableError("Valkey 当前不可用，拒绝 acquire");
       }
-      const key = chapterStreamLeaseKey(tenantId, chapterId);
+      const key = chapterStreamLeaseKey(tenantId, chapterId, deps.purpose);
       const ownerToken = createOwnerToken();
       requireOwnerToken(ownerToken);
       const connectionEpoch = deps.client.connectionEpoch;
@@ -195,13 +204,15 @@ export function createChapterStreamLeaseService(
     isOwner: async (lease) => {
       assertOpen();
       assertLeaseConnection(lease);
-      return evalOwnerScript("isOwner", IS_OWNER_SCRIPT, lease);
+      const owned = await evalOwnerScript("isOwner", IS_OWNER_SCRIPT, lease);
+      assertLeaseConnection(lease);
+      return owned;
     },
     release: async (lease) => {
       // release 的 compare-and-DEL 即使在 service 收尾或重连后也安全：只可能删自己的 token，不会误删后来持有者。
       return evalOwnerScript("release", RELEASE_SCRIPT, lease);
     },
-    startRenewal: (lease) => {
+    startRenewal: (lease, renewFence) => {
       assertOpen();
       assertLeaseConnection(lease);
       const renewalId = `${lease.key}\u0000${lease.ownerToken}`;
@@ -242,7 +253,8 @@ export function createChapterStreamLeaseService(
           if (!active) return;
           const current = (async (): Promise<void> => {
             try {
-              const owned = await service.renew(lease);
+              const owned =
+                (await service.renew(lease)) && isActive() && (!renewFence || (await renewFence()));
               if (!isActive()) return;
               if (!owned) {
                 finish({ kind: "owner_lost" });

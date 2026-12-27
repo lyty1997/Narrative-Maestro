@@ -5,6 +5,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { observe } from "./cli-lock-wait.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync } from "node:fs";
@@ -77,6 +78,7 @@ import {
   readCurrentChapterDetail,
   readFreshChapterDetail
 } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
+import { createUnexpectedMaterialService } from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { ReviewerTaskStartedV3Schema } from "../../packages/core/src/domain/auto-review-events.ts";
 
@@ -194,7 +196,8 @@ afterAll(async () => {
 });
 
 async function seedReviewer(
-  streamCase: "canonical" | "uppercase" | "uppercase_ids" = "canonical"
+  streamCase: "canonical" | "uppercase" | "uppercase_ids" = "canonical",
+  chapterNumber = 1
 ): Promise<ReviewerSeed> {
   const userId = createUuidV7();
   const tenantId = createUuidV7();
@@ -245,7 +248,7 @@ async function seedReviewer(
       tenantId,
       projectId,
       volumeId,
-      chapterNumber: 1,
+      chapterNumber,
       title: "旧宅钟声"
     });
     const basis = {
@@ -325,7 +328,7 @@ async function seedReviewer(
 }
 
 async function seedReviewerWithRecentChapters(): Promise<ReviewerRecentSeed> {
-  const seed = await seedReviewer();
+  const seed = await seedReviewer("canonical", 5);
   const recentChapters: readonly RecentChapterFixture[] = [
     {
       id: createUuidV7(),
@@ -352,11 +355,6 @@ async function seedReviewerWithRecentChapters(): Promise<ReviewerRecentSeed> {
   const otherProjectVolumeId = createUuidV7();
   const otherProjectChapterId = createUuidV7();
 
-  await client.system`
-    update chapters
-    set chapter_number = 5
-    where id = ${seed.chapterId}
-  `;
   await withTenantTransaction(seed.ctx, async (db) => {
     for (const recent of recentChapters) {
       await db.chapters.insertChapter({
@@ -827,6 +825,7 @@ function reviewHttpApp(
   app.route(
     "/chapters",
     createChapterRoutes({
+      materialService: createUnexpectedMaterialService(),
       chapterService: chapters,
       reviewerService: harness.service,
       writerGenerationService: { startGeneration: unexpected, close: () => Promise.resolve() },
@@ -846,6 +845,43 @@ function reviewHttpApp(
 }
 
 describe("ReviewerService textual 真 PG 纵切", () => {
+  it("自动审核写回在作品锁放行后才更新章节并登记报告", async () => {
+    const seed = await seedReviewer();
+    const ready = reviewBarrier(),
+      release = reviewBarrier();
+    const harness = createHarness({
+      afterCall: () => {
+        ready.resolve();
+        return release.promise;
+      }
+    });
+    const run = harness.service.review(
+      seed.ctx,
+      requestContext(),
+      command(seed),
+      commandContext(seed.autoReviewRequestId)
+    );
+    try {
+      await Promise.race([ready.promise, run]);
+      await client.system.begin(async (tx) => {
+        await tx`select id from projects where id=${seed.projectId} for update`;
+        release.resolve();
+        await observe(tx);
+        expect(
+          await tx`select id from chapters where id=${seed.chapterId} for update skip locked`
+        ).toHaveLength(1);
+      });
+      await expect(run).resolves.toMatchObject({ replayed: false });
+      expect(
+        (await createDecisionService().getChapterDetail(seed.ctx, seed.chapterId)).latestReview?.id
+      ).toBe(harness.reportId);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([run]);
+      await harness.service.close();
+    }
+  });
+
   it.each(["pending", "report", "failure"] as const)(
     "两条各自有效的大小写物理流出现时拒绝派发，已结算请求仍可重放：%s",
     async (initial) => {
@@ -3242,6 +3278,157 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       expect(harness.gateway.calls).toBe(1);
     } finally {
       await harness.service.close();
+    }
+  });
+
+  it("在审 A 和异窗改写 B：旧审核交回、刷新和确认 A 均不采用或覆盖 B", async () => {
+    const seed = await seedReviewer();
+    const { chapterId, ctx, projectId, chapterRevision, gitRef } = seed;
+    const versionId = createUuidV7();
+    await withTenantTransaction(ctx, (tx) =>
+      tx.chapterVersions.insertVersion({
+        id: versionId,
+        chapterId,
+        tenantId: ctx.tenantId,
+        projectId,
+        gitRef,
+        source: "writer",
+        createdByUserId: ctx.userId
+      })
+    );
+    const entered = reviewBarrier(),
+      resume = reviewBarrier();
+    const h = createHarness({
+      afterCall: () => {
+        entered.resolve();
+        return resume.promise;
+      }
+    });
+    const git = createGitStore();
+    const chapters = createDecisionService(git.store);
+    const second = createDecisionService(git.store);
+    const contents = "门🔑后  \r\n获救。\n";
+    const input = {
+      chapterId,
+      expectedRevision: chapterRevision,
+      expectedDraftRevision: 1,
+      expectedBaseGitRef: gitRef,
+      draftContentTemp: contents,
+      draftSessionId: createUuidV7()
+    };
+    const inspect = () => chapters.getWorkbench(ctx, chapterId);
+    const review = () =>
+      h.service.review(ctx, requestContext(), command(seed), commandContext(seed.autoReviewRequestId));
+    const running = review();
+    try {
+      await Promise.race([
+        entered.promise,
+        running.then(() => {
+          throw Error("未进入审核屏障");
+        })
+      ]);
+      expect(await inspect()).toMatchObject({
+        chapter: {
+          status: "REVIEWING",
+          currentVersionId: versionId,
+          revision: chapterRevision,
+          draftContentTemp: null
+        },
+        approval: null,
+        report: null
+      });
+      expect(await chapters.saveDraft(ctx, input)).toMatchObject({ draftRevision: 2 });
+      const draft = await second.getDraft(ctx, chapterId);
+      expect(draft).toMatchObject({
+        draftRevision: 2,
+        draftContentTemp: contents,
+        draftBaseChapterRevision: chapterRevision,
+        draftBaseGitRef: gitRef
+      });
+      expect(await inspect()).toMatchObject({
+        chapter: { status: "REVIEWING", draftContentTemp: contents },
+        report: null
+      });
+      resume.resolve();
+      expect(await running).toMatchObject({
+        replayed: false,
+        result: { id: h.reportId, reviewedChapterRevision: chapterRevision, reviewedGitRef: gitRef }
+      });
+      expect(await second.getDraft(ctx, chapterId)).toEqual(draft);
+      expect(await inspect()).toMatchObject({
+        chapter: { status: "USER_REVIEW", revision: chapterRevision + 1 },
+        approval: null,
+        report: { id: h.reportId }
+      });
+      // 另一页拿的旧版本不能凭刷新绕过原依据核对。
+      for (const [d, c, g, code] of [
+        [1, chapterRevision, null, "draft_revision_conflict"],
+        [2, chapterRevision, null, "revision_conflict"],
+        [2, chapterRevision + 1, null, "git_ref_conflict"],
+        [2, chapterRevision + 1, gitRef, "draft_base_conflict"]
+      ] as const) {
+        await expect(
+          second.saveDraft(ctx, {
+            ...input,
+            draftContentTemp: "另一页",
+            draftSessionId: createUuidV7(),
+            expectedDraftRevision: d,
+            expectedRevision: c,
+            expectedBaseGitRef: g
+          })
+        ).rejects.toMatchObject({ code: "chapter." + code });
+      }
+      expect(await second.getDraft(ctx, chapterId)).toEqual(draft);
+      await chapters.createReviewDecision(
+        ctx,
+        requestContext(),
+        {
+          chapterId,
+          chapterRevision: chapterRevision + 1,
+          reviewReportId: h.reportId,
+          decision: "APPROVED"
+        },
+        decisionCommandContext()
+      );
+      const approved = await inspect();
+      expect(approved).toMatchObject({
+        chapter: { status: "APPROVED", revision: chapterRevision + 2, currentVersionId: versionId },
+        approval: { versionId, reviewReportId: h.reportId },
+        report: { id: h.reportId }
+      });
+      expect(await second.getDraft(ctx, chapterId)).toEqual(draft);
+      const updated = {
+        ...input,
+        expectedDraftRevision: 2,
+        expectedRevision: chapterRevision + 2,
+        draftContentTemp: contents + "再改"
+      };
+      await expect(chapters.saveDraft(ctx, updated)).rejects.toMatchObject({
+        code: "chapter.draft_base_conflict"
+      });
+      expect(await second.saveDraft(ctx, { ...updated, adoptCurrentBase: true })).toMatchObject({
+        draftRevision: 3
+      });
+      expect(await review()).toMatchObject({ replayed: true });
+      expect(h.gateway.calls).toBe(1);
+      expect(await inspect()).toMatchObject({
+        chapter: {
+          draftContentTemp: updated.draftContentTemp,
+          draftBaseChapterRevision: chapterRevision + 2
+        },
+        approval: approved.approval,
+        report: approved.report
+      });
+      expect((await second.getChapterWithContent(ctx, chapterId)).content).toBe(CURRENT_BODY);
+      const rows = await client.system`select
+          (select count(*)::int from chapter_versions where chapter_id=${chapterId}) versions,
+          (select count(*)::int from review_reports where chapter_id=${chapterId}) reports,
+          (select count(*)::int from llm_usage_events where chapter_id=${chapterId}) calls`;
+      expect(rows).toEqual([{ versions: 1, reports: 1, calls: 1 }]);
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([running]);
+      await h.service.close();
     }
   });
 

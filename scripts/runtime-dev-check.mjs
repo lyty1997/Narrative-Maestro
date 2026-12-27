@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { interactiveCli } from "./lib/cli-input-mode.mjs";
 import { cancelledDuringStartup } from "./lib/process-group.mjs";
 import {
   managedNextEnvironment,
@@ -17,6 +18,49 @@ import {
 import { cleanupTestDirectory } from "./lib/test-directories.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const profile = process.argv[2] ?? "smoke";
+const cliAudit = profile === "cli-m1" || profile === "cli-activity";
+const noModels = cliAudit || profile === "handwrite";
+const interactive = interactiveCli(process.argv.slice(2));
+/** @param {string[]} names */
+function selectedEnvironment(names) {
+  /** @type {Record<string,string>} */
+  const selected = {};
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined) selected[name] = value;
+  }
+  return selected;
+}
+/** @type {NodeJS.ProcessEnv} */
+const plain = noModels
+  ? {
+      ...selectedEnvironment(["PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL"]),
+      NEXT_TELEMETRY_DISABLED: "1",
+      NODE_ENV: "development"
+    }
+  : process.env;
+const storage = noModels
+  ? selectedEnvironment(["SYSTEM_DATABASE_URL", "GITEA_BASE_URL", "GITEA_ADMIN_TOKEN", "GITEA_ORG"])
+  : {};
+/** @type {NodeJS.ProcessEnv} */
+const apiEnv = noModels
+  ? { ...plain, ...storage, ...selectedEnvironment(["APP_DATABASE_URL", "VALKEY_URL"]), NODE_ENV: "test" }
+  : process.env;
+/** @type {NodeJS.ProcessEnv} */
+const checkEnv = noModels
+  ? {
+      ...plain,
+      ...storage,
+      ...selectedEnvironment([
+        "NM_TEST_APP_ROLE",
+        "NM_TEST_CLUSTER_ID",
+        "DATABASE_URL",
+        "CHAPTERS_E2E_CHROME"
+      ]),
+      NODE_ENV: "test"
+    }
+  : process.env;
 const match = /^nm_test_app_([a-f0-9]{24})$/u.exec(process.env["NM_TEST_APP_ROLE"] ?? "");
 if (!match?.[1]) throw new Error("运行时检查必须使用本次专属测试资源");
 const leaf = `nm-runtime-${match[1]}`;
@@ -39,16 +83,37 @@ let stopTimer;
 /** @param {string} name @param {string[]} args @param {string} cwd @param {NodeJS.ProcessEnv} env */
 function start(name, args, cwd, env) {
   if (stopping || failed) throw new Error("运行时服务启动已取消");
-  const child = spawn(process.execPath, args, {
+  const audited = noModels && name === "API";
+  const command = audited
+    ? [
+        "--permission",
+        ...[
+          "node_modules",
+          "apps/api",
+          "packages",
+          "package.json",
+          "scripts/runtime-api.ts",
+          "scripts/lib"
+        ].map((path) => "--allow-fs-read=" + join(root, path)),
+        ...args,
+        "--audit-cli"
+      ]
+    : args;
+  const child = spawn(process.execPath, command, {
     cwd,
     env,
     shell: false,
-    stdio: ["ignore", "pipe", "inherit", "ipc"]
+    stdio: audited ? ["ignore", "pipe", "inherit", "ipc", "pipe"] : ["ignore", "pipe", "inherit", "ipc"]
   });
+  let report = "";
+  if (audited)
+    child.stdio[4]?.on("data", (chunk) => {
+      report = (report + String(chunk)).slice(0, 128);
+    });
   let origin = "";
   let outputTail = "";
   child.stdout?.on("data", (chunk) => {
-    process.stdout.write(chunk);
+    if (!noModels) process.stdout.write(chunk);
     if (name === "Web" && !origin) {
       outputTail = (outputTail + String(chunk)).slice(-8_192);
       origin = nextOriginFromLogs(outputTail) ?? "";
@@ -76,7 +141,10 @@ function start(name, args, cwd, env) {
       failed = true;
     });
     child.once("close", (code, signal) => {
-      const ok = stopping && (code === 0 || cancelledDuringStartup(child, origin !== "", signal));
+      const verified = !audited || report === "ready\nmodel=0 child=0\n";
+      if (!verified) console.error("API 未能证明模型调用和子进程均为零");
+      if (audited && verified) console.log("隔离 API 退出核对通过，模型计划及调用 0，派生进程 0。");
+      const ok = verified && stopping && (code === 0 || cancelledDuringStartup(child, origin !== "", signal));
       if (!ok) {
         failed = true;
         console.error(`${name} 异常退出（code=${String(code)} signal=${String(signal)}）。`);
@@ -85,7 +153,7 @@ function start(name, args, cwd, env) {
     });
   });
   children.push({ child, closed });
-  return () => origin;
+  return () => (!audited || report.startsWith("ready\n") ? origin : "");
 }
 function stop() {
   if (stopping) return;
@@ -116,8 +184,9 @@ try {
   await mkdir(join(output, "public"), { recursive: true });
   await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
-  const profile = process.argv[2] ?? "smoke";
-  const browser = profile === "chapters" || profile === "m1";
+  const cli = cliAudit || ["cli-pair", "cli-results", "cli-catalog", "cli-history"].includes(profile);
+  const browser = profile === "handwrite" || profile === "chapters" || profile === "m1" || cli;
+  const switches = { LOCAL_CLI_ENABLED: cli ? "true" : "false" };
   // 只有受管浏览器检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。
   const actor = browser
     ? {
@@ -131,11 +200,34 @@ try {
     "API",
     ["--experimental-transform-types", join(root, "scripts/runtime-api.ts")],
     root,
-    { ...process.env, ...actor }
+    { ...apiEnv, ...actor, ...switches }
   );
   while (!apiOrigin()) await waitForService();
   const api = apiOrigin();
-  const env = { ...process.env, WEB_API_PROXY_TARGET: api, NM_RUNTIME_API_URL: api };
+  // 同一租户内书名唯一。用第二个受管登录入口验证两位作者各自的同名作品。
+  /** @type {Record<string, string>} */
+  const second = {};
+  if (cli) {
+    const credentials = {
+      ...actor,
+      DEV_AUTH_EMAIL: `other-${match[1]}@example.test`,
+      DEV_AUTH_PASSWORD: crypto.randomUUID()
+    };
+    const peer = start(
+      "API",
+      ["--experimental-transform-types", join(root, "scripts/runtime-api.ts")],
+      root,
+      {
+        ...apiEnv,
+        ...credentials,
+        LOCAL_CLI_ENABLED: "false"
+      }
+    );
+    while (!peer()) await waitForService();
+    second["NM_PEER_API"] = peer();
+    second["NM_PEER_PASSWORD"] = credentials.DEV_AUTH_PASSWORD;
+  }
+  const env = { ...plain, ...switches, WEB_API_PROXY_TARGET: api, NM_RUNTIME_API_URL: api };
   const webOrigin = start(
     "Web",
     [join(webDirectory, "node_modules/next/dist/bin/next"), "dev", "--hostname", "127.0.0.1", "--port", "0"],
@@ -180,9 +272,30 @@ try {
   const check = spawn(
     process.execPath,
     browser
-      ? ["--experimental-transform-types", join(root, "scripts/e2e/chapters.ts"), profile]
+      ? [
+          "--experimental-transform-types",
+          join(
+            root,
+            "scripts/e2e",
+            interactive ? "cli-interactive.ts" : cli ? profile + ".ts" : "chapters.ts"
+          ),
+          profile
+        ]
       : [join(root, "scripts/runtime-check.mjs"), "--profile", profile],
-    { cwd: root, env: { ...env, ...actor, NM_RUNTIME_WEB_URL: web }, shell: false, stdio: "inherit" }
+    {
+      cwd: root,
+      env: {
+        ...checkEnv,
+        WEB_API_PROXY_TARGET: api,
+        ...actor,
+        ...second,
+        NM_RUNTIME_WEB_URL: web,
+        NM_RUNTIME_API_URL: api,
+        ...switches
+      },
+      shell: false,
+      stdio: "inherit"
+    }
   );
   /** @type {Promise<number>} */
   const checked = new Promise((resolvePromise) => {

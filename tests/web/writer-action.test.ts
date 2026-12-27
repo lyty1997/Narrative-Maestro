@@ -28,9 +28,40 @@ import {
 } from "../helpers/writer-fixture.ts";
 
 describe("#240 Writer 点击准入", () => {
+  it("第4章位置的安排确认给第18章后，只有第18章能生成", () => {
+    const original = writerSource(writerChapter({ chapter_number: 18 }));
+    const plan = { project_id: PROJECT, chapter_id: CHAPTER, match: "confirmed", rule: writerRule() };
+    const view = deriveWriterAction({ ...original, plan });
+    expect(view).toMatchObject({ kind: "ready", basis: { chapterNumber: 18, ruleId: RULE } });
+    expect(prepareWriterOperation(view, { ...original, plan: { ...plan, match: "position" } }).kind).toBe(
+      "blocked"
+    );
+    for (const wrong of [
+      { ...plan, chapter_id: OTHER },
+      { ...plan, project_id: OTHER },
+      { ...plan, match: null, rule: null },
+      { ...plan, rule: writerRule({ project_id: OTHER }) }
+    ]) {
+      expect(deriveWriterAction({ ...writerSource(), plan: wrong }).kind).toBe("unavailable");
+    }
+  });
+  it.each([
+    ["BACKLOG", null],
+    ["DRAFTING", "paused"],
+    ["REVISING", null]
+  ] as const)("%s 保存手稿后新旧按钮均不能生成", (status, draft_substate) => {
+    const source = writerSource(writerChapter({ status, draft_substate }));
+    const stale = deriveWriterAction(source);
+    expect(stale.kind).toBe("ready");
+    const saved = writerSource(
+      writerChapter({ status, draft_substate, has_unpublished_draft: true, draft_revision: 2 })
+    );
+    expect(deriveWriterAction(saved)).toEqual({ kind: "hidden" });
+    expect(prepareWriterOperation(stale, saved).kind).toBe("blocked");
+  });
   it.each([
     ["BACKLOG", null, "生成章节"],
-    ["REVISING", null, "按当前 Rule 重新生成"],
+    ["REVISING", null, "按本章安排重新生成"],
     ["DRAFTING", "paused", "重新生成"]
   ] as const)("%s.%s 每次显式点击产生新的完整操作", (status, draft_substate, label) => {
     const source = writerSource(writerChapter({ status, draft_substate }));
@@ -101,21 +132,21 @@ describe("#240 Writer 点击准入", () => {
     }
   });
 
-  it("只认唯一同项目、同卷、同章节号且细纲非空的权威 Rule", () => {
-    for (const rules of [
+  it("位置匹配仍只认唯一同项目、同卷、同章节号且细纲非空的安排", () => {
+    for (const rule of [
       undefined,
       [],
-      [null],
+      null,
       [writerRule(), writerRule({ id: OTHER })],
-      [writerRule({ detailed_outline: "  \u3000\n" })],
-      [writerRule({ detailed_outline: "" })],
-      [writerRule({ volume_id: OTHER })],
-      [writerRule({ project_id: OTHER })],
-      [writerRule({ chapter_number: 3 })],
-      [writerRule({ revision: 0 })],
-      [writerRule({ id: "unknown" })]
+      writerRule({ detailed_outline: "  \u3000\n" }),
+      writerRule({ detailed_outline: "" }),
+      writerRule({ volume_id: OTHER }),
+      writerRule({ project_id: OTHER }),
+      writerRule({ chapter_number: 3 }),
+      writerRule({ revision: 0 }),
+      writerRule({ id: "unknown" })
     ]) {
-      const current = { ...writerSource(), rules };
+      const current = { ...writerSource(), plan: { ...writerSource().plan, rule } };
       const view = deriveWriterAction(current);
       expect(view.kind).toBe("unavailable");
       expect(prepareWriterOperation(view, current).kind).toBe("blocked");
@@ -139,13 +170,13 @@ describe("#240 Writer 点击准入", () => {
       writerSource(writerChapter(), writerRule({ id: OTHER })),
       writerSource(writerChapter(), writerRule({ revision: 6 })),
       writerSource(writerChapter(), writerRule({ revision: 8 })),
-      { ...writerSource(), rules: undefined }
+      { ...writerSource(), plan: undefined }
     ];
     for (const current of cases) expect(prepareWriterOperation(view, current).kind).toBe("blocked");
   });
 
   it("旧的禁用视图不能借用刷新后的规则自动发起生成", () => {
-    const unavailable = deriveWriterAction({ ...writerSource(), rules: undefined });
+    const unavailable = deriveWriterAction({ ...writerSource(), plan: undefined });
     expect(prepareWriterOperation(unavailable, writerSource())).toEqual({
       kind: "blocked",
       reason: "unavailable"
@@ -165,7 +196,7 @@ describe("#240 Writer 点击准入", () => {
     if (next.kind !== "start") throw new Error("应允许生成");
     const operation = next.operation;
     source.chapter.revision++;
-    source.rules.splice(0, 1, writerRule({ revision: 8 }));
+    source.plan.rule = writerRule({ revision: 8 });
     const replay = requireWriterOperation(operation);
     expect(replay.body).toEqual({
       chapter_revision: 2,

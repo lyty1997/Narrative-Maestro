@@ -21,7 +21,12 @@ import type { CommandContext, TenantContext } from "../context.ts";
 import type { AuthRepository } from "../repositories/auth-repository.ts";
 import type { AutoReviewScanRepository } from "../repositories/auto-review-scan-repository.ts";
 import type { AutoReviewProjectionRepository } from "../repositories/auto-review-projection-repository.ts";
+import type { WritingAttemptRepository } from "../repositories/writing-attempts.ts";
+import type { WritingRepository } from "../repositories/writing-repository.ts";
+import type { MaterialRepository } from "../repositories/material-repository.ts";
+import type { CatalogRepository } from "../repositories/catalog-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
+import type { CliRepository, CliIdentityReader } from "../repositories/cli-repository.ts";
 import type { ChapterVersionRepository } from "../repositories/chapter-version-repository.ts";
 import type { ConversationRepository } from "../repositories/conversation-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
@@ -40,12 +45,17 @@ import * as schema from "./schema.ts";
 
 // 绑定到单一事务 + RLS ctx 的 Repository 工厂（§5.2）。
 export interface TenantDb {
+  cli: CliRepository;
   projects: ProjectRepository;
   conversations: ConversationRepository;
   volumes: VolumeRepository;
   rules: RuleRepository;
   outlines: OutlineRepository;
   chapters: ChapterRepository;
+  catalog: CatalogRepository;
+  materials: MaterialRepository;
+  writings: WritingRepository;
+  writingAttempts: WritingAttemptRepository;
   // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
   chapterVersions: ChapterVersionRepository;
   // Reviewer 完整内部报告历史；#130 与事件/章节状态在本 tenant transaction 内原子组合。
@@ -60,6 +70,7 @@ export interface TenantDb {
 // 系统事务：仅 migration / maintenance / 测试 fixture（§5.3），不绕 RLS 跑普通业务。
 // 系统池仅开放 bootstrap/auth 和自动审核最小只读工作集；业务写入必须走 withTenantTransaction。
 export interface SystemDb {
+  cliIdentity: CliIdentityReader;
   tenants: TenantRepository;
   // auth：sessions / users 读写（方案甲后端自管 session）。与 tenants 同属系统池——都是全局无 RLS 表，
   // 登录期还没 tenantId，必须 BYPASSRLS 才能按 user/session 查。不暴露业务 project/chapter（见上注）。
@@ -72,6 +83,8 @@ export type TenantTransactionFn<T> = (tx: TenantDb) => Promise<T>;
 export type SystemTransactionFn<T> = (tx: SystemDb) => Promise<T>;
 
 export interface TenantTransactionOptions {
+  /** 需要将多条只读查询合并成同一时点时使用。不会放宽写事务。 */
+  readonly readSnapshot?: true;
   /** 当前 tenant transaction 的单条 SQL 上限；省略时沿用 app pool 的全局 statement_timeout。 */
   readonly statementTimeoutMs?: number;
 }
@@ -235,13 +248,16 @@ export function createPgTransactions(deps: Readonly<PgTransactionDeps>): PgTrans
   const systemDb = drizzle(deps.client.system, { schema });
 
   const withTenantTransaction: WithTenantTransaction = (ctx, fn, options) =>
-    appDb.transaction(async (tx) => {
-      if (options?.statementTimeoutMs !== undefined) {
-        await setLocalStatementTimeout(tx, options.statementTimeoutMs);
-      }
-      await setTenantSession(tx, ctx);
-      return fn(deps.buildTenantDb(tx));
-    });
+    appDb.transaction(
+      async (tx) => {
+        if (options?.statementTimeoutMs !== undefined) {
+          await setLocalStatementTimeout(tx, options.statementTimeoutMs);
+        }
+        await setTenantSession(tx, ctx);
+        return fn(deps.buildTenantDb(tx));
+      },
+      options?.readSnapshot ? { isolationLevel: "repeatable read", accessMode: "read only" } : undefined
+    );
 
   const withSystemTransaction: WithSystemTransaction = (fn) =>
     systemDb.transaction(async (tx) => fn(deps.buildSystemDb(tx)));

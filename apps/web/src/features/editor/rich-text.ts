@@ -31,7 +31,7 @@ export function mountRichText(element: HTMLElement, initial: RichDocument, handl
     injectCSS: false,
     enablePasteRules: false,
     editorProps: {
-      attributes: { role: "textbox", "aria-multiline": "true", "aria-label": "富文本正文", lang: "zh-CN" },
+      attributes: { role: "textbox", "aria-multiline": "true", "aria-label": "正文编辑区", lang: "zh-CN" },
       handlePaste(_view, event) {
         const data = event.clipboardData;
         if (!data) return false;
@@ -40,7 +40,7 @@ export function mountRichText(element: HTMLElement, initial: RichDocument, handl
           data.files.length ||
           /<(?:table|img|video|audio|iframe|svg|math)\b/iu.test(data.getData("text/html"))
         ) {
-          handlers.reject("粘贴含有暂不支持的表格或媒体。请在源码中保留原文。");
+          handlers.reject("这里暂不支持粘贴表格、图片或影音。要粘贴原文，请先点「显示格式标记」。");
           return true;
         }
         return false;
@@ -64,7 +64,7 @@ export function mountRichText(element: HTMLElement, initial: RichDocument, handl
         // 选区和焦点不触及正文。撤销到同一棵树时交还最初字节，保留 CRLF 和原标记。
         const markdown = doc.eq(original) ? initial.source : serializeMarkdown(doc);
         if (markdown === null) {
-          handlers.reject("当前格式无法保真保存，请在源码中编辑。");
+          handlers.reject("这种格式无法原样保存。请点「显示格式标记」后再修改。");
           return false;
         }
         const issue = checkDraftText(markdown);

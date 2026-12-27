@@ -39,6 +39,7 @@ import { appendAutoReviewRequest, reviewSubmissionStream } from "./auto-review-t
 import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
 import { ChapterReviewResubmittedV1Schema } from "../domain/auto-review-events.ts";
 import type { ChapterReviewOperationContext } from "./chapter-review-basis.ts";
+import { linkStatus } from "./chapter-plan.ts";
 import { requireReviewedCurrentRule } from "./chapter-review-basis.ts";
 import {
   applySubmitForReview,
@@ -190,7 +191,9 @@ export function buildVersionUowOptions<E>(args: {
 export function buildContentSafetyAudit(args: {
   readonly ctx: TenantContext;
   readonly requestContext: RequestContext;
-  readonly chapterId: ChapterId;
+  readonly actorType?: "user" | "director";
+  /** 只讨论作品时没有目标章，按当前作品登记。 */
+  readonly chapterId: ChapterId | null;
   readonly resolveBlockedProjectId: () => ProjectId | null;
 }): IdempotentFinalFailureFn {
   return async (tx, error) => {
@@ -205,9 +208,12 @@ export function buildContentSafetyAudit(args: {
       tenantId: args.ctx.tenantId,
       projectId,
       kind: "content_safety.blocked",
-      actorType: "user",
+      actorType: args.actorType ?? "user",
       actorId: args.ctx.userId,
-      entityRef: { kind: "chapter", id: args.chapterId },
+      entityRef:
+        args.chapterId === null
+          ? { kind: "project", id: projectId }
+          : { kind: "chapter", id: args.chapterId },
       payload: {
         source: error.source,
         severity: error.severity,
@@ -295,12 +301,16 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
   };
   // ── tx2：业务原子写（§4.2 / §6.1）。effect = 钩子产出 ──
   return async (tx, effect) => {
-    // 外部写期间不能持有 PG 锁。版本登记、清稿或送审前先锁住仍可见的归属项目。
+    // 与侧栏保存、确认关联同序。先锁章再核对安排，否则侧栏升级 Rule 锁时会和版本写章互等。
     await requireOwningProject(tx, effect.projectId, chapterId, "share");
+    const locked = await tx.chapters.lockChapterForDraftWrite(chapterId);
+    if (locked?.projectId !== effect.projectId)
+      throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
     if (!submitForReview) {
-      const chapter = await requireVisibleChapter(tx, chapterId);
-      // 与 Writer 一致，先锁 Rule 再锁章节，避免 Rule PATCH 越过最终提交边界。
-      await requireReviewedCurrentRule(tx, chapter, true);
+      await requireReviewedCurrentRule(tx, locked, true);
+    } else if (effect.reviewBasis !== null) {
+      if ((await linkStatus(tx, locked, effect.reviewBasis.rule_id)) === "conflict")
+        throw new DomainError("rule.not_found", { params: { rule_id: effect.reviewBasis.rule_id } });
     }
     // step0 无变化短路（D10 / review #1）：reused 且版本行已存在 → 不新增版本/事件，按操作语义收口后返回既有版本。
     if (effect.versionAction !== "created") {
@@ -367,7 +377,11 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
     const streamId = submitForReview ? await reviewSubmissionStream(tx, updated) : undefined;
     const cause = await plan.appendEvent(tx, effect, updated.id, streamId);
     // step4 submit_for_review 迁移（与短路分支共用 helper）。
-    const finalChapter = await requestReview(tx, updated, effect, cause);
+    // insertVersion 把刚登记的准确版本写回原章。未送审时也要返回同一事务的最终行。
+    const finalChapter = submitForReview
+      ? await requestReview(tx, updated, effect, cause)
+      : await requireVisibleChapter(tx, chapterId);
+    if (finalChapter.currentVersionId !== version.id) throw chapterWriteInvariant("正式版本与章节登记不一致");
     return { chapter: finalChapter, version, commitMessage };
   };
 }
@@ -403,7 +417,8 @@ export function createChapterOp(
     },
     async (tx) => {
       // 校验父项目属当前 tenant（RLS + service 双保险）：不存在 / 软删 / 跨租户 RLS 返 null → project.not_found。
-      const project = await tx.projects.findProjectById(command.projectId);
+      // 先锁作品再分配内部定位，避免并发建章持有外键锁后反向升级目录锁。
+      const project = await tx.projects.lockActiveProjectById(command.projectId, "update");
       if (project?.deletedAt !== null) {
         throw new DomainError("project.not_found", { params: { project_id: command.projectId } });
       }
@@ -431,7 +446,8 @@ export function createChapterOp(
         if (
           rule?.projectId !== command.projectId ||
           rule.chapterNumber !== command.chapterNumber ||
-          rule.volumeId !== volume.id
+          rule.volumeId !== volume.id ||
+          (await tx.materials.links(command.projectId, ruleId)).length > 0
         ) {
           throw new DomainError("rule.not_found", { params: { rule_id: ruleId } });
         }

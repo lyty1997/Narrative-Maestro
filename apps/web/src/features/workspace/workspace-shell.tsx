@@ -18,6 +18,8 @@ import { presentProjectStatus } from "../../api/statuses.ts";
 import { useWorkspaceUiStore } from "../../stores/workspace-ui-store.ts";
 import { AppState } from "../../ui/app-state.tsx";
 import { LogoutButton } from "../auth/components.tsx";
+import { LocalCliContext } from "../cli/local-context.ts";
+import { ExternalAssistant } from "../cli/external-assistant.tsx";
 import {
   WorkspaceActivityPublisherProvider,
   type WorkspaceActivityPresentation,
@@ -192,7 +194,7 @@ function WorkspaceShellScaffold({
       >
         <aside
           aria-hidden={loading ? "true" : undefined}
-          aria-label={loading ? undefined : "项目工作台导航"}
+          aria-label={loading ? undefined : "创作工作台导航"}
           className={styles["sidebar"]}
         >
           <div className={styles["sidebarHeader"]}>
@@ -205,7 +207,7 @@ function WorkspaceShellScaffold({
                 </span>
               </div>
             ) : (
-              <Link className={styles["brandLink"]} href="/projects" aria-label="返回项目列表">
+              <Link className={styles["brandLink"]} href="/projects" aria-label="返回作品列表">
                 <span className={styles["brandMark"]} aria-hidden="true">
                   NM
                 </span>
@@ -293,7 +295,7 @@ function WorkspaceShellScaffold({
                   书
                 </span>
                 <Link href="/projects" className={styles["sidebarFooterCopy"]}>
-                  返回项目列表
+                  返回作品列表
                 </Link>
               </>
             )}
@@ -377,12 +379,12 @@ function WorkspaceShellScaffold({
               </dd>
             </div>
             <div>
-              <dt>当前模块</dt>
+              <dt>正在查看</dt>
               <dd>
                 {loading ? (
                   <span className={`${styles["loadingBlock"]} ${styles["loadingActivityValue"]}`} />
                 ) : (
-                  (currentNavItem?.label ?? "未识别入口")
+                  (currentNavItem?.label ?? "页面不可用")
                 )}
               </dd>
             </div>
@@ -393,8 +395,8 @@ function WorkspaceShellScaffold({
               <AppState
                 model={{
                   kind: "loading",
-                  title: "正在打开项目工作台",
-                  description: "正在读取当前项目的权威标题与阶段。",
+                  title: "正在打开作品",
+                  description: "正在加载书名和创作进度。",
                   skeletonRows: 3
                 }}
               />
@@ -403,7 +405,7 @@ function WorkspaceShellScaffold({
                 model={{
                   kind: "not_found",
                   title: "找不到该工作台入口",
-                  description: "当前地址不属于 M1 已注册的创作模块。",
+                  description: "请从工作台选择要打开的页面。",
                   actions: []
                 }}
               />
@@ -476,13 +478,13 @@ export function WorkspaceProjectBoundary({
           <AppState
             model={{
               kind: "not_found",
-              title: "找不到该项目",
-              description: "项目可能已删除，或不属于当前工作区。",
+              title: "找不到这本书",
+              description: "这本书可能已删除，或不在当前账号下。",
               actions: [
                 {
                   kind: "action",
                   id: "back-to-projects",
-                  label: "返回项目列表",
+                  label: "返回作品列表",
                   intent: "primary",
                   onSelect: onBackToProjects
                 }
@@ -499,7 +501,7 @@ export function WorkspaceProjectBoundary({
             model={{
               kind: "unauthorized",
               title: "登录状态已失效",
-              description: "正在隔离旧项目数据并转到登录页。",
+              description: "正在转到登录页。",
               actions: []
             }}
           />
@@ -511,7 +513,7 @@ export function WorkspaceProjectBoundary({
         <AppState
           model={{
             kind: "error",
-            title: "项目工作台加载失败",
+            title: "暂时无法打开作品",
             error: query.error,
             actions: [
               {
@@ -537,7 +539,7 @@ export function WorkspaceProjectBoundary({
         <AppState
           model={{
             kind: "error",
-            title: "项目工作台状态异常",
+            title: "暂时无法打开作品",
             error: new WorkspaceShellStateError("Project detail query 未提供可发布的成功资源"),
             actions: []
           }}
@@ -552,7 +554,7 @@ export function WorkspaceProjectBoundary({
         <AppState
           model={{
             kind: "error",
-            title: "项目工作台身份异常",
+            title: "无法确认要打开的作品",
             error: new ProjectDetailContractError(
               "project_id_mismatch",
               "Project detail query 发布了其它 URL 身份的项目"
@@ -581,8 +583,9 @@ export function WorkspaceProjectBoundary({
 
 export function WorkspaceShell({
   children,
+  localCli = false,
   projectId
-}: Readonly<{ children: React.ReactNode; projectId: string }>): React.ReactElement {
+}: Readonly<{ children: React.ReactNode; projectId: string; localCli?: boolean }>): React.ReactElement {
   const canonicalProjectId = requireCanonicalShellProjectId(projectId);
   const query = useProjectDetail(canonicalProjectId);
   const pathname = useAppPathname();
@@ -605,7 +608,16 @@ export function WorkspaceShell({
 
   return (
     <WorkspaceProjectBoundary
-      accountAction={<LogoutButton />}
+      accountAction={
+        localCli && query.project?.id === canonicalProjectId ? (
+          <div className={styles["localActions"]}>
+            <ExternalAssistant key={canonicalProjectId} project={query.project} />
+            <LogoutButton />
+          </div>
+        ) : (
+          <LogoutButton />
+        )
+      }
       onBackToProjects={backToProjects}
       onToggleSidebar={toggleSidebar}
       pathname={pathname}
@@ -613,7 +625,7 @@ export function WorkspaceShell({
       query={query}
       sidebarCollapsed={sidebarCollapsed}
     >
-      {children}
+      <LocalCliContext.Provider value={localCli}>{children}</LocalCliContext.Provider>
     </WorkspaceProjectBoundary>
   );
 }

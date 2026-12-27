@@ -10,13 +10,29 @@
  * 真相源仍是手写的 `migrations/0001_business_foundation.sql`（索引 / 约束 / RLS / 触发器以它为准）；
  * 本文件只把「表 + 列类型 + 枚举」翻成 Drizzle 类型，供 Repository（A.05-4）写带类型的查询。
  * 二者一致性由测试守护：枚举值由 `tests/core/db/schema-enum-consistency.test.ts`（Drizzle pgEnum == migration CREATE TYPE == 契约 zod 枚举）；
- * 列名 / 可空由 `tests/db-integration/schema-guards.test.ts`（Drizzle 列 vs 真 PG information_schema）。类型 / 默认值仍需人工与 migration 核对。
+ * 列名 / 可空由 `tests/db-integration/schema-guards.test.ts`（Drizzle 列 vs 真 PG pg_catalog）。类型 / 默认值仍需人工与 migration 核对。
  *
  * 手写迁移是约束真相源，不用 drizzle-kit 生成 migration。仅镜像有专项一致性测试的 L2 CHECK。
  * auth 表：M1 方案甲后端自管 session，故 `users` / `sessions` 镜像在此（供 AuthRepository 写带类型查询）；
  * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
+import type {
+  WritingBasis,
+  WritingReference,
+  WritingAction,
+  WritingPlan,
+  WritingStatus
+} from "../domain/director-writing.ts";
 import { sql } from "drizzle-orm";
+import type {
+  MaterialOriginal,
+  MaterialKind,
+  ReferencePurpose,
+  StageOperation,
+  RetentionOperation
+} from "../repositories/material-history.ts";
+import type { SourceRange } from "../domain/records.ts";
+import type { PlanOriginal } from "../repositories/material-repository.ts";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   bigint,
@@ -29,6 +45,7 @@ import {
   jsonb,
   pgEnum,
   pgTable,
+  pgView,
   primaryKey,
   text,
   timestamp,
@@ -161,6 +178,12 @@ export const projects = pgTable("projects", {
     .default(30000000),
   currency: currencyCodeEnum("currency").notNull().default("CNY"),
   gitRepoPath: text("git_repo_path").notNull(),
+  catalogRevision: integer("catalog_revision").notNull().default(1),
+  storyOrderRevision: integer("story_order_revision").notNull().default(1),
+  chapterNumbering: text("chapter_numbering")
+    .$type<"continuous" | "per_volume">()
+    .notNull()
+    .default("continuous"),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
@@ -214,6 +237,8 @@ export const conversationMessages = pgTable("conversation_messages", {
     .notNull()
     .references(() => conversations.id, { onDelete: "restrict" }),
   sequence: integer("sequence").notNull(),
+  workspaceContext: jsonb("workspace_context").$type<WritingBasis>(),
+  proposal: jsonb("proposal").$type<WritingReference>(),
   role: conversationMessageRoleEnum("role").notNull(),
   content: text("content").notNull(),
   taskId: uuid("task_id").notNull(),
@@ -222,6 +247,51 @@ export const conversationMessages = pgTable("conversation_messages", {
     onDelete: "restrict"
   }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const directorWritings = pgTable("director_writings", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterId: uuid("chapter_id").notNull(),
+  conversationId: uuid("conversation_id").notNull(),
+  replyId: uuid("reply_id").notNull().unique(),
+  writerTaskId: uuid("writer_task_id").notNull().unique(),
+  traceId: uuid("trace_id").notNull(),
+  action: text("action").$type<WritingAction>().notNull(),
+  plan: jsonb("plan").$type<WritingPlan>().notNull(),
+  basis: jsonb("basis").$type<WritingBasis>().notNull(),
+  status: text("status").$type<WritingStatus>().notNull().default("queued"),
+  generation: integer("generation").notNull().default(0),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, precision: 3 }),
+  failureCode: text("failure_code"),
+  resultText: text("result_text"),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
+});
+
+export const writingAttempts = pgTable("writing_attempts", {
+  callId: uuid("call_id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  writerTaskId: uuid("writer_task_id").notNull(),
+  generation: integer("generation").notNull(),
+  attemptNo: integer("attempt_no").notNull(),
+  provider: text("provider").notNull(),
+  model: text("model").notNull(),
+  periodMonth: date("period_month").notNull(),
+  maxInputTokens: integer("max_input_tokens").notNull(),
+  maxOutputTokens: integer("max_output_tokens").notNull(),
+  pricing: jsonb("pricing").notNull(),
+  reservedMicrounits: bigint("reserved_microunits", { mode: "number" }).notNull().default(0),
+  usageId: uuid("usage_id").unique(),
+  finishReason: text("finish_reason"),
+  responseSeen: boolean("response_seen").notNull().default(false),
+  unexecutedReceipt: uuid("unexecuted_receipt").unique(),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true, precision: 3 })
 });
 
 export const volumes = pgTable("volumes", {
@@ -267,6 +337,103 @@ export const rules = pgTable("rules", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+const pointIdentity = () => ({
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull()
+});
+const materialRevision = () => ({
+  kind: text("kind").$type<MaterialKind>().notNull(),
+  materialId: uuid("material_id").notNull(),
+  revision: integer("revision").notNull(),
+  chapterRevision: integer("chapter_revision"),
+  catalogRevision: integer("catalog_revision").notNull()
+});
+export const materialSnapshots = pgTable("material_snapshots", {
+  ...pointIdentity(),
+  ...materialRevision(),
+  original: jsonb("original").$type<MaterialOriginal>().notNull(),
+  sourceRanges: jsonb("source_ranges").$type<readonly SourceRange[]>().notNull(),
+  chapterId: uuid("chapter_id").generatedAlwaysAs(sql`CASE WHEN kind='manuscript' THEN material_id END`),
+  outlineId: uuid("outline_id").generatedAlwaysAs(sql`CASE WHEN kind='outline' THEN material_id END`),
+  ruleId: uuid("rule_id").generatedAlwaysAs(sql`CASE WHEN kind='chapter_plan' THEN material_id END`),
+  versionId: uuid("version_id").generatedAlwaysAs(sql`(original->>'versionId')::uuid`),
+  gitRef: text("git_ref").generatedAlwaysAs(sql`original->>'gitRef'`)
+});
+export const materialPoints = pgTable("material_points", {
+  ...pointIdentity(),
+  snapshotId: uuid("snapshot_id").notNull(),
+  operation: text("operation").$type<RetentionOperation>().notNull(),
+  name: text("name"),
+  traceId: uuid("trace_id"),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
+});
+export const draftAdoptions = pgTable("draft_adoptions", {
+  ...pointIdentity(),
+  chapterId: uuid("chapter_id").notNull(),
+  writingId: uuid("writing_id"),
+  cliContributionId: uuid("cli_contribution_id"),
+  beforeVersionId: uuid("before_version_id").notNull(),
+  chapterRevision: integer("chapter_revision").notNull(),
+  draftRevision: integer("draft_revision").notNull(),
+  resultRevision: integer("result_revision").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
+});
+export const materialReferences = pgTable(
+  "material_references",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    userId: uuid("user_id").notNull(),
+    projectId: uuid("project_id").notNull(),
+    kind: text("kind").$type<MaterialKind>().notNull(),
+    materialId: uuid("material_id").notNull(),
+    purpose: text("purpose").$type<ReferencePurpose>().notNull(),
+    referenceId: uuid("reference_id").notNull(),
+    snapshotId: uuid("snapshot_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
+  },
+  (t) => [
+    primaryKey({
+      columns: [t.tenantId, t.userId, t.projectId, t.kind, t.materialId, t.purpose, t.referenceId]
+    })
+  ]
+);
+export const materialStages = pgTable("material_stages", {
+  ...pointIdentity(),
+  kind: text("kind").$type<MaterialKind>().notNull(),
+  materialId: uuid("material_id").notNull(),
+  editDay: date("edit_day").notNull(),
+  snapshotId: uuid("snapshot_id").notNull(),
+  operation: text("operation").$type<StageOperation>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull()
+});
+export const materialHistory = pgView("material_history", {
+  ...pointIdentity(),
+  ...materialRevision(),
+  snapshotId: uuid("snapshot_id"),
+  chapterId: uuid("chapter_id"),
+  operation: text("operation").$type<RetentionOperation | StageOperation | "link">().notNull(),
+  name: text("name"),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull()
+}).existing();
+
+export const materialVersions = pgTable("material_versions", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  ruleId: uuid("rule_id").notNull(),
+  chapterId: uuid("chapter_id").notNull(),
+  revision: integer("revision").notNull(),
+  chapterRevision: integer("chapter_revision").notNull(),
+  catalogRevision: integer("catalog_revision").notNull(),
+  operation: text("operation").$type<"link">().notNull(),
+  original: jsonb("original").$type<PlanOriginal>().notNull(),
+  traceId: uuid("trace_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
+});
+
 export const chapters = pgTable(
   "chapters",
   {
@@ -282,13 +449,24 @@ export const chapters = pgTable(
       .notNull()
       .references(() => volumes.id, { onDelete: "restrict" }),
     chapterNumber: integer("chapter_number").notNull(),
+    filePath: text("file_path")
+      .generatedAlwaysAs(
+        sql`'chapters/v01/ch' || repeat('0', greatest(0, 3-length(chapter_number::text))) || chapter_number::text || '.md'`
+      )
+      .notNull(),
+    catalogPosition: integer("catalog_position").notNull(),
+    importedNumber: text("imported_number"),
+    inMainOrder: boolean("in_main_order").notNull().default(true),
+    inStory: boolean("in_story").notNull().default(true),
     title: text("title").notNull(),
     status: chapterStatusEnum("status").notNull().default("BACKLOG"),
     draftSubstate: draftSubstateEnum("draft_substate"),
     gitRef: text("git_ref"),
+    currentVersionId: uuid("current_version_id"),
     storyArcId: uuid("story_arc_id"),
     summary: text("summary"),
     draftContentTemp: text("draft_content_temp"),
+    draftSources: jsonb("draft_sources").$type<readonly SourceRange[]>(),
     // draft_revision：草稿乐观锁，与主行 revision 分离，初值 1。
     draftRevision: integer("draft_revision").notNull().default(1),
     draftSessionId: uuid("draft_session_id"),
@@ -314,6 +492,21 @@ export const chapters = pgTable(
     )
   ]
 );
+
+export const chapterDecisions = pgTable("chapter_decisions", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterId: uuid("chapter_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  versionId: uuid("version_id").notNull(),
+  gitRef: text("git_ref").notNull(),
+  mode: text("mode").$type<"reviewed" | "direct" | "imported" | "invalidated">().notNull(),
+  reviewReportId: uuid("review_report_id"),
+  approvedEventId: uuid("approved_event_id"),
+  invalidatesId: uuid("invalidates_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
 
 export const chapterVersions = pgTable("chapter_versions", {
   id: uuid("id").primaryKey(),
@@ -497,4 +690,80 @@ export const idempotencyKeys = pgTable("idempotency_keys", {
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const cliGrants = pgTable("cli_grants", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterId: uuid("chapter_id"),
+  pairCode: text("pair_code").notNull(),
+  pairSessionId: uuid("pair_session_id"),
+  sessionDigest: text("session_digest").notNull(),
+  basisId: uuid("basis_id").notNull(),
+  question: text("question").notNull(),
+  materials: jsonb("materials").notNull(),
+  target: jsonb("target"),
+  allowed: text("allowed").array().notNull(),
+  directorChat: boolean("director_chat").notNull().default(false),
+  historyMessageIds: uuid("history_message_ids").array().notNull().default([]),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  lastAuthorActivityAt: timestamp("last_author_activity_at", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  retiredAt: timestamp("retired_at", { withTimezone: true })
+});
+
+export const cliDirectorTurns = pgTable("cli_director_turns", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  grantId: uuid("grant_id").notNull(),
+  basisId: uuid("basis_id").notNull(),
+  conversationId: uuid("conversation_id").notNull(),
+  expectedRevision: integer("expected_revision").notNull(),
+  clientMessageId: uuid("client_message_id").notNull(),
+  question: text("question").notNull(),
+  operationId: uuid("operation_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .default(sql`clock_timestamp()`),
+  source: text("source").notNull().default("external_cli"),
+  replyOperationId: uuid("reply_operation_id"),
+  userMessageId: uuid("user_message_id"),
+  assistantMessageId: uuid("assistant_message_id"),
+  executor: text("executor"),
+  answeredAt: timestamp("answered_at", { withTimezone: true })
+});
+export const cliCatalogGrants = pgTable("cli_catalog_grants", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  pairCode: text("pair_code").notNull(),
+  pairSessionId: uuid("pair_session_id"),
+  sessionDigest: text("session_digest").notNull(),
+  projectIds: uuid("project_ids").array().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  lastAuthorActivityAt: timestamp("last_author_activity_at", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  revokedAt: timestamp("revoked_at", { withTimezone: true })
+});
+
+export const cliContributions = pgTable("cli_contributions", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  grantId: uuid("grant_id").notNull(),
+  basisId: uuid("basis_id").notNull(),
+  operationId: uuid("operation_id").notNull(),
+  kind: text("kind").notNull(),
+  executor: text("executor"),
+  body: text("body").notNull(),
+  source: text("source").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .default(sql`clock_timestamp()`)
 });

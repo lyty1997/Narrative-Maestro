@@ -154,6 +154,7 @@ Writer 依据任务中的计划执行整章写作、续写或改写。缺少作�
 
 候选仅写回对应委托结果。不得复用正式生成收尾的自动提交、状态迁移或送审，也不得直接替换本机或服务端工作稿。
 原有 `writer_chapter_draft` 和 §6 正式生成流仍有独立的细纲、流式输出、审核和提交要求。启动时按[接口 §10.1](../api/m1-api-contract.md)拒绝覆盖已同步的工作稿，包括作者留空的草稿。
+在模型和文件准备前拒绝已知有稿。启动短事务再次按目录、原章、安排顺序加锁，持有原章写锁核实无稿后才进入 streaming。手写先成功时本次生成没有模型、提交或送审，生成先成功时迟到的手写保留本机副本。
 
 委托按主回复、写作任务、物理尝试分别保留身份与执行权。结果完整且原交回者具备执行权时，若只有手稿发生变化，无论先交回还是先改稿，重开均可按原依据比较，不能直接写回。未派发、无权交回、撤权、残缺或检查未通过均不可交付。外呼未知仅核对，重登不重新派发。
 
@@ -294,6 +295,9 @@ M1 Writer 仍须遵守所有正文 commit 的 L3 内容安全门禁：terminal u
 完整聚合输出，扫描通过后在 Gitea 写入前再次验 owner，才按任务开始时的 expected base 提交。随机 owner token 不是 fencing token；迟到任务还必须
 由 Gitea base guard 与 PG revision CAS 拒绝。若 Gitea 已写而 PG 结果不明，只能用持久化 task identity、commit
 trailer、正文 hash 与 usage 证据恢复，不得重新调用模型后按“文本相似”猜测复用。
+
+正式生成期间以作者新确认的归属为准。按[接口 §7.5](../api/m1-api-contract.md#75-chapters--draft--versions)在准备检查点和最终事务内核对原章、原安排。
+冲突则暂停旧任务，Git 已写时保留对账证据。只改安排内容仍按任务开始时的依据送审。
 
 首次进入 `DRAFTING.streaming` 的事务同时追加 `chapter.status_changed` v2，携带该 task 实际消费的完整
 `review_basis`（含 Rule identity、revision、细纲、写作约束、钩子和有序 intent IDs）。该事件不含章节正文或 prompt。

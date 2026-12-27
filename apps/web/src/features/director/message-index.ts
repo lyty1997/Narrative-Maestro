@@ -5,6 +5,7 @@
  */
 
 import type { DirectorMessageResource } from "@narrative-maestro/shared";
+import { equalOperationJson, freezeOperationJson } from "../../api/operation-utils.ts";
 
 type Message = Readonly<DirectorMessageResource>;
 type UserMessage = Extract<Message, { role: "user" }>;
@@ -26,7 +27,8 @@ export class DirectorHistoryIntegrityError extends Error {
     if (snapshot) {
       this.#snapshot = Object.freeze({
         messages: Object.freeze(snapshot.messages.map(freezeMessage)),
-        hasNextPage: snapshot.hasNextPage
+        hasNextPage: snapshot.hasNextPage,
+        ...(snapshot.includesWorkspace === undefined ? {} : { includesWorkspace: snapshot.includesWorkspace })
       });
     }
   }
@@ -40,15 +42,34 @@ export class DirectorHistoryIntegrityError extends Error {
 export interface DirectorHistorySnapshot {
   readonly messages: readonly Message[];
   readonly hasNextPage: boolean;
+  /** false 表示不带章节信息的旧投影，不能核实本章委托。 */
+  readonly includesWorkspace?: boolean;
 }
 
 function freezeMessage(message: Message): Message {
-  return Object.isFrozen(message) ? message : Object.freeze({ ...message });
+  const copy = Object.isFrozen(message) ? message : structuredClone(message);
+  freezeOperationJson(copy);
+  return copy;
 }
 
 function sameMessage(a: Message, b: Message): boolean {
-  // 两行均经同一个 strict wire schema 校验，每个字段都是标量；重复 ID 必须保留完整原文及信封。
-  return Object.entries(a).every(([field, value]) => Reflect.get(b, field) === value);
+  // 同一行可以分别来自 POST 与历史 GET，选段与候选引用也要按值比较。
+  return equalOperationJson(a, b);
+}
+
+/** 普通和带来源的历史不含章节扩展，只让同一投影的完整信封互相比较。 */
+export function plainDirectorMessage(message: Message): Message {
+  if (message.role === "user" && message.workspace) {
+    const plain = { ...message };
+    delete plain.workspace;
+    return plain;
+  }
+  if (message.role === "director" && message.proposal) {
+    const plain = { ...message };
+    delete plain.proposal;
+    return plain;
+  }
+  return message;
 }
 
 /** 只有本次完整 GET 涵盖的行能证明其 target 缺失；较早的空 GET 不能否定别次观察到的消息。 */
@@ -100,7 +121,8 @@ export class DirectorMessageIndex {
       if (
         target.role !== "user" ||
         target.task_id !== message.task_id ||
-        target.sequence >= message.sequence
+        target.sequence >= message.sequence ||
+        (message.proposal && (!target.workspace || target.workspace.action === "discuss"))
       ) {
         throw new DirectorHistoryIntegrityError("invalid_target", message.id);
       }

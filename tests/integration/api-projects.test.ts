@@ -43,7 +43,10 @@ import {
 } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -111,10 +114,12 @@ const fakeChapter: ChapterRecord = {
   projectId: PROJECT_ID,
   volumeId: VOLUME_ID,
   chapterNumber: 1,
+  filePath: "chapters/v01/ch001.md",
   title: "第一章",
   status: "BACKLOG",
   draftSubstate: null,
   gitRef: null,
+  currentVersionId: null,
   storyArcId: null,
   summary: null,
   draftContentTemp: null,
@@ -221,12 +226,14 @@ function buildApp(
     ...over.rule
   };
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService: fakeAuthService,
     projectService,
     chapterService,
     ruleService,
     outlineService: { ...createUnexpectedOutlineService(), ...over.outline },
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

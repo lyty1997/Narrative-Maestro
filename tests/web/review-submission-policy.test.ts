@@ -116,7 +116,7 @@ describe.each(["publish", "revert"] as const)("#206 %s 重审依据", (operation
     { ...rule, revision: "7" },
     { ...rule, revision: 2147483648 },
     { ...rule, hook_design: { author_intents: null } }
-  ])("当前 Rule 无法确认 %# 时必须重新读取", (currentRule) => {
+  ])("当前 Rule 无法确认 %# 时必须刷新", (currentRule) => {
     const evidence = { operation, currentRule, latestReport: report };
     const policy = deriveReviewSubmissionPolicy(evidence);
     expect(policy).toEqual({

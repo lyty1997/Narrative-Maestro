@@ -5,6 +5,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { observe } from "./cli-lock-wait.ts";
 
 import {
   buildSystemDb,
@@ -328,6 +329,89 @@ async function readIdempotency(ctx: TenantContext, key: string) {
 }
 
 describe("ChapterService 用户审核决策真 PG 纵切", () => {
+  it("确认安排持有作品锁时，审核决定等待作品且不占用章节", async () => {
+    const seed = await seedDecision();
+    const approve = () =>
+      service.createReviewDecision(
+        seed.ctx,
+        requestContext(),
+        decisionCommand(seed, "APPROVED"),
+        commandContext()
+      );
+    let pending: ReturnType<typeof approve> | undefined;
+    try {
+      await client.system.begin(async (tx) => {
+        await tx`select id from projects where id=${seed.projectId} for update`;
+        pending = approve();
+        await observe(tx);
+        // 与确认安排相同的第二把锁。跳过已锁行以直接检出反向持锁，不等死锁检测器挑选牺牲者。
+        expect(
+          await tx`select id from chapters where id=${seed.chapterId} for update skip locked`
+        ).toHaveLength(1);
+      });
+    } finally {
+      await pending;
+    }
+    expect((await readEvidence(seed)).chapter?.status).toBe("APPROVED");
+  });
+
+  it("#507 真实旧接口在两窗审批中只为准确版本保存一次完整决定", async () => {
+    const seed = await seedDecision();
+    const { ctx, chapterId, projectId, report } = seed;
+    const versionId = createUuidV7();
+    await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.insertVersion({
+        id: versionId,
+        tenantId: ctx.tenantId,
+        projectId,
+        chapterId,
+        gitRef: GIT_REF,
+        source: "author",
+        createdByUserId: ctx.userId
+      })
+    );
+    const approve = () =>
+      service.createReviewDecision(
+        ctx,
+        requestContext(),
+        decisionCommand(seed, "APPROVED"),
+        commandContext()
+      );
+    const outcomes = await Promise.allSettled([approve(), approve()]);
+    expect(outcomes.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.filter((x) => x.status === "rejected")).toMatchObject([
+      { reason: { code: "chapter.revision_conflict" } }
+    ]);
+    const { events } = await readEvidence(seed);
+    expect(
+      await client.system`select id,user_id,version_id,mode,review_report_id,approved_event_id from chapter_decisions where chapter_id=${chapterId}`
+    ).toEqual([
+      {
+        id: events[0]?.eventId,
+        user_id: ctx.userId,
+        version_id: versionId,
+        mode: "reviewed",
+        review_report_id: report.id,
+        approved_event_id: events[2]?.eventId
+      }
+    ]);
+    const inspect = (userId: string) =>
+      client.app.begin(async (sql) => {
+        await sql`select set_config('app.tenant_id',${ctx.tenantId},true),set_config('app.user_id',${userId},true)`;
+        return sql`select (select count(*)::int from chapter_reviewed_proofs where chapter_id=${chapterId}) proofs,
+          (select count(*)::int from chapter_decisions where chapter_id=${chapterId}) decisions`;
+      });
+    expect(await inspect(ctx.userId)).toEqual([{ proofs: 1, decisions: 1 }]);
+    expect(await inspect(createUuidV7())).toEqual([{ proofs: 0, decisions: 0 }]);
+    await client.system`update chapters set git_ref=${OTHER_GIT_REF} where id=${chapterId}`;
+    expect(await client.system`select current_version_id from chapters where id=${chapterId}`).toEqual([
+      { current_version_id: null }
+    ]);
+    expect(
+      await client.system`select version_id from chapter_decisions where chapter_id=${chapterId}`
+    ).toEqual([{ version_id: versionId }]);
+  });
+
   it.each(["APPROVED", "REVISING", "BLOCKED"] as const)(
     "%s 只执行一次合法迁移并写完整用户事件链",
     async (decision) => {
@@ -756,63 +840,53 @@ describe("#329 D2 正式版决定与独立草稿", () => {
       };
       const fresh = { ...old, expectedRevision: 8 };
       const adopt = { ...fresh, adoptCurrentBase: true as const };
-      if (decision !== "APPROVED") {
-        for (const cmd of [old, fresh, adopt])
-          await expect(service.saveDraft(ctx, cmd)).rejects.toMatchObject({
-            code: "chapter.edit_not_allowed",
-            httpStatus: 422
-          });
-      } else {
-        await expect(service.saveDraft(ctx, old)).rejects.toMatchObject({
-          code: "chapter.revision_conflict"
-        });
-        const conflict = {
-          code: "chapter.draft_base_conflict",
-          httpStatus: 409,
-          params: { chapter_id: chapterId, reason: "changed" },
-          current: {
-            draft_base_chapter_revision: 7,
-            draft_base_git_ref: GIT_REF,
-            draft_content_temp: initial.draftContentTemp
-          }
-        };
-        await expect(service.saveDraft(ctx, fresh)).rejects.toMatchObject(conflict);
-        await expect(
-          service.publish(
-            ctx,
-            requestContext(),
-            {
-              chapterId,
-              chapterRevision: 8,
-              baseGitRef: GIT_REF,
-              draftRevision: 2,
-              commitMessage: "[author] edit: 发布旧稿",
-              submitForReview: false
-            },
-            { operationType: "chapter.publish", idempotencyKey: `chapter.publish:${createUuidV7()}` }
-          )
-        ).rejects.toMatchObject(conflict);
-      }
+      await expect(service.saveDraft(ctx, old)).rejects.toMatchObject({
+        code: "chapter.revision_conflict"
+      });
+      const conflict = {
+        code: "chapter.draft_base_conflict",
+        httpStatus: 409,
+        params: { chapter_id: chapterId, reason: "changed" },
+        current: {
+          draft_base_chapter_revision: 7,
+          draft_base_git_ref: GIT_REF,
+          draft_content_temp: initial.draftContentTemp
+        }
+      };
+      await expect(service.saveDraft(ctx, fresh)).rejects.toMatchObject(conflict);
+      await expect(
+        service.publish(
+          ctx,
+          requestContext(),
+          {
+            chapterId,
+            chapterRevision: 8,
+            baseGitRef: GIT_REF,
+            draftRevision: 2,
+            commitMessage: "[author] edit: 发布旧稿",
+            submitForReview: false
+          },
+          { operationType: "chapter.publish", idempotencyKey: `chapter.publish:${createUuidV7()}` }
+        )
+      ).rejects.toMatchObject(conflict);
       expect(await readEvidence(seed)).toEqual(evidence);
       expect(await service.getDraft(ctx, chapterId)).toEqual(before);
-      if (decision === "APPROVED") {
-        await expect(service.saveDraft(ctx, adopt)).resolves.toMatchObject({
-          draftBaseChapterRevision: 8,
-          draftBaseGitRef: GIT_REF,
-          draftRevision: 3
-        });
-        await expect(service.saveDraft(ctx, adopt)).rejects.toMatchObject({
-          code: "chapter.draft_revision_conflict"
-        });
-        const continued = { ...fresh, expectedDraftRevision: 3, draftContentTemp: "接着写 B" };
-        await expect(service.saveDraft(ctx, continued)).resolves.toMatchObject({ draftRevision: 4 });
-        expect(await service.getDraft(ctx, chapterId)).toMatchObject({
-          draftBaseChapterRevision: 8,
-          draftBaseGitRef: GIT_REF,
-          draftRevision: 4,
-          draftContentTemp: continued.draftContentTemp
-        });
-      }
+      await expect(service.saveDraft(ctx, adopt)).resolves.toMatchObject({
+        draftBaseChapterRevision: 8,
+        draftBaseGitRef: GIT_REF,
+        draftRevision: 3
+      });
+      await expect(service.saveDraft(ctx, adopt)).rejects.toMatchObject({
+        code: "chapter.draft_revision_conflict"
+      });
+      const continued = { ...fresh, expectedDraftRevision: 3, draftContentTemp: "接着写 B" };
+      await expect(service.saveDraft(ctx, continued)).resolves.toMatchObject({ draftRevision: 4 });
+      expect(await service.getDraft(ctx, chapterId)).toMatchObject({
+        draftBaseChapterRevision: 8,
+        draftBaseGitRef: GIT_REF,
+        draftRevision: 4,
+        draftContentTemp: continued.draftContentTemp
+      });
     }
   );
 

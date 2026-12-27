@@ -204,3 +204,26 @@ describe("真实 Valkey：共享 client 与章节 streaming lease", () => {
     }
   });
 });
+
+it("相同资源 ID 下写作委托与正式章节锁互不影响，旧令牌不能在接手后续租或释放", async () => {
+  const regular = await acquire();
+  const proposals = createChapterStreamLeaseService({ client, purpose: "writer-proposal" });
+  try {
+    const first = await proposals.acquire(regular.tenantId, regular.chapterId);
+    if (!first.acquired) throw new Error("候选与章节锁冲突");
+    cleanupLeases.push(first.lease);
+    expect(first.lease.key).not.toBe(regular.key);
+    expect(await proposals.renew(first.lease)).toBe(true);
+    expect(await proposals.acquire(regular.tenantId, regular.chapterId)).toEqual({ acquired: false });
+    expect(await proposals.release(first.lease)).toBe(true);
+    const second = await proposals.acquire(regular.tenantId, regular.chapterId);
+    if (!second.acquired) throw new Error("未能接手");
+    cleanupLeases.push(second.lease);
+    expect(await proposals.renew(first.lease)).toBe(false);
+    expect(await proposals.release(first.lease)).toBe(false);
+    expect(await proposals.isOwner(second.lease)).toBe(true);
+    expect(await service.isOwner(regular)).toBe(true);
+  } finally {
+    await proposals.close();
+  }
+});

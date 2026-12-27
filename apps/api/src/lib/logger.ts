@@ -16,6 +16,12 @@ import { databaseErrorDiagnostic } from "@narrative-maestro/core";
 
 export type AppLogger = Logger;
 
+// 路由匹配前和失败路径也会记日志。外部协作路径可能误填配对信息，不能写入原始后缀。
+export function logPath(path: string): string {
+  if (path.startsWith("/api/cli/")) return "/api/cli/*";
+  return path.replace(/(\/cli-(?:catalog-grants|grants|contributions))\/.*$/u, "$1/*");
+}
+
 /** 错误的自由文本只能在排除数据库错误后记录；日志字段脱敏无法撤回已经拼进字符串的 SQL 参数。 */
 export function errorLogFields(error: unknown): Readonly<Record<string, string | undefined>> {
   return (

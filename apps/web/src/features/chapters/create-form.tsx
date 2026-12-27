@@ -7,9 +7,15 @@
  */
 
 import * as React from "react";
+import { createUuidV7 } from "@narrative-maestro/shared";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 
 import { missingProjectError, presentApiError } from "../../api/errors.ts";
+import { withQueryReadTimeout } from "../../api/query-cache.ts";
+import { qk } from "../../api/query-keys.ts";
+import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { ErrorReferences } from "../../ui/app-error-state.tsx";
+import { findPlanLink } from "../rules/api.ts";
 import { useRuleList } from "../rules/use-rule-list.ts";
 import { ChapterCreateBodySchema } from "./create-api.ts";
 import {
@@ -20,6 +26,7 @@ import {
   type ReadChapterRules
 } from "./create-controller.ts";
 import { useMissingChapterProject } from "./use-chapter-list.ts";
+import { findVolume, useVolumes, volumeLabel } from "./volume-picker.tsx";
 import styles from "./create-form.module.css";
 
 interface RuleReader {
@@ -42,17 +49,50 @@ function ChapterRuleSelector({
   register: (reader: RuleReader) => () => void;
 }>): React.ReactElement {
   const query = useRuleList(projectId, { chapter_number: chapterNumber });
+  const client = useQueryClient();
+  const links = useQueries({
+    queries: query.rules.map(({ id: ruleId }) => ({
+      queryKey: qk.ruleLink(projectId, ruleId),
+      enabled: () => !isRetiredSessionQueryClient(client),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        withQueryReadTimeout(
+          signal,
+          async (bounded) =>
+            (await findPlanLink({ projectId, ruleId }, { signal: bounded, traceId: createUuidV7() })) !== null
+        )
+    }))
+  });
+  // 列表、关联分别刷新。选中及提交瞬间都核对当前结果，不能沿用变更前仍显示为可用的选项。
+  const readAvailable = React.useCallback<ReadChapterRules>(
+    () =>
+      query.readCurrentRules()?.filter(({ id }) => {
+        const state = client.getQueryState(qk.ruleLink(projectId, id));
+        return (
+          state?.status === "success" &&
+          state.fetchStatus === "idle" &&
+          !state.isInvalidated &&
+          state.data === false
+        );
+      }),
+    [query.readCurrentRules, client, projectId]
+  );
+  const multiple = query.rules.length > 1;
+  const volumes = useVolumes(multiple ? projectId : null);
+  const missingVolume =
+    multiple &&
+    volumes.items !== undefined &&
+    query.rules.some((rule) => !findVolume(volumes.items, rule.volume_id));
   const [selectionError, setSelectionError] = React.useState<string | null>(null);
   const id = React.useId();
   React.useLayoutEffect(
-    () => register({ projectId, chapterNumber, read: query.readCurrentRules }),
-    [register, projectId, chapterNumber, query.readCurrentRules]
+    () => register({ projectId, chapterNumber, read: readAvailable }),
+    [register, projectId, chapterNumber, readAvailable]
   );
   // 项目缺失由查询提交时统一处理。恢复后重进同一章时，首次渲染仍可能读到上次的 404。
   const previousMissing = missingProjectError(query.error);
   const failure = query.isError && !previousMissing ? presentApiError(query.error) : null;
-  const rule = query.rules[0];
-  const selectedVisible = selectedId === null || rule?.id.toLowerCase() === selectedId;
+  const selectedVisible =
+    selectedId === null || query.rules.some((rule) => rule.id.toLowerCase() === selectedId);
   return (
     <fieldset className={styles["ruleOptions"]}>
       <legend>本章安排（可选）</legend>
@@ -67,14 +107,14 @@ function ChapterRuleSelector({
             setSelectionError(null);
           }}
         />
-        暂不选择规则
+        暂不选安排
       </label>
-      {query.isPending || (previousMissing && query.fetchStatus !== "idle") ? <p>正在读取本章规则…</p> : null}
+      {query.isPending || (previousMissing && query.fetchStatus !== "idle") ? <p>正在查找本章安排…</p> : null}
       {failure || (previousMissing && query.fetchStatus === "idle") ? (
         <>
           <div role="alert" className={styles["failure"]}>
             <span>
-              {failure ? `本章规则读取失败。${failure.message}` : "本章规则需重新读取。"}仍可不选规则创建。
+              {failure ? `未能加载本章安排。${failure.message}` : "请重新加载本章安排。"}你也可以先创建章节。
             </span>
             {failure ? <ErrorReferences references={failure.references} /> : null}
           </div>
@@ -84,36 +124,82 @@ function ChapterRuleSelector({
               void query.refetch();
             }}
           >
-            重新读取规则
+            重新加载本章安排
           </button>
         </>
       ) : null}
-      {query.isSuccess && rule === undefined ? <p>本章暂无规则。</p> : null}
-      {rule === undefined ? null : (
-        <label className={styles["choice"]} htmlFor={`${id}-selected`}>
-          <input
-            id={`${id}-selected`}
-            type="radio"
-            name={`${id}-rule`}
-            checked={selectedId === rule.id.toLowerCase()}
-            disabled={query.fetchStatus !== "idle" || query.isError}
-            onChange={() => {
-              const current = query
-                .readCurrentRules()
-                ?.find((item) => item.id.toLowerCase() === rule.id.toLowerCase());
-              if (!current) {
-                setSelectionError("规则已变化，请重新读取。");
-                return;
-              }
-              controller.selectRule(current.id);
-              setSelectionError(null);
-            }}
-          />
-          使用本章规则{rule.detailed_outline.trim() === "" ? "（细纲为空）" : ""}
-        </label>
-      )}
-      {rule?.detailed_outline.trim() ? <p className={styles["preview"]}>{rule.detailed_outline}</p> : null}
-      {selectedVisible ? null : <p role="alert">所选规则已不可用，请重新选择。</p>}
+      {query.isSuccess && query.rules.length === 0 ? <p>这一章还没有安排。</p> : null}
+      {missingVolume ? (
+        <p role="status">
+          暂时无法显示分卷。
+          <button type="button" onClick={volumes.retry}>
+            重新加载分卷
+          </button>
+        </p>
+      ) : null}
+      {query.rules.map((rule, index) => {
+        const link = links[index];
+        const checked = link?.isSuccess && link.fetchStatus === "idle";
+        return (
+          <React.Fragment key={rule.id}>
+            <label className={styles["choice"]} htmlFor={`${id}-selected-${rule.id}`}>
+              <input
+                id={`${id}-selected-${rule.id}`}
+                type="radio"
+                name={`${id}-rule`}
+                checked={selectedId === rule.id.toLowerCase()}
+                disabled={
+                  query.fetchStatus !== "idle" ||
+                  query.isError ||
+                  !checked ||
+                  link.data ||
+                  (multiple && !findVolume(volumes.items, rule.volume_id))
+                }
+                onChange={() => {
+                  const current = readAvailable()?.find(
+                    (item) => item.id.toLowerCase() === rule.id.toLowerCase()
+                  );
+                  if (!current) {
+                    setSelectionError("安排已有变化，请重新加载。");
+                    return;
+                  }
+                  controller.selectRule(current.id);
+                  setSelectionError(null);
+                }}
+              />
+              使用这份安排{multiple ? " · " + volumeLabel(volumes.items, rule.volume_id) : ""}
+              {rule.detailed_outline.trim() === "" ? "（还没写细纲）" : ""}
+            </label>
+            {link?.isError ? (
+              <p role="alert">
+                暂时无法确认这份安排的归属。
+                <button type="button" onClick={() => void link.refetch()}>
+                  重新核对归属
+                </button>
+              </p>
+            ) : !checked ? (
+              <p>正在核对安排归属…</p>
+            ) : link.data ? (
+              <p>已关联其他章节，不能用于新章。</p>
+            ) : null}
+            {rule.detailed_outline.trim() ? (
+              <p className={styles["preview"]}>{rule.detailed_outline}</p>
+            ) : null}
+          </React.Fragment>
+        );
+      })}
+      {query.hasNextPage ? (
+        <button
+          type="button"
+          disabled={query.fetchStatus !== "idle"}
+          onClick={() => {
+            void query.loadMore();
+          }}
+        >
+          查看更多同号安排
+        </button>
+      ) : null}
+      {selectedVisible ? null : <p role="alert">这份安排已不可用，请重新选择。</p>}
       {selectionError === null ? null : <p role="alert">{selectionError}</p>}
     </fieldset>
   );
@@ -225,7 +311,7 @@ export function ChapterCreateFormView({
           />
         )}
       </fieldset>
-      <p>“规则”就是这章打算写什么。可以先建章，生成正文前再到「创作规则」补充。</p>
+      <p>创建后就能自己写。想请助手生成正文，可以到“章节安排”补充这一章写什么。</p>
       {shownMessage === null ? null : (
         <div role="alert" className={styles["failure"]}>
           <span>{shownMessage}</span>
@@ -236,20 +322,20 @@ export function ChapterCreateFormView({
       )}
       {state.kind === "editing" && state.refreshError !== null ? (
         <>
-          <p role="alert">相关列表读取失败，请重试。</p>
+          <p role="alert">未能加载章节列表，请重试。</p>
           <button
             type="button"
             onClick={() => {
               void controller.retryRefresh();
             }}
           >
-            重新读取
+            刷新
           </button>
         </>
       ) : null}
       {state.kind === "settlement_pending" ? (
         <>
-          <p>尚未确认创建结果；继续确认将复用原请求。</p>
+          <p>可能已经创建成功。点“查看创建结果”即可确认，填写的内容会保留。</p>
           {presentation?.kind === "api_error" ? (
             <ErrorReferences references={presentation.references} />
           ) : null}
@@ -259,14 +345,14 @@ export function ChapterCreateFormView({
               void controller.continueCreate();
             }}
           >
-            继续确认
+            查看创建结果
           </button>
         </>
       ) : (
         <button className={styles["primary"]} type="submit" disabled={!editable || !valid}>
           {state.kind === "submitting"
             ? state.refreshing
-              ? "正在读取列表…"
+              ? "正在加载列表…"
               : "正在创建…"
             : state.kind === "succeeded"
               ? "已创建"
@@ -274,7 +360,7 @@ export function ChapterCreateFormView({
         </button>
       )}
       {state.kind === "succeeded" && state.operation.writerUnavailable ? (
-        <p>章节已创建；生成前请先补充规则和细纲。</p>
+        <p>章节已创建。可以直接开始写作。</p>
       ) : null}
       {state.kind === "succeeded" && state.refreshError !== null ? (
         <p role="alert">章节已创建，但列表刷新失败。</p>

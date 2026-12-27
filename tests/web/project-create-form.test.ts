@@ -92,14 +92,14 @@ describe("CreateProjectForm", () => {
       createTraceId: () => TRACE_ID
     });
 
-    const title = screen.getByLabelText("项目标题");
+    const title = screen.getByLabelText("书名");
     await user.click(title);
     await user.paste(rawTitle);
 
     expect(title).toHaveValue(rawTitle);
     expect(title).not.toHaveAttribute("maxlength");
-    expect(screen.getByRole("button", { name: "创建项目" })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: "创建项目" }));
+    expect(screen.getByRole("button", { name: "创建作品" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "创建作品" }));
 
     await waitFor(() => {
       expect(execute).toHaveBeenCalledWith(
@@ -120,16 +120,16 @@ describe("CreateProjectForm", () => {
       createTraceId: () => TRACE_ID
     });
 
-    const form = screen.getByRole("form", { name: "创建项目" });
+    const form = screen.getByRole("form", { name: "创建作品" });
     expect(
       [...form.querySelectorAll<HTMLElement>("[name]")].map((field) => field.getAttribute("name")).sort()
     ).toEqual(["auto_advance", "guidance_level", "template_id", "title"]);
     expect(within(screen.getByLabelText("故事模板")).getAllByRole("option")).toHaveLength(5);
     expect(screen.queryByLabelText(/成本|模型|风格|tenant|user/iu)).not.toBeInTheDocument();
 
-    const submit = screen.getByRole("button", { name: "创建项目" });
+    const submit = screen.getByRole("button", { name: "创建作品" });
     expect(submit).toBeDisabled();
-    await user.type(screen.getByLabelText("项目标题"), "长夜将明");
+    await user.type(screen.getByLabelText("书名"), "长夜将明");
     expect(submit).toBeEnabled();
     await user.click(submit);
 
@@ -137,10 +137,10 @@ describe("CreateProjectForm", () => {
       expect(execute).toHaveBeenCalledTimes(1);
       expect(screen.getByRole("button", { name: "正在创建…" })).toBeDisabled();
     });
-    expect(screen.getByLabelText("项目标题")).toBeDisabled();
+    expect(screen.getByLabelText("书名")).toBeDisabled();
     expect(screen.getByLabelText("故事模板")).toBeDisabled();
-    expect(screen.getByLabelText("引导档位")).toBeDisabled();
-    expect(screen.getByLabelText("启用自动流程建议")).toBeDisabled();
+    expect(screen.getByLabelText("引导方式")).toBeDisabled();
+    expect(screen.getByLabelText("让 Director 建议下一步")).toBeDisabled();
 
     result.resolve(projectResource());
     await waitFor(() => {
@@ -166,26 +166,26 @@ describe("CreateProjectForm", () => {
       createTraceId: () => TRACE_ID
     });
 
-    const title = screen.getByLabelText("项目标题");
+    const title = screen.getByLabelText("书名");
     await user.type(title, "长夜将明");
-    await user.click(screen.getByRole("button", { name: "创建项目" }));
+    await user.click(screen.getByRole("button", { name: "创建作品" }));
 
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("已有同名项目，请修改标题。");
+      expect(screen.getByRole("alert")).toHaveTextContent("已有同名作品，请换个书名。");
     });
     expect(title).toHaveValue("长夜将明");
-    expect(screen.getByRole("alert")).toHaveTextContent("project.title_conflict");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("project.title_conflict");
     expect(screen.getByRole("alert")).toHaveTextContent("018f0000…0021");
     expect(screen.getByRole("button", { name: "请修改后再创建" })).toBeDisabled();
 
     await user.type(title, " ");
     expect(title).toHaveValue("长夜将明 ");
-    expect(screen.getByRole("alert")).toHaveTextContent("project.title_conflict");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("project.title_conflict");
     expect(screen.getByRole("button", { name: "请修改后再创建" })).toBeDisabled();
 
     await user.type(title, "·新");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "创建项目" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "创建作品" })).toBeEnabled();
     expect(execute).toHaveBeenCalledTimes(1);
   });
 });

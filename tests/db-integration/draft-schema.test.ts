@@ -52,10 +52,10 @@ describe("#201 L2 草稿三列一致性", () => {
 
   it("数据库接受规范空值、正文和空串，逐一拒绝六种部分 NULL 且不留下写入", async () => {
     await admin.begin(async (tx) => {
-      // 移植 fresh 表的真实 CHECK 和默认值，去掉与本不变量无关的外键。
-      await tx`CREATE TEMP TABLE draft_probe (LIKE public.chapters INCLUDING CONSTRAINTS INCLUDING DEFAULTS) ON COMMIT DROP`;
-      await tx`INSERT INTO draft_probe(id,tenant_id,project_id,volume_id,chapter_number,title)
-        VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,'测试')`;
+      // 复制真实 CHECK、默认值和路径生成表达式。临时表没有建章触发器，显式给出目录位置。
+      await tx`CREATE TEMP TABLE draft_probe (LIKE public.chapters INCLUDING CONSTRAINTS INCLUDING DEFAULTS INCLUDING GENERATED) ON COMMIT DROP`;
+      await tx`INSERT INTO draft_probe(id,tenant_id,project_id,volume_id,chapter_number,catalog_position,title)
+        VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,1,'测试')`;
       const read = () =>
         tx`SELECT draft_content_temp, draft_session_id, draft_updated_at, draft_revision FROM draft_probe`;
       const empty = await read();
@@ -152,9 +152,9 @@ describe("#329 草稿来源", () => {
     const name = "chapters_draft_base_consistency";
     expect(getTableConfig(chapters).checks.some((item) => item.name === name)).toBe(true);
     await admin.begin(async (tx) => {
-      await tx`CREATE TEMP TABLE origin_probe (LIKE public.chapters INCLUDING CONSTRAINTS INCLUDING DEFAULTS) ON COMMIT DROP`;
-      await tx`INSERT INTO origin_probe(id,tenant_id,project_id,volume_id,chapter_number,title,revision,git_ref)
-        VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,'测试',8,'abcdef1')`;
+      await tx`CREATE TEMP TABLE origin_probe (LIKE public.chapters INCLUDING CONSTRAINTS INCLUDING DEFAULTS INCLUDING GENERATED) ON COMMIT DROP`;
+      await tx`INSERT INTO origin_probe(id,tenant_id,project_id,volume_id,chapter_number,catalog_position,title,revision,git_ref)
+        VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,1,'测试',8,'abcdef1')`;
       const reject = async (revision: number | null, ref: string | null) => {
         await expect(
           tx.savepoint(

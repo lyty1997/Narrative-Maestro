@@ -235,8 +235,43 @@ describe("requestJson", () => {
     expect(call.init).toMatchObject({ method: "GET", credentials: "include", signal: controller.signal });
     expect(headersOf(call).get("accept")).toBe("application/json");
     expect(headersOf(call).get("x-trace-id")).toBe(TRACE_ID);
+    expect(headersOf(call).has("x-maestro-version")).toBe(false);
     expect(headersOf(call).has("x-csrf-token")).toBe(false);
     expect(headersOf(call).has("idempotency-key")).toBe(false);
+  });
+
+  it("只有授权列表的新版读取携带协议头，预览、写入和通用查询禁止混用", async () => {
+    const grants = "/api/v1/projects/" + PROJECT_ID + "/cli-grants";
+    const { calls } = stubFetch((call) =>
+      call.input === grants + "?limit=20"
+        ? Response.json({
+            data: { value: "ok" },
+            meta: { request_id: REQUEST_ID, trace_id: TRACE_ID, active_grant_id: null },
+            page: { limit: 20, cursor: null, next_cursor: null, has_more: false }
+          })
+        : successEnvelope({ value: "ok" })
+    );
+    const send = (path: string, method: "GET" | "POST" = "GET") =>
+      requestJson(
+        defineEndpoint({
+          method,
+          path: () => path,
+          requestSchema: EMPTY_REQUEST_SCHEMA,
+          responseSchema: VALUE_SCHEMA,
+          policy: {
+            csrf: method === "POST" ? "required" : "none",
+            idempotency: "forbidden",
+            response: "json",
+            cliReadVersion: 2
+          }
+        }),
+        { input: {}, context: { traceId: TRACE_ID } }
+      );
+    for (const path of [grants + "?limit=20", "/api/v1/cli-catalog-grants"]) await send(path);
+    for (const path of ["/api/v1/probe", "/api/v1/cli-pair-previews", grants + "/x/revoke"])
+      await expect(send(path)).rejects.toMatchObject({ reason: "policy_conflict" });
+    await expect(send(grants, "POST")).rejects.toMatchObject({ reason: "policy_conflict" });
+    expect(calls.map((call) => headersOf(call).get("x-maestro-version"))).toEqual(["2", "2"]);
   });
 
   it("required/forbidden 写请求按显式 policy 注入 CSRF/key，不从 method 猜幂等", async () => {
@@ -335,7 +370,7 @@ describe("requestJson", () => {
     expect(calls).toHaveLength(4);
   });
 
-  it("同一登录 epoch 复用内存 token，显式 epoch reset 后重新读取", async () => {
+  it("同一登录 epoch 复用内存 token，显式 epoch reset 后刷新", async () => {
     let csrfReads = 0;
     const { calls } = stubFetch((call) => {
       if (call.input === "/api/auth/csrf") {
@@ -1222,6 +1257,31 @@ describe("endpoint policy fail loud", () => {
     await expect(
       requestJson(createGetEndpoint(path), { input: {}, context: { traceId: TRACE_ID } })
     ).rejects.toMatchObject({ reason: "invalid_api_path" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("网页传输层在取 CSRF 前拦截活动键和路径错配", async () => {
+    const { fetchMock } = stubFetch(() => successEnvelope({ value: "unexpected" }));
+    for (const [path, scope, method] of [
+      ["/api/v1/probe", "cli.grant.activity", "POST"],
+      ["/api/v1/cli-grant-activity", "project.create", "POST"],
+      ["/api/v1/cli-grant-activity", "cli.grant.activity", "PATCH"],
+      ["/api/v1/cli-grant-activity?scope=project", "cli.grant.activity", "POST"]
+    ] as const) {
+      const endpoint = defineEndpoint({
+        method,
+        path: () => path,
+        requestSchema: EMPTY_REQUEST_SCHEMA,
+        responseSchema: VALUE_SCHEMA,
+        policy: { csrf: "required", idempotency: "required", response: "json" }
+      });
+      await expect(
+        requestJson(endpoint, {
+          input: {},
+          context: { traceId: TRACE_ID, idempotencyKey: createIdempotencyKey(scope) }
+        })
+      ).rejects.toMatchObject({ reason: "policy_conflict" });
+    }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

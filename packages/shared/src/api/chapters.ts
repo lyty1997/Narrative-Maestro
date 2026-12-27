@@ -8,6 +8,7 @@
  * Chapter / Draft / Review / Version DTO（wire，snake_case）。
  * 对齐 `docs/backend/api/m1-api-contract.md §8.4` + 字段约束 `§1.5`，409 current 形状对齐 `§2.2a`。
  */
+import { DRAFT_CODE_POINT_LIMIT } from "../draft-ranges.ts";
 import { z } from "zod";
 
 import { ChapterStatusSchema, DraftSubstateSchema, IsoDateSchema, UuidSchema } from "./common.ts";
@@ -175,6 +176,35 @@ export const ChapterSummarySchema = ChapterResourceFieldsSchema.omit({
 }).superRefine(validateDraftState);
 export type ChapterSummary = z.infer<typeof ChapterSummarySchema>;
 
+// §10.3 整份目录与同一目录版本一起读取。显示号可跨卷重复，不能作为请求目标。
+export const ChapterCatalogSchema = z.strictObject({
+  catalog_revision: RevisionSchema,
+  story_order_revision: RevisionSchema,
+  numbering: z.enum(["continuous", "per_volume"]),
+  chapters: z.array(
+    z.strictObject({
+      chapter_id: UuidSchema,
+      title: PostgresTextSchema,
+      volume_id: UuidSchema,
+      display_number: RevisionSchema,
+      effective_order: RevisionSchema,
+      in_main_order: z.boolean(),
+      in_story: z.boolean()
+    })
+  )
+});
+export type ChapterCatalogResource = z.infer<typeof ChapterCatalogSchema>;
+
+const CatalogVolumeSchema = z.strictObject({
+  volume_id: UuidSchema,
+  volume_number: RevisionSchema,
+  title: PostgresTextSchema
+});
+export type CatalogVolume = z.infer<typeof CatalogVolumeSchema>;
+export const ChapterCatalogWithVolumesSchema = ChapterCatalogSchema.extend({
+  volumes: z.array(CatalogVolumeSchema)
+});
+
 export const ChapterCreateRequestSchema = z
   .object({
     chapter_number: z.number().int().min(1).max(100_000),
@@ -206,7 +236,7 @@ export const DraftPatchRequestSchema = z
     chapter_revision: RevisionSchema,
     base_git_ref: GitRefSchema.nullable(),
     adopt_current_base: z.literal(true).optional(),
-    draft_content_temp: PostgresTextSchema.max(500_000),
+    draft_content_temp: PostgresTextSchema.max(DRAFT_CODE_POINT_LIMIT),
     draft_revision: RevisionSchema,
     draft_session_id: UuidSchema,
     client_updated_at: IsoDateSchema
@@ -258,7 +288,10 @@ export const DraftResourceSchema = z.discriminatedUnion("has_unpublished_draft",
 export type DraftResource = z.infer<typeof DraftResourceSchema>;
 
 // 会话由服务端从锁内草稿取得。真实清理和 no-op 都必须明确确认无草稿。
-export const DraftDiscardRequestSchema = z.strictObject({ draft_revision: RevisionSchema });
+export const DraftDiscardRequestSchema = z.union([
+  z.strictObject({ draft_revision: RevisionSchema }),
+  DraftPatchRequestSchema.pick({ draft_revision: true, chapter_revision: true, base_git_ref: true })
+]);
 export type DraftDiscardRequest = z.infer<typeof DraftDiscardRequestSchema>;
 export const DraftDiscardResponseSchema = z.strictObject({
   ...draftIdentity,

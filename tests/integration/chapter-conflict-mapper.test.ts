@@ -9,6 +9,8 @@
  * 校验。纯映射测试，不连 PG/Gitea。
  */
 import { describe, expect, it } from "vitest";
+import { DraftPatchRequestSchema } from "@narrative-maestro/shared";
+import { manuscriptCopy } from "../../packages/core/src/services/material-snapshot.ts";
 
 import type { ChapterConflictErrorCode, ChapterRecord } from "@narrative-maestro/core";
 
@@ -27,10 +29,12 @@ const chapter: ChapterRecord = {
   projectId: PROJECT_ID,
   volumeId: VOLUME_ID,
   chapterNumber: 7,
+  filePath: "chapters/v01/ch007.md",
   title: "潮汐之后",
   status: "DRAFTING",
   draftSubstate: "paused",
   gitRef: "9fceb02d0ae598e95dc970b74767f19372d61af8",
+  currentVersionId: null,
   storyArcId: null,
   summary: "不得进入 wire current 的内部摘要",
   draftContentTemp: "未发布正文",
@@ -46,6 +50,28 @@ const chapter: ChapterRecord = {
 };
 
 describe("draftToResource", () => {
+  it("PATCH 请求和 UUID 列回读对同一工作稿生成完全相同的原件", () => {
+    const body = DraftPatchRequestSchema.parse({
+      draft_revision: 3,
+      chapter_revision: 3,
+      base_git_ref: null,
+      draft_session_id: "018F0000-ABCD-7000-8000-00000000FACE",
+      draft_content_temp: "甲A",
+      client_updated_at: TS.toISOString()
+    });
+    const saved = {
+      ...chapter,
+      draftContentTemp: body.draft_content_temp,
+      draftSessionId: body.draft_session_id
+    };
+    const read = { ...saved, draftSessionId: saved.draftSessionId.toLowerCase() };
+    expect(manuscriptCopy(saved)).toEqual(manuscriptCopy(read));
+    expect(manuscriptCopy(saved).original).toMatchObject({
+      content: "甲A",
+      draftSessionId: read.draftSessionId
+    });
+  });
+
   it("完整草稿只含八个公开字段，空串不会被当作无草稿", () => {
     expect(draftToResource({ ...chapter, draftContentTemp: "" })).toEqual({
       chapter_id: CHAPTER_ID,

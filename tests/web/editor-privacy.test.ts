@@ -33,7 +33,7 @@ import {
   storageKey
 } from "../helpers/editor-session.ts";
 import { history, route, revertServer } from "../helpers/revert.ts";
-import { mountChapterWorkspace } from "../helpers/chapter-workspace.ts";
+import { openVersionText, mountChapterWorkspace } from "../helpers/chapter-workspace.ts";
 import { BASE } from "../helpers/versions.ts";
 import { draftSamples } from "../helpers/draft-fixture.ts";
 import { writerFailure, writerJson } from "../helpers/writer-stream.ts";
@@ -59,7 +59,7 @@ describe("#214 进入后失去访问资格", () => {
     seedLocal(text, true);
     const app = await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     const stale = button("保存版本");
     const missing = () => writerFailure("chapter.not_found", 404);
     if (reason.startsWith("对账")) {
@@ -119,7 +119,7 @@ describe("#214 进入后失去访问资格", () => {
     const t = editorFixture();
     const app = await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     change(text);
     t.chapter.mockImplementationOnce(() => writerFailure("internal_error", 503));
     await act(async () => {
@@ -188,7 +188,7 @@ describe("#214 平行入口读取草稿遇到撤权", () => {
       await click("继续编辑");
       if (mode === "只读比较") await screen.findByRole("button", { name: "接手编辑" });
       else {
-        await click("查看源码");
+        await click("显示格式标记");
         change(text);
       }
       if (mode === "发布读回") t.read.mockImplementationOnce(() => writerJson(t.f.draft));
@@ -307,7 +307,8 @@ describe("#214 章内其他面板发现撤权", () => {
           if (mode === "历史" && path.startsWith("/api/v1/chapters/" + CHAPTER + "/versions?"))
             return denied();
           if (mode === "回退" && path.endsWith("/revert")) return denied();
-          if (editing && mode === "规则" && path.startsWith(project + "/rules?")) return denied("project");
+          if (editing && mode === "规则" && path === "/api/v1/chapters/" + CHAPTER + "/plan")
+            return denied("project");
           if (mode === "回退" && path !== me && path !== project) return server.serve(path, init);
           return t.serve(path, init);
         },
@@ -315,7 +316,7 @@ describe("#214 章内其他面板发现撤权", () => {
         "OUTLINE"
       );
       await click(mode === "回退" ? "继续编辑" : entry);
-      await click("查看源码");
+      await click("显示格式标记");
       change(text);
       editing = true;
       if (mode === "决定") {
@@ -326,12 +327,12 @@ describe("#214 章内其他面板发现撤权", () => {
       else {
         await click("查看版本历史");
         if (mode === "回退") {
-          await click("查看正文 " + BASE);
-          await click("回退到此版本");
+          await openVersionText(BASE);
+          await click("恢复此版本");
           fireEvent.change(await screen.findByRole("textbox", { name: "恢复说明" }), {
             target: { value: "恢复渡口" }
           });
-          await click("确认回退");
+          await click("确认恢复");
         }
       }
       await waitFor(() => {
@@ -342,7 +343,7 @@ describe("#214 章内其他面板发现撤权", () => {
       });
       expect(app.client.getQueryData(qk.chapterDraft(CHAPTER))).toBeUndefined();
       expect(action("保存版本")).toBeNull();
-      expect(screen.queryByRole("textbox", { name: "Markdown 源码" })).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "正文与格式标记" })).toBeNull();
       expect(t.writes).toEqual([]);
       expect(document.body).not.toHaveTextContent(text);
     }
@@ -354,7 +355,7 @@ describe("#214 撤权的影响范围", () => {
     const t = editorFixture();
     const app = await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     const roots = (id: string) => [
       qk.chapter(id, true),
       qk.chapter(id, false),
@@ -404,7 +405,7 @@ describe("#214 撤权的影响范围", () => {
     const t = editorFixture();
     const app = await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     const hold = delayedRead<Response>();
     t.read.mockImplementationOnce(() => hold.promise);
     const stale = readChapterDraft(app.client, CHAPTER, new AbortController().signal);
@@ -414,7 +415,7 @@ describe("#214 撤权的影响范围", () => {
     await click("退出编辑");
     await click("保留草稿稍后再编");
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     await act(async () => {
       hold.resolve(writerFailure("chapter.not_found", 404));
       await expect(stale).rejects.toThrow();
@@ -457,7 +458,7 @@ describe("#214 撤权的影响范围", () => {
       const t = editorFixture();
       const app = await t.open();
       await click(entry);
-      await click("查看源码");
+      await click("显示格式标记");
       change(text);
       const code = error === "auth.csrf_invalid" ? 403 : error === "internal_error" ? 503 : 404;
       t.read.mockImplementationOnce(() => writerFailure(error, code));

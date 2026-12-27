@@ -15,7 +15,11 @@ import {
   chapterRevisionConflict,
   type ChapterConflictCurrentMapper
 } from "./chapter-conflict.ts";
-import { chapterTransitionAllowed, requireOwningProject } from "./chapter-service-support.ts";
+import {
+  chapterTransitionAllowed,
+  requireOwningProject,
+  requireVisibleChapter
+} from "./chapter-service-support.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 const REVIEW_DECISION_OPERATION = "chapter.review.decision.create";
@@ -170,11 +174,13 @@ export function createChapterReviewDecision(
       toSnapshot: deps.toChapterReviewDecisionSnapshot
     },
     async (tx) => {
+      // 事件外键也会锁作品。先按确认安排的顺序保住作品，再锁章并以锁后状态作决定。
+      const visible = await requireVisibleChapter(tx, command.chapterId);
+      await requireOwningProject(tx, visible.projectId, command.chapterId, "share");
       const before = await tx.chapters.lockChapterForReviewDecision(command.chapterId);
-      if (before === null) {
+      if (before?.projectId !== visible.projectId) {
         throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
       }
-      await requireOwningProject(tx, before.projectId, before.id);
 
       // 锁内错误优先级是公开 ABI：revision 漂移必须先于状态或报告错误返回。
       if (before.revision !== command.chapterRevision) {

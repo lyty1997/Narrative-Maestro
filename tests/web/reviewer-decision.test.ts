@@ -86,7 +86,7 @@ function fixture() {
     states.push(state);
   });
   const key = vi.spyOn(keys, "createIdempotencyKey");
-  const server = { current: writerReviewed(), text: "正式版 A" };
+  const server = { current: writerReviewed(), text: "正式版" };
   const respond = vi.fn((): Response | Promise<Response> => writerJson(server.current));
   const full = vi.fn((): Response | Promise<Response> =>
     writerJson({ ...server.current, content_markdown: server.text })

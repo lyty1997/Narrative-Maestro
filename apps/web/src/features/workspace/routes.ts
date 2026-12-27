@@ -32,9 +32,9 @@ export const WORKSPACE_NAV_ITEMS: readonly WorkspaceNavItem[] = Object.freeze([
   }),
   Object.freeze({
     module: "rules",
-    label: "创作规则",
+    label: "章节安排",
     technicalLabel: "RULES",
-    shortLabel: "则"
+    shortLabel: "排"
   }),
   Object.freeze({
     module: "chapters",

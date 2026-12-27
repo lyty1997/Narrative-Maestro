@@ -29,6 +29,7 @@ import type {
   RuleRecord,
   VolumeRecord
 } from "../domain/records.ts";
+import { matchesChapter, type SelectedRule } from "./chapter-plan.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { canonicalJson } from "./json-semantics.ts";
 import { sha256Hex } from "./content-hash.ts";
@@ -251,7 +252,7 @@ export interface WriterRecentChapterSource {
 export interface WriterContextSources {
   readonly project: ProjectRecord | null;
   readonly chapter: ChapterRecord | null;
-  readonly rule: RuleRecord | null;
+  readonly rule: SelectedRule | null;
   readonly volume: VolumeRecord | null;
   readonly recentChapters: readonly WriterRecentChapterSource[];
 }
@@ -706,8 +707,7 @@ function validateWriterSources(input: {
     currentRule.deletedAt !== null ||
     currentRule.id !== ruleId ||
     currentRule.projectId !== projectId ||
-    currentRule.volumeId !== chapter.volumeId ||
-    currentRule.chapterNumber !== chapter.chapterNumber
+    !matchesChapter(currentRule, chapter)
   ) {
     throw new DomainError("rule.not_found", { params: { rule_id: ruleId } });
   }
@@ -1302,6 +1302,41 @@ function groupDirectorMessages(
       content: record.content
     }))
   }));
+}
+
+/** 工作区只取本轮锚点以前的完整消息对。单独问题和更窄授权的对话不向后扩散。 */
+export function planningHistory(
+  messages: readonly ConversationMessageRecord[],
+  anchor: ConversationMessageRecord
+) {
+  if (
+    messages.at(-1)?.id !== anchor.id ||
+    messages.some(
+      (m, i) =>
+        m.tenantId !== anchor.tenantId ||
+        m.projectId !== anchor.projectId ||
+        m.conversationId !== anchor.conversationId ||
+        m.sequence !== i + 1 ||
+        m.sequence > anchor.sequence
+    )
+  )
+    throw new ContextSourceContractError("工作区历史超出主会话锚点");
+  const pairs = [];
+  for (const group of groupDirectorMessages(messages.slice(0, -1))) {
+    const [question, answer] = group.records;
+    if (!answer) continue;
+    if (
+      group.records.length !== 2 ||
+      question?.role !== "user" ||
+      answer.role !== "director" ||
+      answer.replyToMessageId !== question.id ||
+      answer.sequence !== question.sequence + 1
+    )
+      throw new ContextSourceContractError("工作区历史未按原提问配对");
+    if (!question.workspaceContext || question.workspaceContext.workspace.scope === "book")
+      pairs.push({ question: question.content, reply: answer.content });
+  }
+  return pairs;
 }
 
 function assembleDirectorContext(input: {

@@ -24,10 +24,31 @@ const EXPECTED_OPERATION_TYPES = [
   "project.stage.advance",
   "outline.create",
   "outline.delete",
-  "rule.create"
+  "rule.create",
+  "cli.grant.create",
+  "cli.grant.revoke",
+  "cli.contribution.create",
+  "cli.catalog.authorize",
+  "cli.catalog.revoke",
+  "cli.director.chat",
+  "cli.director.reply",
+  "material.confirm",
+  "material.version.create",
+  "chapter.draft.adopt",
+  "cli.grant.activity",
+  "cli.grant.renew",
+  "cli.grant.end"
 ] as const satisfies readonly OperationType[];
 
-const ADDED_OPERATION_TYPES = ["chapter.draft.discard", "outline.create", "outline.delete"] as const;
+const ADDED_OPERATION_TYPES = [
+  "material.confirm",
+  "material.version.create",
+  "chapter.draft.adopt",
+  "chapter.draft.discard",
+  "outline.create",
+  "outline.delete",
+  ...EXPECTED_OPERATION_TYPES.filter((name) => name.startsWith("cli."))
+] as const;
 
 const REMOVED_OPERATION_TYPES = [
   "project.update",
@@ -65,7 +86,40 @@ function relativeSourcesMatching(pattern: RegExp): readonly string[] {
 }
 
 describe("OperationType 持久幂等 ABI", () => {
-  it("OPERATION_TYPES 与 schema options 精确等于冻结的 13 项有序闭集", () => {
+  it("三项作者写操作与 API §10.3 的对应 POST 精确对齐", () => {
+    const doc = readFileSync(path.join(REPO_ROOT, "docs/backend/api/m1-api-contract.md"), "utf8");
+    const section = doc.split("### 10.3 ")[1]?.split("### 10.4 ")[0] ?? "";
+    for (const [endpoint, operation] of [
+      [".../versions", "material.version.create"],
+      [".../confirmations", "material.confirm"],
+      ["C/draft/adoptions", "chapter.draft.adopt"]
+    ] as const) {
+      const row = section.split("\n").find((line) => line.includes("`POST " + endpoint + "`"));
+      const cell = row?.split("|")[1] ?? "";
+      const [paths, names] = cell.split(" · ");
+      const index = paths?.split("、").findIndex((entry) => entry.includes("`POST " + endpoint + "`")) ?? -1;
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(names?.trim().split("、")[index]).toBe("`" + operation + "`");
+      expect(OperationTypeSchema.parse(operation)).toBe(operation);
+    }
+  });
+  it("本机写操作与 API §10.7 精确对应", () => {
+    const doc = readFileSync(path.join(REPO_ROOT, "docs/backend/api/m1-api-contract.md"), "utf8");
+    const section = doc.split("### 10.7 ")[1]?.split("## 关联文档")[0] ?? "";
+    const commands = [...section.matchAll(/`(cli\.[a-z_]+\.[a-z_]+)`/gu)].map((match) => match[1]);
+    expect(OPERATION_TYPES.filter((name) => name.startsWith("cli.")).sort()).toEqual(
+      [...new Set(commands)].sort()
+    );
+  });
+  it("事务契约 §8 定义的操作顺序与根出口一致", () => {
+    const doc = readFileSync(
+      path.join(REPO_ROOT, "docs/backend/data/repository-and-transaction-contract.md"),
+      "utf8"
+    );
+    const block = /type OperationType =([^;]+);/u.exec(doc)?.[1] ?? "";
+    expect([...block.matchAll(/"([^"]+)"/gu)].map((match) => match[1])).toEqual(OPERATION_TYPES);
+  });
+  it("OPERATION_TYPES 与 schema options 精确等于冻结的有序闭集", () => {
     expect(OPERATION_TYPES).toEqual(EXPECTED_OPERATION_TYPES);
     expect(OperationTypeSchema.options).toEqual(EXPECTED_OPERATION_TYPES);
   });
@@ -75,12 +129,25 @@ describe("OperationType 持久幂等 ABI", () => {
     expect(parsed).toBe(operationType);
   });
 
-  it.each([...REMOVED_OPERATION_TYPES, "future.operation", "Project.create", "project/create", ""])(
-    "拒绝遗留、未知或非法 operation：%s",
-    (operationType) => {
-      expect(OperationTypeSchema.safeParse(operationType).success).toBe(false);
-    }
-  );
+  it.each([
+    ...REMOVED_OPERATION_TYPES,
+    "material.version.read",
+    "cli.draft.adopt",
+    "chapter.draft.adoption",
+    "material.confirmation",
+    "cli.context",
+    "cli.project.search",
+    "cli.receipt",
+    "cli.director.history",
+    "cli.review.approve",
+    "cli.submit",
+    "future.operation",
+    "Project.create",
+    "project/create",
+    ""
+  ])("拒绝遗留、未知或非法 operation：%s", (operationType) => {
+    expect(OperationTypeSchema.safeParse(operationType).success).toBe(false);
+  });
 
   it("OperationType 的元组、schema 与类型只由 idempotency.ts 定义", () => {
     const owner = ["packages/shared/src/idempotency.ts"];

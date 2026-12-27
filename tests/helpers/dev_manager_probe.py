@@ -3,6 +3,7 @@
 # 文件摘要：对开发进程的信号、父子关系与最终回收做 Linux 黑盒验证。
 
 import ctypes, json, os, pathlib, pty, select, shutil, signal, subprocess, sys, tempfile, time
+from http.client import HTTPConnection
 
 repo=pathlib.Path(__file__).resolve().parents[2]
 ctypes.CDLL(None).prctl(36,1,0,0,0)
@@ -510,11 +511,28 @@ def listen_hosts() -> None:
         for relative in ['server.ts', 'start-server.ts', 'config/env.ts', 'lib/logger.ts']:
             (api / relative).parent.mkdir(exist_ok=True)
             shutil.copyfile(repo / 'apps/api/src' / relative, api / relative)
-        (api / 'app.ts').write_text("export function createApp() { return {fetch: () => new Response('fixture')}; }")
+        (api / 'app.ts').write_text("""
+import { stopped } from './container.ts';
+export function createApp() {
+  return {fetch: async () => {
+    console.log('HTTP_HELD');
+    let timeout;
+    try {
+      const late = new Promise(resolve => { timeout = setTimeout(() => resolve('late'), 5000); });
+      return new Response(await Promise.race([stopped, late]));
+    } finally { clearTimeout(timeout); }
+  }};
+}
+""")
         (api / 'container.ts').write_text("""
 const service = {close: async () => {}};
+const writing = Promise.withResolvers();
+const reading = Promise.withResolvers();
+export const stopped = Promise.all([writing.promise, reading.promise]).then(() => 'cancelled');
+const writingCoordinator = {close: async () => { writing.resolve(); }};
+const cliService = {closeContextReads: async () => { reading.resolve(); }};
 export async function buildContainer() { return {close: service.close, autoReviewCoordinator: service,
-  writerGenerationService: service, reviewerService: service, directorSideService: service, directorService: service}; }
+  writingCoordinator, cliService, writerGenerationService: service, reviewerService: service, directorSideService: service, directorService: service}; }
 """)
         web = root / 'apps/web'
         shutil.rmtree(web / 'node_modules')
@@ -538,7 +556,10 @@ const listen = Server.prototype.listen;
 Server.prototype.listen = function(port, ...args) {
   if (port === 3000 || port === 3002) {
     const requested = port;
-    this.once('listening', () => console.log('BOUND_' + requested + '=' + this.address().address));
+    this.once('listening', () => {
+      console.log('BOUND_' + requested + '=' + this.address().address);
+      if (requested === 3002) console.log('API_PORT=' + this.address().port);
+    });
     port = 0;
   }
   return listen.call(this, port, ...args);
@@ -552,8 +573,19 @@ Server.prototype.listen = function(port, ...args) {
         out = read_until(proc.stdout.fileno(), 'BOUND_3002=', b'')
         out = read_until(proc.stdout.fileno(), 'BOUND_3000=', out)
         out = read_until(proc.stdout.fileno(), 'NEXT_REPORTED_READY', out)
-        proc.terminate()
+        # 保持 HTTP 在途。只有收信号后同时取消候选写作和 CLI 取材，才能在排空前交回成功响应。
+        port = int(out.split(b'API_PORT=')[1].splitlines()[0])
+        client = HTTPConnection('127.0.0.1', port, timeout=10)
+        try:
+            client.request('GET', '/held')
+            out = read_until(proc.stdout.fileno(), 'HTTP_HELD', out)
+            proc.terminate()
+            with client.getresponse() as response:
+                result = response.read()
+        finally:
+            client.close()
         proc.wait(timeout=20)
+        assert result == b'cancelled', result
         addresses = {line for line in out.splitlines() if line.startswith(b'BOUND_')}
         assert addresses == {b'BOUND_3002=127.0.0.1', b'BOUND_3000=127.0.0.1'}, out
         assert proc.returncode == 0 and not scan(root), scan(root)
@@ -651,7 +683,8 @@ def runtime_shutdown(mode: str) -> None:
     try:
         script = (repo / 'scripts/runtime-dev-check.mjs').read_text().replace('50_000', '400')
         (root / 'scripts/runtime-dev-check.mjs').write_text(script)
-        shutil.copyfile(repo / 'scripts/lib/test-directories.mjs', root / 'scripts/lib/test-directories.mjs')
+        for module in ('test-directories.mjs', 'cli-input-mode.mjs'):
+            shutil.copyfile(repo / 'scripts/lib' / module, root / 'scripts/lib' / module)
         (root / 'scripts/runtime-check.mjs').write_text("console.log('PROBE_DONE')")
         web = root / 'apps/web'
         for name in ['app', 'src', '.next/dev/types']:

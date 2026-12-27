@@ -16,7 +16,7 @@ describe("base status presentation", () => {
   it.each([
     ["INSPIRATION", "灵感构思", "info"],
     ["OUTLINE", "大纲规划", "info"],
-    ["RULES", "规则设定", "info"],
+    ["RULES", "章节安排", "info"],
     ["KNOWLEDGE_GRAPH", "知识图谱", "progress"],
     ["WRITING", "章节创作", "progress"],
     ["COMPLETED", "已完成", "success"],
@@ -40,7 +40,7 @@ describe("base status presentation", () => {
     ["USER_REVIEW", "待作者审核", "warning"],
     ["APPROVED", "已通过", "success"],
     ["REVISING", "修订中", "warning"],
-    ["BLOCKED", "已阻塞", "danger"]
+    ["BLOCKED", "已暂停生成", "danger"]
   ] as const)("chapter %s → %s", (status, label, tone) => {
     expect(presentChapterStatus(status)).toEqual({
       kind: "known",
@@ -53,7 +53,7 @@ describe("base status presentation", () => {
   });
 
   it.each([
-    [null, "非生成态", "neutral"],
+    [null, "未在生成", "neutral"],
     ["streaming", "正在生成", "progress"],
     ["paused", "生成已暂停", "warning"],
     ["done", "生成完成", "success"]
@@ -69,7 +69,7 @@ describe("base status presentation", () => {
   });
 
   it.each([
-    [presentProjectStatus, "FUTURE_STAGE", "project", "未知项目阶段"],
+    [presentProjectStatus, "FUTURE_STAGE", "project", "阶段待确认"],
     [presentChapterStatus, { status: "APPROVED" }, "chapter", "未知章节状态"],
     [presentDraftStatus, undefined, "draft", "未知草稿状态"]
   ] as const)("未知 %s 状态进入零授权 fallback", (present, value, domain, label) => {

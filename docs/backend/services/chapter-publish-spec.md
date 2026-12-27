@@ -37,7 +37,7 @@ GitHub：https://github.com/lyty1997
 | D5  | 版本列表数据源                  | PG `chapter_versions`（source/author/sha 权威 + 游标分页）**联** Gitea 取 commit message                                                                                                                                                                                                                                                  | `ChapterVersionResource.message`(commit msg) ≠ domain `note`(版本备注)；故 GET /versions 有 `gitea.unavailable` 错误码 |
 | D6  | revert 语义                     | 正文变化时前向提交并追加 `chapter.reverted`，已登记同正文按 D13 复用；用**新 `revertGitRef`**（仅校主行 `revision`、**不碰草稿**），错误面仅 `chapter.revision_conflict`，与 API 矩阵一致。M1 UI 只在 USER_REVIEW / APPROVED 开放按钮，`submit_for_review` 默认 true；这是前端入口策略，不新增后端状态门禁。 | `m1-api-contract` §7.5 revert                                                                                          |
 | D7  | `chapter.reverted` 事件         | **已定 + 已改真相源**（2026-06-14）：对齐 `chapter.published` 形状 + revert 专属 `target_sha`/`from_git_ref`；`eventstore-spec §4.1` catalog + zod registry 已更新（见 §6.2）                                                                                                                                                             | —                                                                                                                      |
-| D8  | 章节文件路径                    | `chapters/v{vol:02d}/ch{num:03d}.md`；volume 为 null → 默认 `v01`。路径键在 `chapter_number`——该号**全局唯一且永不复用**（`chapters_tenant_project_number_idx` 全量唯一索引，**含软删行**，回应 code review #2）：软删后同号不可再建，故按号拼路径不会因「软删+复用号」与旧章节正文串台，也保护 `rules↔chapter_number` 关联不被复用号串台 | `data-model.md §3 / §13`                                                                                               |
+| D8  | 章节文件路径 | 读写均使用原章的 `file_path`，由不可复用的内部章号生成，保留旧 `v01` 路径。改目录或显示号不改路径。 | `data-model.md §3 / §8` |
 | D9  | 一致性 / 孤儿处理               | commit 前预校验三锁（常见冲突无孤儿）；残留分 (a)崩溃/抖动→retryable 自愈 / (b)真并发→tx2 null 冲突(final)+对账，**不假装并发也能同 key 自愈**（见 §3.5，回应 review #3）                                                                                                                                                                 | `eventstore-spec §8.3`                                                                                                 |
 | D10 | 无变化发布                      | 正文 == 当前文件内容（`reused=true`）且 `findByGitRef` 命中：**不新增版本或 published 事件**，但仍以 revision + base git_ref + draft_revision 三锁原子 `clearPublishedDraftIfCurrent`（清草稿+推 draft_revision）；提交审核时另写重审事实，状态统一 **201**；复用本文件 `last_commit_sha` 非 repo HEAD                     | 本设计 / #74                                                                                                           |
 | D14 | L2 规范空状态（#175、#329） | 发布、无变化发布和实际丢弃都在命中时清空正文、会话、时间与两项来源并推进草稿版本。回退保留全部草稿事实。 | [数据模型](../data/data-model.md) |
@@ -204,8 +204,9 @@ replay 不依赖 current Rule。升级前已结算的 true 命令仍可按原 ke
 
 发布和回退首次执行在 Gitea 前先核实项目与章节可见性，再检查锁值和冻结基线。不可见返回 `chapter.not_found`，不附 `current`。
 false 无需快照，但必须在 Gitea 前比较 current Rule 与 latest
-ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。最终事务再次验证最新报告并对对应 Rule 持有共享行锁至提交，
-两种提交意图在最终事务都先锁定可见的归属项目，再依次取得所需的 Rule 锁和章节锁，覆盖普通写入、无变化短路与重试恢复。预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
+ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。最终事务再次验证最新报告并对对应 Rule 持有共享行锁至提交。
+两种提交意图在最终事务都遵守[接口 §10.2](../api/m1-api-contract.md#102-通用读写与身份)的锁序，先锁可见的归属项目，再锁目标章，最后核对安排归属并按需取得 Rule 共享锁。
+与侧栏保存、确认关联保持同序，覆盖普通写入、无变化短路与重试恢复。关闭重审且预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
 true 的冻结 snapshot 随 effect 进入 tx2，不在外部写后以 current Rule 替换。
 
 0. **无变化短路（D10 / #74 / #175 / #329）**。`reused=true` 且 `findByGitRef(chapterId, sha)` 命中已登记版本时，

@@ -6,7 +6,7 @@
 
 import { WriterSseChunkSchema, type WriterSseChunk } from "@narrative-maestro/shared";
 import type { WriterOperation } from "../../apps/web/src/features/writer/action.ts";
-import { CHAPTER, EVENT, OTHER, SHA, TASK } from "./writer-fixture.ts";
+import { CHAPTER, EVENT, OTHER, PROJECT, SHA, TASK } from "./writer-fixture.ts";
 
 export const USAGE = "018f0000-0000-7000-8000-000000000108";
 
@@ -123,6 +123,19 @@ export function pendingStream() {
 
 export function writerJson(data: unknown): Response {
   return Response.json({ data, meta: { request_id: OTHER, trace_id: TASK } });
+}
+
+export function planReply(
+  rule: unknown,
+  match: "position" | "confirmed" = "position",
+  chapterId = CHAPTER
+): Response {
+  return writerJson({
+    project_id: PROJECT,
+    chapter_id: chapterId,
+    match: rule === null ? null : match,
+    rule
+  });
 }
 
 export function writerFailure(error_code: string, status: number): Response {

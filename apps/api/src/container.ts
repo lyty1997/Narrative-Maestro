@@ -20,6 +20,8 @@ import {
   createAutoReviewScanPool,
   createAutoReviewSettlementPool,
   createChapterService,
+  createCliService,
+  type CliService,
   createChapterStreamLeaseService,
   createContextOrchestrator,
   createDbClient,
@@ -39,10 +41,14 @@ import {
   createProjectService,
   createReviewerContextSource,
   createReviewerService,
+  createMaterialService,
   createRuleService,
   createValkeyClient,
   createWriterContextSource,
   createWriterGenerationService,
+  createWritingScan,
+  createWritingCoordinator,
+  executeWriting,
   DirectorGatewayError,
   DomainError,
   loadContentSafetyService,
@@ -56,6 +62,7 @@ import {
 import type {
   AuthService,
   AutoReviewCoordinator,
+  WritingCoordinator,
   ChapterStreamLeaseService,
   ChapterService,
   DbClient,
@@ -69,6 +76,7 @@ import type {
   ProjectService,
   ReviewerLlmGatewayPort,
   ReviewerService,
+  MaterialService,
   RuleService,
   WriterGenerationService,
   WriterLlmGatewayPort,
@@ -90,18 +98,22 @@ import type {
 
 import type { AppConfig } from "./config/env.ts";
 import { errorLogFields, rootLogger } from "./lib/logger.ts";
+import { writingGateway } from "./lib/writing-gateway.ts";
 import { deterministicReviewerMockContent } from "./lib/reviewer-mock.ts";
 import {
   chapterPublishResultToVersionResource,
   chapterDetailToResource,
   chapterRecordToResource,
+  adoptionToReceipt,
   draftDiscardToResponse,
   toChapterConflictCurrent
 } from "./lib/wire/chapter-mapper.ts";
 import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
 import { outlineDeleteToResponse, outlineRecordToResource } from "./lib/wire/outline-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
+import { grantResource, catalogResource, turnReceipt, contributionReceipt } from "./lib/wire/cli-mapper.ts";
 import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
+import { planSummary, entryToResource } from "./lib/wire/material-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 import {
   writerTerminalOutcomeToSnapshot,
@@ -109,9 +121,11 @@ import {
 } from "./lib/wire/writer-terminal-mapper.ts";
 
 export interface Container {
+  readonly cliService: CliService;
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
+  readonly materialService: MaterialService;
   readonly ruleService: RuleService;
   readonly outlineService: OutlineService;
   readonly directorService: DirectorService;
@@ -119,6 +133,7 @@ export interface Container {
   readonly writerGenerationService: WriterGenerationService;
   readonly reviewerService: ReviewerService;
   readonly autoReviewCoordinator: AutoReviewCoordinator;
+  readonly writingCoordinator: WritingCoordinator;
   readonly chapterStreamLeaseService: ChapterStreamLeaseService;
   readonly directorMainTurnLeaseService: DirectorMainTurnLeaseService;
   readonly directorSideTurnLeaseService: DirectorSideTurnLeaseService;
@@ -130,17 +145,29 @@ export interface Container {
 
 function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProviderResult {
   const content =
-    request.taskKind === "director_inspiration"
-      ? "这个核心愿望很清楚。接下来可以先确认：主角最想夺回的是权力、尊严，还是某个具体的人？不同答案会决定故事的第一重冲突。"
-      : request.taskKind === "director_side_query"
-        ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
-        : request.taskKind === "chapter_review"
-          ? deterministicReviewerMockContent(request.messages)
-          : [
-              "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
-              "",
-              "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
-            ].join("\n");
+    request.taskKind === "director_planning"
+      ? JSON.stringify(
+          request.messages[0]?.content.startsWith("为本轮写作委托")
+            ? {
+                reply: "我会写一份示例稿。你可以继续写，等稿子准备好，再对照原文挑选喜欢的部分。",
+                outline: "城里最后一次钟响时，守门人必须选出下一位接班人。",
+                chapter_plan: "从守门人收到一封没有署名的信写起，以钟声打断他的决定。"
+              }
+            : {
+                reply: "不妨先想想，主角做了什么选择，才让事情变得不可收拾？也可以选一章，让我先写一版。"
+              }
+        )
+      : request.taskKind === "director_inspiration"
+        ? "主角最想要什么？如果只能在愿望和最在乎的人之间选一个，主角会怎么选？"
+        : request.taskKind === "director_side_query"
+          ? "可以先给主角一件眼下非做不可的事。比如，天亮前要找到寄信人。读者就知道主角为何连夜出门了。"
+          : request.taskKind === "chapter_review"
+            ? deterministicReviewerMockContent(request.messages)
+            : [
+                "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
+                "",
+                "主人公停在门前。信上说，听到第十二声钟响才能敲门。第十一声刚落，门却从里面开了。"
+              ].join("\n");
   const inputCharacters = request.messages.reduce((total, message) => total + message.content.length, 0);
   const inputTokens = Math.max(1, Math.ceil(inputCharacters / 2));
   const outputTokens = Math.max(1, Math.ceil(content.length / 2));
@@ -503,6 +530,20 @@ export async function buildContainer(
     // GiteaClient：一个实例同时实现 GitRepoProvisioner（建仓，项目级）+ GitContentStore（读/提交文件，章节级）。
     // 配置缺 token → loadGiteaConfigFromEnv 抛 ZodError → 启动失败。
     const giteaClient = createGiteaClient(loadGiteaConfigFromEnv(envSource));
+    const cliService = createCliService({
+      ...tx,
+      contentSafetyService,
+      toReceiptSnapshot: contributionReceipt,
+      toTurnSnapshot: turnReceipt,
+      leaseService: directorMainTurnLeaseService,
+      onBackgroundError: (event, error) => {
+        rootLogger.error({ event, ...errorLogFields(error) }, "本机对话清理失败");
+      },
+      gitContentStore: giteaClient,
+      withIdempotentUnitOfWork,
+      toCatalogSnapshot: catalogResource,
+      toGrantSnapshot: grantResource
+    });
 
     const projectService = createProjectService({
       withTenantTransaction: tx.withTenantTransaction,
@@ -531,6 +572,18 @@ export async function buildContainer(
       toChapterVersionSnapshot: chapterPublishResultToVersionResource
     });
 
+    const materialService = createMaterialService({
+      withTenantTransaction: tx.withTenantTransaction,
+      withIdempotentUnitOfWork,
+      toRuleConflictCurrent: ruleRecordToResource,
+      toChapterConflictCurrent,
+      chapterService,
+      toAdoptionSnapshot: adoptionToReceipt,
+      contentSafetyService,
+      toMaterialSnapshot: entryToResource,
+      toOutlineConflictCurrent: outlineRecordToResource,
+      toPlanSnapshot: planSummary
+    });
     const ruleService = createRuleService({
       withTenantTransaction: tx.withTenantTransaction,
       withIdempotentUnitOfWork,
@@ -590,6 +643,8 @@ export async function buildContainer(
           }
           return 1;
         },
+        resolveUserTimezone: (ctx) =>
+          tx.withTenantTransaction(ctx, (db) => db.tenantMembers.billingTimezone()),
         resolveChapterProjectId: (tenantContext, chapterId) =>
           tx.withTenantTransaction(tenantContext, async (tenantDb) => {
             const chapter = await tenantDb.chapters.findChapterById(chapterId);
@@ -681,7 +736,34 @@ export async function buildContainer(
         rootLogger.warn(diagnostic, "自动审核协调器需要关注");
       }
     });
+    const proposals = createChapterStreamLeaseService({
+      client: connectedValkeyClient,
+      purpose: "writer-proposal"
+    });
+    const proposalGateway = writingGateway(llmGateway);
+    const writingCoordinator = createWritingCoordinator({
+      scan: createWritingScan(dbClient),
+      execute: (job, signal) =>
+        executeWriting(
+          {
+            withTenantTransaction: tx.withTenantTransaction,
+            sources: { chapterService, toChapterConflictCurrent },
+            contentSafetyService,
+            leases: proposals,
+            gateway: proposalGateway
+          },
+          job,
+          signal
+        ),
+      onError(operation, taskId) {
+        rootLogger.warn({ event: "writing.coordinator_failure", operation, taskId }, "候选写作需要核对");
+      }
+    });
     const directorService = createDirectorService({
+      onWritingQueued: () => {
+        writingCoordinator.wake();
+      },
+      writingSources: { chapterService, toChapterConflictCurrent },
       withTenantTransaction: tx.withTenantTransaction,
       contextOrchestrator,
       gateway: toDirectorGatewayPort(llmGateway),
@@ -753,7 +835,9 @@ export async function buildContainer(
       closePromise ??= (async () => {
         // 先同步停止协调器接单，同时触发 Reviewer abort；之后再停租约与连接。
         const agentErrors = await collectCloseErrors([
+          async () => cliService.closeContextReads(),
           async () => autoReviewCoordinator.close(),
+          async () => writingCoordinator.close(),
           async () => writerGenerationService.close(),
           async () => reviewerService.close(),
           async () => directorService.close(),
@@ -761,6 +845,7 @@ export async function buildContainer(
         ]);
         const leaseErrors = await collectCloseErrors([
           async () => chapterStreamLeaseService.close(),
+          async () => proposals.close(),
           async () => directorMainTurnLeaseService.close(),
           async () => directorSideTurnLeaseService.close()
         ]);
@@ -777,10 +862,13 @@ export async function buildContainer(
     };
 
     autoReviewCoordinator.start();
+    if (!config.isProduction) writingCoordinator.start();
     return {
       authService,
+      cliService,
       projectService,
       chapterService,
+      materialService,
       ruleService,
       outlineService,
       directorService,
@@ -788,6 +876,7 @@ export async function buildContainer(
       writerGenerationService,
       reviewerService,
       autoReviewCoordinator,
+      writingCoordinator,
       chapterStreamLeaseService,
       directorMainTurnLeaseService,
       directorSideTurnLeaseService,

@@ -92,19 +92,19 @@ export function IntentForm({
   return (
     <>
       {outline.isPending || outline.isFetching ? (
-        <p role="status">{outline.fetchStatus === "paused" ? "等待联网读取大纲。" : "正在读取大纲…"}</p>
+        <p role="status">{outline.fetchStatus === "paused" ? "联网后即可查看大纲。" : "正在加载大纲…"}</p>
       ) : null}
       {outline.isError ? <p role="alert">{presentApiError(outline.error).message}</p> : null}
       {outline.isError ||
       (failure instanceof ApiError && failure.errorCode === "outline.not_found") ||
       (tree && !validation.valid && rows.some((v) => v.related_outline_id)) ? (
         <button type="button" disabled={outline.isFetching} onClick={() => void outline.refetch()}>
-          重新读取大纲
+          刷新大纲
         </button>
       ) : null}
       {state.authorityChanged && patch.kind === "editing" && state.error === null ? (
         <div className={styles["stack"]}>
-          <p role="alert">规则已更新。本页仍保留第 {base.revision} 版上的修改，请先复制需要的内容。</p>
+          <p role="alert">本章安排已更新。本页仍保留第 {base.revision} 版上的修改，请先复制需要的内容。</p>
           <button
             type="button"
             disabled={!available}
@@ -112,7 +112,7 @@ export function IntentForm({
               if (active()) session.reloadAuthoritative();
             }}
           >
-            放弃本地修改并加载当前规则
+            放弃我的修改，打开最新安排
           </button>
         </div>
       ) : null}
@@ -146,10 +146,10 @@ export function IntentForm({
       </form>
       {patch.kind === "outcome_unknown" ? (
         <div className={styles["stack"]}>
-          <p role="alert">意图保存结果未知。只核对规则，不会自动重发。</p>
+          <p role="alert">还不能确定创作意图是否已保存。请先查看本章安排。</p>
           {patch.current ? (
-            <section aria-label="服务端意图对账">
-              <p>规则仍为第 {patch.current.revision} 版。请核对已保存的意图，再决定是否重试。</p>
+            <section aria-label="已保存的创作意图">
+              <p>本章安排仍为第 {patch.current.revision} 版。请核对已保存的意图，再决定是否重试。</p>
               <ul>
                 {intentFields(patch.current).map((row) => (
                   <li key={row.id}>{row.summary}</li>
@@ -182,11 +182,9 @@ export function IntentForm({
         </div>
       ) : null}
       {patch.kind === "failed_closed" ? (
-        <p role="alert">无法核实本章规则，已停止保存。请复制输入并重新进入编辑。</p>
+        <p role="alert">无法确认最新的本章安排，保存已暂停。请先复制修改，再重新打开本章。</p>
       ) : null}
-      {patch.kind === "succeeded" ? (
-        <p role="alert">保存已获确认，尚未核实规则列表。请重新读取规则。</p>
-      ) : null}
+      {patch.kind === "succeeded" ? <p role="alert">意图已保存。重新打开本章安排即可查看。</p> : null}
       {visible ? <RuleConflictView controller={state.conflictController} allowLoad={available} /> : null}
     </>
   );

@@ -50,9 +50,28 @@ export function okDeepJson(c: Context<AppEnv>, data: unknown): Response {
 
 // 列表成功响应：{ data, page, meta }（cursor 分页，§1.4）。
 export function okList(c: Context<AppEnv>, items: readonly unknown[], page: Readonly<PageMeta>): Response {
-  const body = stringifyJsonWithFallback({ data: items, page, meta: buildMeta(c) });
-  if (body === undefined) throw new TypeError("列表响应无法序列化");
+  return okPage(c, items, page);
+}
+// 对话页还要携带会话版本和待答问题，不改变通用分页元数据。
+export function okPage(
+  c: Context<AppEnv>,
+  data: unknown,
+  page: Readonly<PageMeta>,
+  extra?: { readonly active_grant_id: string | null }
+): Response {
+  const body = pageBody(c, data, page, extra);
   return c.body(body, 200, { "content-type": "application/json" });
+}
+
+export function pageBody(
+  c: Context<AppEnv>,
+  data: unknown,
+  page: Readonly<PageMeta>,
+  extra?: { readonly active_grant_id: string | null }
+): string {
+  const body = stringifyJsonWithFallback({ data, page, meta: { ...extra, ...buildMeta(c) } });
+  if (body === undefined) throw new TypeError("列表响应无法序列化");
+  return body;
 }
 
 // 动态 status 的成功响应：幂等重放命中时，status 是运行期从幂等表读出的 number（非字面量），

@@ -52,6 +52,7 @@ beforeAll(async () => {
     authService: container.authService,
     projectService: container.projectService,
     chapterService: container.chapterService,
+    materialService: container.materialService,
     ruleService: container.ruleService,
     outlineService: container.outlineService,
     directorService: container.directorService,

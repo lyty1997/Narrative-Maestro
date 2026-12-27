@@ -32,6 +32,7 @@ import type {
 } from "../chapter-repository.ts";
 import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
+import { inActiveVolume } from "./volume-repository.ts";
 import { requireRow } from "./mappers.ts";
 
 // 三个入口的 SQL 约束同源。必须区分合法的空引用和未知的原始版本。
@@ -57,6 +58,7 @@ function currentDraft() {
 function clearedDraftColumns() {
   return {
     draftContentTemp: null,
+    draftSources: null,
     draftSessionId: null,
     draftUpdatedAt: null,
     draftBaseChapterRevision: null,
@@ -80,7 +82,7 @@ export class PgChapterRepository implements ChapterRepository {
   constructor(private readonly tx: DbTransaction) {}
 
   async listChapters(projectId: ProjectId, input: ChapterListQuery): Promise<ChapterRecordPage> {
-    const conds = [eq(chapters.projectId, projectId), isNull(chapters.deletedAt)];
+    const conds = [eq(chapters.projectId, projectId), isNull(chapters.deletedAt), inActiveVolume(this.tx)];
     if (input.status !== undefined) conds.push(eq(chapters.status, input.status));
     if (input.volumeId !== undefined) conds.push(eq(chapters.volumeId, input.volumeId));
     if (input.cursor !== undefined) {
@@ -106,7 +108,11 @@ export class PgChapterRepository implements ChapterRepository {
   }
 
   async findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null> {
-    const rows = await this.tx.select().from(chapters).where(eq(chapters.id, chapterId)).limit(1);
+    const rows = await this.tx
+      .select()
+      .from(chapters)
+      .where(and(eq(chapters.id, chapterId), inActiveVolume(this.tx)))
+      .limit(1);
     return rows[0] ?? null;
   }
 
@@ -126,6 +132,7 @@ export class PgChapterRepository implements ChapterRepository {
         and(
           eq(chapters.projectId, input.projectId),
           eq(chapters.volumeId, input.volumeId),
+          inActiveVolume(this.tx),
           lt(chapters.chapterNumber, input.chapterNumber),
           isNotNull(chapters.gitRef),
           isNull(chapters.deletedAt)
@@ -145,6 +152,7 @@ export class PgChapterRepository implements ChapterRepository {
           projectId: input.projectId,
           volumeId: input.volumeId,
           chapterNumber: input.chapterNumber,
+          catalogPosition: input.chapterNumber,
           title: input.title
         })
         .returning();
@@ -184,7 +192,7 @@ export class PgChapterRepository implements ChapterRepository {
     const rows = await this.tx
       .select()
       .from(chapters)
-      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt)))
+      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt), inActiveVolume(this.tx)))
       .limit(1)
       .for("update");
     return rows[0] ?? null;
@@ -195,7 +203,7 @@ export class PgChapterRepository implements ChapterRepository {
     const rows = await this.tx
       .select()
       .from(chapters)
-      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt)))
+      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt), inActiveVolume(this.tx)))
       .limit(1)
       .for("update");
     return rows[0] ?? null;
@@ -207,6 +215,7 @@ export class PgChapterRepository implements ChapterRepository {
       .update(chapters)
       .set({
         draftContentTemp: input.draftContentTemp,
+        draftSources: input.draftSources ?? null,
         draftRevision: sql`${chapters.draftRevision} + 1`,
         draftSessionId: input.draftSessionId,
         draftUpdatedAt: now,
@@ -352,6 +361,10 @@ export class PgChapterRepository implements ChapterRepository {
           eq(chapters.id, input.chapterId),
           eq(chapters.status, input.fromStatus),
           fromSubstate,
+          // 手写不推进章节版本。在启动正式直写的条件更新中一并拦住已存空稿和非空稿。
+          input.toStatus === "DRAFTING" && input.toDraftSubstate === "streaming"
+            ? isNull(chapters.draftContentTemp)
+            : undefined,
           eq(chapters.revision, input.expectedRevision),
           expectedGitRef,
           isNull(chapters.deletedAt)

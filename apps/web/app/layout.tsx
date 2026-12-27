@@ -10,7 +10,7 @@ import "./styles.css";
 
 export const metadata: Metadata = {
   title: "Narrative Maestro",
-  description: "AI-assisted long-form fiction workspace"
+  description: "和 AI 一起构思故事、撰写长篇小说。"
 };
 
 export default function RootLayout({

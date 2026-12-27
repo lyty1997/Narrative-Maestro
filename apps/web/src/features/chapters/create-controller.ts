@@ -156,7 +156,7 @@ function selectedRule(
     rule.revision > 2_147_483_647 ||
     typeof rule.detailed_outline !== "string"
   )
-    throw new ChapterCreateAuthorityError("所选规则不再是此项目和章节的权威结果，请重新选择。");
+    throw new ChapterCreateAuthorityError("这份安排与当前章节不符，请重新选择。");
   return rule;
 }
 
@@ -267,7 +267,7 @@ export function createChapterCreateController(
           current.ruleRevision !== operation.ruleRevision ||
           current.writerUnavailable !== operation.writerUnavailable
         )
-          throw new ChapterCreateAuthorityError("所选规则已变化，请重新选择。");
+          throw new ChapterCreateAuthorityError("所选安排已更新，请重新选择。");
       }
     };
     const refresh = async (kind: "chapters" | "rules"): Promise<unknown> => {
@@ -433,7 +433,7 @@ export function createChapterCreateController(
       ensureActive();
       if (state.kind !== "editing") throw new ChapterCreateControllerError("未结算的创建表单必须冻结");
       if (ruleId !== null && !UuidSchema.safeParse(ruleId).success)
-        throw new ChapterCreateInputError("规则 ID 无效。");
+        throw new ChapterCreateInputError("这份安排已不可用，请重新选择。");
       publish({
         ...state,
         form: Object.freeze({ ...state.form, rule_id: ruleId?.toLowerCase() ?? null }),

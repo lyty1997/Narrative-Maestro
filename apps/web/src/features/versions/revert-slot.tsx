@@ -37,40 +37,40 @@ function notice(state: RevertState, chapter: ChapterDetailSlotProps["chapter"]):
     case "ready":
       return null;
     case "busy":
-      return "本章的编辑权已被占用。可以继续查看和对比版本，释放后再接手核对。";
+      return "本章正在另一页编辑。你可以先对比版本，等那边退出编辑后再恢复。";
     case "checking":
-      return "正在申请本章编辑权并核对版本…";
+      return "正在核对要恢复的版本…";
     case "sending":
-      return "正在提交回退…";
+      return "正在恢复正文…";
     case "refreshing":
       return "正在核对正式正文、版本历史与草稿…";
     case "failed":
       return (
         problem(state.error) +
-        (state.readError === undefined ? "" : " 最新章节读取失败。" + problem(state.readError))
+        (state.readError === undefined ? "" : "暂时无法打开最新版本。" + problem(state.readError))
       );
     case "outcome_unknown":
-      return "回退结果尚未确认。请继续确认原操作。" + problem(state.error);
+      return "还不能确定是否已恢复，请查看这次的恢复结果。" + problem(state.error);
     case "refresh_failed":
-      return "回退已确认，读取最新状态失败。请重新读取，无需再次回退。" + problem(state.error);
+      return "已恢复正文，暂时无法显示最新版本。请重新加载。" + problem(state.error);
     case "succeeded": {
       const { result } = state;
       const message =
         result.version.sha === result.operation.previous
-          ? "回退已确认。正文相同，沿用原版本。"
-          : "回退已确认，已记录新版本。";
+          ? "已恢复。正文相同，沿用原版本。"
+          : "已恢复正文并保存为新版本。";
       if (
         chapter.revision !== result.revision ||
         chapter.draft_revision !== result.draftRevision ||
         chapter.git_ref !== result.current
       )
-        return message + "章节已继续更新，请查看当前版本。";
-      const latest = result.current === result.version.sha ? "" : "当前正式版已继续更新。";
+        return message + "本章又有了变化，请查看最新版本。";
+      const latest = result.current === result.version.sha ? "" : "正式版又有了变化。";
       const draft = {
         empty: "",
-        current: "草稿来源仍匹配当前正式版。",
-        changed: "草稿已保留，章节版本或正文已变化，继续编辑前需确认草稿来源。",
-        unknown: "草稿已保留，来源未知，继续编辑前需确认。"
+        current: "草稿仍然对应当前正式版。",
+        changed: "草稿已保留。正式版有变化，继续写之前请对比两份稿件。",
+        unknown: "草稿已保留。还不确定它从哪一版开始写，继续写之前请先确认。"
       }[result.draft];
       return message + latest + draft;
     }
@@ -114,7 +114,7 @@ export function RevertSlot(slot: ChapterDetailSlotProps): React.ReactElement {
               void controller.open(state, slot.chapter, target);
             }}
           >
-            {state.kind === "busy" ? "接手并重新核对版本" : "回退到此版本"}
+            {state.kind === "busy" ? "接手并重新核对版本" : "恢复此版本"}
           </button>
         )
       : undefined;
@@ -122,7 +122,7 @@ export function RevertSlot(slot: ChapterDetailSlotProps): React.ReactElement {
   return (
     <>
       {message ? (
-        <section aria-label="版本回退" className={styles["notice"]} ref={feedback} tabIndex={-1}>
+        <section aria-label="恢复旧版" className={styles["notice"]} ref={feedback} tabIndex={-1}>
           <p
             role={
               state.kind === "failed" || state.kind === "outcome_unknown" || state.kind === "refresh_failed"
@@ -140,7 +140,7 @@ export function RevertSlot(slot: ChapterDetailSlotProps): React.ReactElement {
                 void controller.resume(state);
               }}
             >
-              继续确认原回退
+              查看恢复结果
             </button>
           ) : null}
           {slot.interactive && state.kind === "refresh_failed" ? (
@@ -151,7 +151,7 @@ export function RevertSlot(slot: ChapterDetailSlotProps): React.ReactElement {
                 void controller.retryRead(state);
               }}
             >
-              重新读取回退结果
+              重新加载恢复结果
             </button>
           ) : null}
         </section>

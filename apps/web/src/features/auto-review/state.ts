@@ -13,8 +13,8 @@ import {
 
 const SOURCE_LABELS = {
   writer_generated: "章节生成",
-  author_publish: "作者发布",
-  chapter_revert: "版本回退"
+  author_publish: "保存正式版",
+  chapter_revert: "恢复旧版"
 } as const satisfies Record<AutoReviewSource, string>;
 
 interface ReviewRequest {

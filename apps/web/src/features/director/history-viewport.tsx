@@ -12,6 +12,7 @@ interface Props {
   readonly projectId: string;
   readonly firstMessageId: string | undefined;
   readonly lastMessageId?: string | undefined;
+  readonly label?: string;
   readonly className?: string;
   readonly children?: React.ReactNode;
 }
@@ -74,7 +75,7 @@ export class DirectorHistoryViewport extends React.Component<Props, unknown, Anc
         key={this.props.projectId}
         ref={this.#viewport}
         role="region"
-        aria-label="对话记录滚动区"
+        aria-label={this.props.label ?? "对话记录滚动区"}
         tabIndex={0}
         className={this.props.className}
         style={{ overflowY: "auto" }}

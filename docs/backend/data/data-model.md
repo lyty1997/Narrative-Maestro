@@ -616,10 +616,10 @@ novel.git/
 └── README.md           # 可选，项目元信息人类可读版本
 ```
 
-> **适用边界。** 下方为现行物理存储契约。[章节编排 #357](../../frontend/editor-and-author-mode.md)要求稳定章节身份、有效目录顺序与显示编号分开。不同卷可显示相同章号，改号不能复用旧路径或改变历史引用。已有章的细纲和迟到建议跟随原章。未建章的计划需要独立归属，明确关联后才随章移动，禁止按显示位置自动绑定。跨卷定位、排序与兼容迁移另行设计，现有唯一索引保持有效。
+> **适用边界。** 下方为现行物理存储契约。[章节编排 #357](../../frontend/editor-and-author-mode.md)要求稳定章节身份、有效目录顺序与显示编号分开。不同卷可显示相同章号，改号不能复用旧路径或改变历史引用。已有章的细纲和迟到建议跟随原章。未建章的计划需要独立归属，明确关联后才随章移动，禁止按显示位置自动绑定。存储与目录的迁移依据见 §8。
 
-- 章节正文按 `chapters/v{volume_number}/ch{chapter_number:03d}.md` 组织
-- 路径键在 `chapter_number` 上，故 `chapter_number` **全局唯一且永不复用**（§13 唯一索引为全量、含软删行，code review #2）：软删一个章节后其号不可再被新章节占用，保证文件路径稳定不与旧章节正文串台，并保护 `rules↔chapter_number` 关联（代价：软删后该号不可回收，由后续软删功能配套硬删 / renumber）
+- #424 迁移 0029 保留同作品内全量唯一的 `chapter_number`（含软删除）。库内生成并持久化 `file_path`，按已有写入实现固定为 `chapters/v01/ch{内部章号，至少三位}.md`，长号不截断。正文、历史与取材直接取该列。目标卷和显示号都不改变旧文件。目录示意里的其他卷目录仅供布局参考。
+- `chapters.id`、租户、作品、内部章号不可改。禁止物理移除后复用。历史版本按这本书的租户、作品、原章联合约束。升级遇到错配会回滚，已变更目录拒绝有损降级。
 - `chapters.git_ref` 字段保存当前正文对应的 commit SHA
 - 版本历史 = `git log`；版本对比 = `git diff`
 - TypeScript 端通过 `simple-git` 或 `isomorphic-git` 封装操作
@@ -790,7 +790,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `projects` | `index(tenant_id, updated_at desc, id desc) where deleted_at is null`；`index(tenant_id, status, updated_at desc, id desc) where deleted_at is null`；`unique(tenant_id, title) where deleted_at is null`；`unique(git_repo_path)`；未来如加 `slug`，加 `unique(tenant_id, slug) where deleted_at is null` | 同一租户下未删除项目标题不允许重复；标题写入前必须 `trim`，软删除项目不继续占用标题。`git_repo_path` 全局唯一，确保一个项目只绑定一个 Gitea 仓库路径。 |
 | `outlines` | `unique(tenant_id, project_id, id)`；`index(tenant_id, project_id, parent_id, order_index, id) where deleted_at is null`；`unique nulls not distinct(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；复合自 FK `(tenant_id, project_id, parent_id) → outlines(tenant_id, project_id, id)` | 同一父节点下排序不能撞车，根层 NULL 同样唯一；复合 FK 从结构上禁止跨项目挂父节点；同级标题允许重复。 |
 | `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK） | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。partial unique 索引同时承载默认卷与按卷号查询，不再维护列、顺序和谓词完全相同的普通索引。 |
-| `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则；两个索引分别支持全项目与按卷的 keyset 列表。 |
+| `rules` | `unique(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 卷内同一原位置只建一份活动计划。两个索引分别支持全项目与按卷的 keyset 列表。 |
 | `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`unique(tenant_id, project_id, id)`（供 review report 同项目复合 FK）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿，并从结构上阻止审核报告串接同租户另一项目的章节。 |
 | `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
 | `plotlines` | `index(tenant_id, project_id, type) where deleted_at is null` | 叙事线按类型筛选，不按名称唯一。 |
@@ -927,26 +927,62 @@ EXISTS (
 |---|---|
 | 原章与目录 | `chapters.id` 不随位置变化。旧章号和文件路径作为不可复用的内部定位值保留。另存卷、相邻顺序、目录版本、显示策略和迁入原编号。显示号从目录计算。顺序参与、剧情归属、发生和揭晓位置独立。纯改号不推进剧情顺序版本。删除保留旧目标证据 |
 | 计划与历史 | 未建章计划有独立身份。确认关联后才随原章移动，缺少对应证据保持待核。大纲、安排及预写的版本保留未改字段、上游版本、作者意图、原顺序、明确确认和待整理范围。迟到处理结果只结算对应版本 |
-| 工作稿和快照 | 一份活动工作稿继续带 #329 的原始依据。`manuscript_snapshot_id` 指向不可改的准确原文、原章、来源区间、草稿版本、当时章节版本和文件依据。留稿时间及用途独立于正文存储。按[历史留存](../../frontend/editor-and-author-mode.md)处理 30 天清理，仍有引用、手动留稿、重要操作前的原稿、活动及未同步稿一律保留 |
+| 工作稿和快照 | 一份活动工作稿继续带 #329 的原始依据。`manuscript_snapshot_id` 指向不可改的准确原文、原章、草稿版本、当时章节版本和文件依据。留稿时间及用途独立于正文存储。按[历史留存](../../frontend/editor-and-author-mode.md)处理 30 天清理，仍有引用、手动留稿、重要操作前的原稿、活动及未同步稿一律保留 |
 | 正式版本与作者决定 | 当前正式版明确关联 `chapter_versions.id`。按原章、当前准确版本和有效决定统一读取。决定追加记录作者、方式、依据、时间及失效事实，区分审后、自主和旧作确认。未换版可复用原版。同文恢复产生新版本时不复用批准，缺证留待核 |
 | 受审原件与报告 | 同一请求只绑定一个受审对象。旧正式版保留准确版本和非空 `reviewed_git_ref`，新工作稿用 `manuscript_snapshot_id`，原文件引用只作来源。两分支互斥，禁止以 A 的文件证明检查了 B。冻结安排、创作意图、实际前情和请求归属。报告的不可改约束随两种原件迁移 |
 | 审核与恢复 | 原请求、执行权、物理尝试、唯一业务终态和费用状态分开。重试有新任务和 `retry_of_request_id`，一个终局失败最多一个直接后继。取消进入结算判定、待处理索引及触发器。迟到结果只可作原请求证据，不能抢占当前适用报告 |
 | 迁入与阅读 | 原件字节、编码、解码源文、分段区间、预览版本、原编号、目标身份及确认版本可回查。阅读授权绑定所选材料身份与代次。每次实际阅读另存准确版本、范围、覆盖、未读原因及费用授权。裁决保留争议双方与作者选择。缺章摘要不创建正文或虚构引用 |
-| 来源与导出 | 保留采纳的来源、准确区间与随编辑发生的变化。删除或撤销后不计作留存采纳。导出持有有序材料、准确版本、范围、缺口和来源快照，不能用文件名猜目标。被覆盖的工作稿无可用快照时拒绝拼接 |
+| 来源与导出 | 仅关联曾采纳的建议与该次原稿。删除、改写或撤销不清除历史，也不跟踪最终有哪些字保留。导出持有有序材料、准确版本、范围、缺口和相应版本的采纳历史快照，不能用文件名猜目标。被覆盖的工作稿无可用快照时拒绝拼接 |
 | 模型尝试 | 在外发前持久记录执行身份、原任务、授权上限、价格依据、月份及预留。每次物理尝试有唯一身份，与使用流水及待核状态关联。以[计量规范](../../cross-cutting/quota-billing.md)核对结算和释放，不能靠超时删除未决记录 |
 
 升级需验证旧数据可读、错配归属拒绝、完整性约束、迁移往返和同一原件并发决定。旧记录没有充分证据时保留原文和旧回执，不从章号、最新报告、相同正文或 `APPROVED` 推断批准。当前读取和正式写入遵循[章节版本服务](../services/chapter-publish-spec.md)。
+
+#427 的 0030 迁移沿用 `rules.id` 标识独立计划。调整按原位置防重的索引以保留不同卷的同号安排。`material_versions` 追加作者确认的关联原件，计划和原章用租户、作品复合外键校验，原章与计划各自只能有一次初始关联。记录双方版本、目录版本、原位置、完整约束与意图、操作者、追踪标识和时间。没有独立确认时保持未关联，旧号和建章断言不作回填依据。有跨卷同号或确认原件时阻止有损回退。
+
+#507 的 0031 迁移用租户、作品、原章、文件和版本联合校验 `chapters.current_version_id`。旧写入先更换文件，再在同一事务登记新版本。恢复路径可复用已按同一租户、作品、原章和文件精确登记的唯一版本。没有对应登记时保留引用并待核。`chapter_decisions` 按准确版本追加审后、自主、旧作确认或指向指定决定的失效事实。旧审后决定只认[原事件链](eventstore-spec.md)中同一作者、版本、报告和同一事务的决定、状态变化与批准，缺证不补写。换版、同文恢复和查看历史都不复制批准。只有旧数据能无损重建指针和全部决定时才允许降级。
+
+#432 的 0032 迁移把不可改的 `material_snapshots` 与按用途保留的 `material_points` 分开。同一作者、作品、材料、编辑版本与当时章节版本一致才可复用原件。相同文字不合并不同依据或留稿决定。正文快照 ID 即 `manuscript_snapshot_id`，随原件保留工作稿的最初依据、会话和已有的历史来源字段，有准确正式版时保留其版本及文件引用。大纲保留顺序及元数据，安排保留原位置、约束和意图。旧区间按 Unicode 码点兼容读取，证据不足标未知。替换、丢弃及后续采纳和恢复在同一事务中先保全，失败一起回滚。历史清单并列关联确认与各次留稿，读取仍按原作者和稳定材料身份隔离。已有留稿时拒绝有损降级。
+
+#435 的 0033 迁移用 `material_stages` 记录作者当地的编辑日、留稿用途及服务端时点。和手留点共享准确原件，开写与收尾按材料和日期唯一。首份材料当天继续书写时转为起点。相对开写的每个 15 分钟边界保留当时已保存的最新变化，在下一次实际修改时固定先前仍有效的收尾，不因空闲补写。写入随原操作提交或回滚。仅剩临时收尾引用的中间原件随收尾替换回收。
+
+#438 的 0034 迁移按留存时点逐个清理超过 30 天的阶段点。恰好满 720 小时仍可读。预览只读，过期记录不再出现在清单和详情中。实际编辑后分批清理本材料，也可在受管租户事务中独立清理。手留与操作前原件不计时。审核、批准、迁入、争议和待同步依据通过 `material_references` 按作者、材料、用途与引用身份绑定准确原件，原用途释放时须匹配同一原件。活动稿直接核对材料行。回收前锁住原件后在新语句中复查所有引用和当前版本，忙碌的原件留待下轮。本机未送达的文字仍仅存本机，服务端只保护确已登记的依据。
+
+#443 的 0035 迁移按角色把 `workspace_context` 和 `proposal` 加在原消息上，旧行保持空值。提问保存规范动作、范围和实际版本引用，回复只带候选标识。`director_writings` 按主回复和 `writer_task_id` 分别唯一。写入校验同会话问答、原章、明确动作及冻结依据，提交时反向检查带引用的回复确有对应任务。任务创建端不能指定执行权、状态或结果。历史按原作者回读，原章不可见时隐藏操作引用。已有工作区记录时拒绝有损降级。
+
+#446 的 0036 迁移在 `writing_attempts` 逐次关联发起人、作品、写作任务、认领代次和外呼标识。模拟调用在网关外呼前固定零价预留、令牌上限与作者月份，原执行者仍持有效租约时，流水、月度累计和尝试一起结算。首次收到片段或终态仅记录已响应事实，不记片段。该事实独立于结算留存，冲突的未受理回执不能释放预留。未结算且无未受理证明的尝试保留占用，接手者不能重发或补交旧结果。受信核对必须匹配原任务、渠道及尝试并留唯一回执，最多一次同任务安全重试。`pending_writing_jobs` 仅向维护扫描提供可见目标的待领取身份，执行、续租和交回仍走发起人事务。保留已开始执行的记录时拒绝降级。真实额度与付费授权另验。
+
+#452 的 0037 用 `draft_adoptions` 关联作者、作品、原章、所选建议、操作前留稿及采纳前后的版本。原稿为空、无稿或只有正式版本也按 `before_replace` 保存当时身份。每次选择只产生一条记录，随工作稿在同一事务提交。建议和同一章的同一结果版本各自唯一。选择区间仅用于校验和应用，不落成文字归属。已有 `draft_sources` 和历史范围保留兼容，采纳生成的新稿不写逐字归属。改稿或撤销不抹去采纳事实。
 
 ### 8.1 本机外部协作（#348，存储契约已确认）
 
 遵守 §7 的租户隔离与[本机配对规则](../../cross-cutting/security-boundary.md)。[接口 §10.7](../api/m1-api-contract.md)所需记录均有 UUIDv7 主键、租户、作者与创建时间。单书记录还绑定作品和可选原章，跨归属的引用不可写入。
 
 - `cli_grants` 记录唯一配对摘要、签发会话的不可逆标识、过期与撤回时间、允许的提交种类、问题及唯一 `basis_id`。依据清单封存授权时的材料身份、版本、目标章的工作稿及文件依据，区分无稿和空稿。不存配对密钥、登录令牌或订阅信息。现有 `sessions` 的主键就是会话令牌，不能直接作为此表的引用值。认证查询仅可由指定入口按摘要解析有效归属，业务查询仍经租户事务。
-- `cli_contributions` 追加原授权、依据、操作号、种类、原文和外部来源。授权与依据必须同属一份授权记录。按授权与操作号唯一，沿用幂等请求摘要和原回执。原授权失效后本人仍可查看已收到的建议，不能恢复外部权限。网页采纳时沿用 #381 来源区间及历史，不复制为平台任务、收费流水或正式审核报告。
+- `cli_contributions` 追加原授权、依据、操作号、种类、原文和外部来源。授权与依据必须同属一份授权记录。按授权与操作号唯一，沿用幂等请求摘要和原回执。原授权失效后本人仍可查看已收到的建议，不能恢复外部权限。网页采纳时沿用 #381 的建议引用、原件和采纳记录，不复制为平台任务、收费流水或正式审核报告。
+- #409 的 0038 将 `draft_adoptions` 的 `writing_id` 和 `cli_contribution_id` 限为恰有一项且各自唯一。外部建议须为同作者、同书、对应原章的候选，章由交付时的授权和依据确定。最终事务在版本比较前锁定当前作者的成员资格，`lock_draft_adoption_owner()` 只核对该事务本人，业务角色仍无权修改成员表。回退保留既有站内采纳，若已有外部采纳则拒绝降级。
 - 同一授权的撤权和提交在事务中串行裁决，写入前核对原会话与当前依据。提交和幂等成功快照原子落库，原件读取不长持数据库锁。换稿、重放与撤权竞争需以数据库最终事实和网页重登核对。
 - 书目许可独立保存授权时明确选中的作品 ID 集合，与单书共用配对摘要唯一性、登录绑定、到期及撤回检查。单书授权增加对话开关及批准共享的历史消息对引用。未授权时默认均关闭。新书、未选消息不随时间自动加入。
+- **#348 [空闲计时增量](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)，已确认。** 为 `cli_grants` 与 `cli_catalog_grants` 增加 `last_author_activity_at timestamptz NOT NULL`，初值为 `created_at`。旧行按创建时间回填，原截止时间与撤回记录不动。两张表的期限约束改为 `created_at <= last_author_activity_at AND last_author_activity_at < expires_at AND expires_at <= last_author_activity_at + interval '60 minutes'`。降级若会缩短仍有效的授权则拒绝，不能重新开放失效授权。
+- 按[事务 §8](repository-and-transaction-contract.md#8-service-facade)锁定指定的一份授权，锁后复核原登录、范围和截止点。时间由数据库生成。只准专用受限过程变更活动和截止字段，保留 0024、0026 的撤回限制与行级安全。身份解析、0025、0027 的写入策略、材料读取及回执全部重验。
 - 外部轮次绑定原授权、依据、主会话、起始版本、问题、客户端消息 ID 和操作号。问题待答期间与已提交历史分开，不占用站内任务。交回时复用主会话租约和事务版本比较，同一事务连续追加 user 与 director 两行、两个 `conversation.message_added` v2、完成状态和幂等回执。复用服务端生成的轮次 UUID 作为两行 task_id 关联键，不产生平台 Agent 任务。以同归属轮次记录标明 external_cli 来源和声明的执行方，旧行不变。客户端消息、原轮回复和原操作分别防重。CLI 贡献、提问与回复共用授权内的操作号唯一约束，摘要含动作，异参异动作均拒绝。失败回滚两行，禁止孤立答复。未答问题因换版失效可重新提问，过期或撤回后不可继续提交。
 - 历史读取按原权限过滤完整问答，按服务端序号排序，分页不拆对。新授权不继承旧授权可见范围。主会话已接受的外部问答只作对话内容，不作为新的操作授权、作者决定或可绕过材料撤权的依据。
+
+**#348 多 Agent 署名纳入 M1，迁移契约已确认。** 依[执行方契约](../api/m1-api-contract.md#多-agent-署名增量)分两项新增迁移。#522 扩展 `cli_director_turns.executor` 的检查约束，增加 `antigravity`、`claude_code` 和 `external_agent`。#523 为 `cli_contributions` 增加可空 `executor text`，非空时只接受同一五值集合。旧贡献为空表示无声明，禁止回填。原件、含声明的摘要与回执同事务持久化，旧摘要及旧回执原样保留。保留待答时为空、已回复字段成组存在、原租户与撤权条件，老记录不改写。降级前如已有新增取值则拒绝降级，不改署名或丢失问答。专用 SSH 账号、主机配置和 Skill 都不写入业务库。
+
+#### 委托与交接增量
+
+以下为 #541–#544 的迁移设计，须新增迁移，历史迁移不改。连接和待授权申请属于写作机的受限登记区，不能假定已经有作者身份。业务授权继续依 §7 隔离。以下 ID 均为 UUID，时间为 timestamptz，除注明外必填。
+
+| 记录 | 字段及约束 |
+|---|---|
+| cli_devices | id 主键、display_name、唯一 ssh_key_fingerprint、可空 hello_public_key、created_at、可空 disabled_at。只保存识别和本人验证所需的公开信息。系统账号、密钥文件与主机配置留在机器上。本机入口由服务端标识，禁止外部伪造 |
+| cli_pair_sessions | id 即 session_id，主键。device_id（本机可空）、entry_id、assistant、mode、pair_code 唯一、proof_digest 唯一、created_at、pending_until、可空 bound_at 与 ended_at。取值见[接口](../api/m1-api-contract.md#单书交接和委托绑定)。申请按原 ID 和相同摘要防重。旧码和新码共用唯一保留机制，不因过期重用 |
+| cli_grants 与 cli_catalog_grants | 各增加可空 pair_session_id，旧前台为空。新记录通过 session_id 与 pair_code 的组合外键绑定同一申请。沿用 0026 跨表配对唯一性。每份申请只允许从未绑定到已绑定一次，不得改绑。原登录、租户和作者不可变 |
+| cli_renewal_challenges | id 主键、session_id、operation_id、grant_id、scope、expected_expires_at、challenge（随机 32 字节）、created_at、expires_at、可空 consumed_at。按委托和操作号唯一，授权必须属于同一委托，设备与入口由它确定。只保留短期挑战，签名不入日志或快照 |
+
+1. 专用入口管理设备和申请，普通业务角色无跨租户枚举权限。0026 的 cli_pair_codes 在新迁移补唯一可空 session_id 和 consumed_at，存量码视为已消费。申请时先保留公开码，签发时触发器仅允许绑定匹配且未消费的预留行，旧码路径仍须新插入且当场消费。两个授权表竞争同码只能成功一次。到期申请仅留防重摘要，不释放旧码。受信入口按凭据摘要匹配并验证设备，绑定后才解析租户作者。旧身份函数排除 v2。关闭、禁用、撤权和过期均不得进入业务事务。已收历史不得级联删除。挑战到期后保留原操作号的防重记录，不允许旧号换新挑战。
+2. 单书按 `(tenant_id,user_id,project_id)` 建未撤回记录的部分唯一索引，为保留自然到期和会话结束的历史状态，另加可空 `retired_at`，最终索引谓词为 `revoked_at IS NULL AND retired_at IS NULL`。重发前只归档已确定失效行，归档行永久不可用。迁移在停写窗口锁表，先按原会话与时钟归档失效旧行，遇同书多个仍有效授权时整笔回滚并给出脱敏数量，请作者先收回，不能按最新时间代选。书目不加单书约束。
+3. 行级写入策略只放行锁后判定的授权，普通角色无直接改期、改归属或恢复失效记录权限。休眠和无流量时也按时钟拒绝。降级若会丢掉绑定、恢复禁用设备或权限、损失署名或缩短有效期则拒绝。空库往返和含旧数据升级分别验证。
 
 ## 关联文档
 

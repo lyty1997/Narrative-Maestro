@@ -57,10 +57,17 @@ describe("QueryClient cache policy", () => {
       QUERY_STALE_TIME_MS.localEvidence
     );
     expect(staleTimeForQueryKey(qk.directorInput(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.localEvidence);
+    expect(staleTimeForQueryKey(qk.directorChapterInput(PROJECT_ID, CHAPTER_ID))).toBe(
+      QUERY_STALE_TIME_MS.localEvidence
+    );
+    expect(staleTimeForQueryKey(qk.directorWorkspaceMessages(PROJECT_ID))).toBe(
+      QUERY_STALE_TIME_MS.directorMessages
+    );
     expect(staleTimeForQueryKey(qk.directorPendingTurn(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.localEvidence);
     expect(staleTimeForQueryKey(qk.directorMessages(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.directorMessages);
     expect(staleTimeForQueryKey(qk.outlineTree(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.outlineTree);
     expect(staleTimeForQueryKey(qk.rules(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.ruleList);
+    expect(staleTimeForQueryKey(qk.chapterRule(PROJECT_ID, CHAPTER_ID))).toBe(QUERY_STALE_TIME_MS.ruleList);
     expect(staleTimeForQueryKey(qk.chapters(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.chapterList);
     expect(staleTimeForQueryKey(qk.chapter(CHAPTER_ID, false))).toBe(QUERY_STALE_TIME_MS.chapterDetail);
     expect(staleTimeForQueryKey(qk.chapterDraft(CHAPTER_ID))).toBe(QUERY_STALE_TIME_MS.chapterDraft);
@@ -247,7 +254,7 @@ describe("retry ownership", () => {
   });
 
   it.each([false, true])(
-    "活动的项目列表离线暂停时把刷新尚未完成交给创建表单（缓存写入 %s）",
+    "活动的作品列表离线暂停时把刷新尚未完成交给创建表单（缓存写入 %s）",
     async (writeCache) => {
       const client = createAppQueryClient("browser");
       const key = qk.projects();

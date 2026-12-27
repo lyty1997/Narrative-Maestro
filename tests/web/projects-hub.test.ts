@@ -117,9 +117,9 @@ describe("ProjectsHubView", () => {
       })
     );
 
-    expect(screen.getByRole("heading", { name: "创作项目" })).toBeVisible();
-    expect(screen.getByText("正在读取项目")).toBeVisible();
-    expect(screen.getByRole("form", { name: "创建项目" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "作品" })).toBeVisible();
+    expect(screen.getByText("正在加载作品")).toBeVisible();
+    expect(screen.getByRole("form", { name: "创建作品" })).toBeVisible();
     expect(screen.queryByLabelText(/成本|模型|风格|状态筛选/iu)).not.toBeInTheDocument();
     expect(screen.queryByText(/删除项目|恢复项目|Settings/iu)).not.toBeInTheDocument();
   });
@@ -135,9 +135,9 @@ describe("ProjectsHubView", () => {
     );
 
     expect(screen.getByText("从第一个故事开始")).toBeVisible();
-    expect(screen.queryByRole("list", { name: "项目列表" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "作品列表" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "开始创建" }));
-    expect(screen.getByRole("region", { name: "创建新项目" })).toHaveFocus();
+    expect(screen.getByRole("region", { name: "新建作品" })).toHaveFocus();
   });
 
   it("初始列表失败展示安全错误并允许显式重试，创建入口仍可用", async () => {
@@ -160,10 +160,10 @@ describe("ProjectsHubView", () => {
     );
 
     const alert = screen.getByRole("alert");
-    expect(alert).toHaveTextContent("依赖服务暂时不可用");
-    expect(alert).toHaveTextContent("system.dependency_unavailable");
+    expect(alert).toHaveTextContent("服务暂时不可用");
+    expect(alert).not.toHaveTextContent("system.dependency_unavailable");
     expect(alert).toHaveTextContent("018f0000…0031");
-    expect(screen.getByRole("form", { name: "创建项目" })).toBeVisible();
+    expect(screen.getByRole("form", { name: "创建作品" })).toBeVisible();
     expect(screen.getByRole("button", { name: "退出登录" })).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "重新加载" }));
@@ -186,14 +186,14 @@ describe("ProjectsHubView", () => {
       })
     );
 
-    expect(screen.getByText("已加载 2 个")).toBeVisible();
+    expect(screen.getByText("已显示 2 本")).toBeVisible();
     expect(screen.getByText("灵感构思")).toBeVisible();
     expect(screen.getByText("章节创作")).toBeVisible();
-    expect(screen.getByRole("link", { name: "进入项目：长夜将明" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "打开作品：长夜将明" })).toHaveAttribute(
       "href",
       `/projects/${PROJECT_ID}/inspiration`
     );
-    expect(screen.getByRole("link", { name: "进入项目：旧城新雨" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "打开作品：旧城新雨" })).toHaveAttribute(
       "href",
       `/projects/${secondProjectId}/inspiration`
     );
@@ -222,7 +222,7 @@ describe("ProjectsHubView", () => {
 
     expect(screen.getAllByText("更新于 2026.09.01")).toHaveLength(2);
     expect(
-      within(screen.getByRole("link", { name: "进入项目：UTC 表示" })).getByText("更新于 2026.09.01")
+      within(screen.getByRole("link", { name: "打开作品：UTC 表示" })).getByText("更新于 2026.09.01")
     ).toHaveAttribute("dateTime", sameInstantInUtc);
 
     view.rerender(
@@ -262,8 +262,8 @@ describe("ProjectsHubView", () => {
       })
     );
 
-    expect(screen.getByRole("link", { name: "进入项目：长夜将明" })).toBeVisible();
-    expect(screen.getByRole("alert")).toHaveTextContent("发生未预期错误");
+    expect(screen.getByRole("link", { name: "打开作品：长夜将明" })).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("暂时无法完成操作，请稍后再试");
     expect(screen.getByRole("alert")).not.toHaveTextContent("private backend detail");
     expect(screen.queryByRole("button", { name: "加载更多" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "重试加载更多" }));

@@ -284,7 +284,7 @@ describe("Director turn 冲突证据", () => {
     const expected = structuredClone(rejected);
     incoming.content = "调用方后来更改的内容";
     rejected.reverse();
-    expect(snapshot).toEqual({ messages: expected, hasNextPage: false });
+    expect(snapshot).toEqual({ messages: expected, hasNextPage: false, includesWorkspace: false });
     expect(Object.isFrozen(snapshot.messages)).toBe(true);
     expect(snapshot.messages.every(Object.isFrozen)).toBe(true);
     expect(JSON.stringify(error)).not.toContain(user.content);

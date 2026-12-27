@@ -31,14 +31,14 @@ vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession
 setupEditorRoute();
 
 const work = "最后一代尚未同步正文。";
-const check = "重新核实云端草稿";
+const check = "查看保存结果";
 const keep = "保留草稿稍后再编";
 const action = (name: string) => screen.queryByRole("button", { name });
 async function open() {
   const t = editorFixture();
   const app = await t.open();
   await click(entry);
-  await click("查看源码");
+  await click("显示格式标记");
   change(work);
   async function refresh() {
     await act(async () => {
@@ -60,7 +60,7 @@ describe("#214 跨模块进度与写入权", () => {
       const t = editorFixture();
       const app = await t.open();
       await click(entry);
-      await click("查看源码");
+      await click("显示格式标记");
       const metadata = delayedRead<Response>();
       const retryMetadata = delayedRead<Response>();
       const body = delayedRead<Response>();
@@ -92,13 +92,13 @@ describe("#214 跨模块进度与写入权", () => {
           expect(button(check).closest("[inert]")).not.toBeNull();
           if (order === "正文失败后连续超时") {
             t.metadata.mockReturnValueOnce(retryMetadata.promise);
-            fireEvent.click(button("重新读取"));
+            fireEvent.click(button("刷新"));
             await tick(30_050);
             expect(app.requests.findLast((r) => r.path === info)?.init.signal?.aborted).toBe(true);
           }
           expect(screen.getByText("章节信息刷新超时")).toBeVisible();
-          expect(shell().getByText("核实草稿超时。")).toBeVisible();
-          const retry = button("重新读取");
+          expect(shell().getByText("暂时无法确认草稿是否已保存。")).toBeVisible();
+          const retry = button("刷新");
           expect(retry.closest("[inert]")).toBeNull();
           const before = app.requests.length;
           fireEvent.click(retry);
@@ -164,7 +164,7 @@ describe("#214 跨模块进度与写入权", () => {
     const t = editorFixture();
     await t.open();
     await click(entry);
-    await click("查看源码");
+    await click("显示格式标记");
     vi.useFakeTimers();
     const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
     const pending = delayedRead<undefined>();
@@ -197,8 +197,8 @@ describe("#214 跨模块进度与写入权", () => {
     expect(t.writes.map((w) => w.path)).toEqual([draft]);
     expect(t.f.draft).toMatchObject({ draft_revision: 5, draft_content_temp: work });
     expect(savedLocal()?.working).toMatchObject({ sync_status: "synced_to_l2", draft_revision: 5 });
-    expect(shell().getByText(/草稿已保存到云端/u)).toBeVisible();
-    expect(shell().getByRole("textbox", { name: "Markdown 源码" })).toHaveValue(work);
+    expect(shell().getByText(/草稿已保存到作品/u)).toBeVisible();
+    expect(shell().getByRole("textbox", { name: "正文与格式标记" })).toHaveValue(work);
     expect(button("保存版本")).toBeEnabled();
   });
   it.each(["已提交", "从未提交", "其他端进度"] as const)(
@@ -234,7 +234,7 @@ describe("#214 跨模块进度与写入权", () => {
         await waitFor(() => {
           expect(t.read).toHaveBeenCalledTimes(3);
         });
-        expect(action("查看源码")).toBeNull();
+        expect(action("显示格式标记")).toBeNull();
         expect(screen.queryByRole("textbox")).toBeNull();
       } finally {
         await act(async () => {
@@ -243,7 +243,7 @@ describe("#214 跨模块进度与写入权", () => {
         });
       }
       if (mode === "已提交") {
-        await screen.findByText(/草稿已保存到云端/u);
+        await screen.findByText(/草稿已保存到作品/u);
         expect(button("保存版本")).toBeEnabled();
         expect(savedLocal()?.working).toMatchObject({
           sync_status: "synced_to_l2",
@@ -282,7 +282,7 @@ describe("#214 跨模块进度与写入权", () => {
       expect(button("保存版本")).toBeDisabled();
       expect(button("丢弃")).toBeDisabled();
       expect(shell().getByText(work)).toBeVisible();
-      expect(shell().getByText(/本地备份失败/u)).toBeVisible();
+      expect(shell().getByText(/本机备份失败/u)).toBeVisible();
       expect(t.locks.held.size).toBe(1);
       ask();
       await click(keep);
@@ -306,9 +306,9 @@ describe("#214 跨模块进度与写入权", () => {
     await refresh();
     await screen.findByText("已通过");
     await click("查看草稿冲突");
-    expect(screen.getByRole("dialog")).toHaveTextContent("章节依据已更新");
+    expect(screen.getByRole("dialog")).toHaveTextContent("章节已更新");
     expect(screen.queryByRole("combobox", { name: "选择要保留的正文" })).toBeNull();
-    expect(action("接受服务端")).toBeNull();
+    expect(action("使用已保存的版本")).toBeNull();
     await click("稍后处理");
     ask();
     expect(button("保存为版本")).toBeDisabled();

@@ -339,18 +339,14 @@ describe("Outline conflict controller", () => {
 
 describe("Outline conflict dialog", () => {
   it.each([
-    [
-      patch(),
-      "本地标题",
-      '版本：1\n标题：本地标题\n正文：\n原正文\n数字排序：0\nMetadata：\n{"nested":{"x":1}}'
-    ],
+    [patch(), "本地标题", "版本：1\n标题：本地标题\n正文：\n原正文\n排列顺序：0"],
     [
       deletion(),
       "删除前未保存的正文",
-      '待删除节点\n\n版本：1\n标题：原标题\n正文：\n删除前未保存的正文\n数字排序：0\nMetadata：\n{"nested":{"x":1}}'
+      "准备删除的段落\n\n版本：1\n标题：原标题\n正文：\n删除前未保存的正文\n排列顺序：0"
     ]
   ] as const)(
-    "冲突时复制冻结的表单、稍后处理，再显式加载服务端版本（%s）",
+    "冲突时复制冻结的表单、稍后处理，再显式打开最新版本（%s）",
     async (evidence, local, expected) => {
       const fetchMock = vi.fn();
       vi.stubGlobal("fetch", fetchMock);
@@ -361,7 +357,7 @@ describe("Outline conflict dialog", () => {
       render(createElement(OutlineConflictView, { controller: owner }));
       expect(screen.getByRole("dialog")).toHaveTextContent(local);
       expect(screen.getByRole("dialog")).toHaveTextContent("服务端标题");
-      fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+      fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
       await waitFor(() => {
         expect(writeText).toHaveBeenCalledTimes(1);
       });
@@ -370,7 +366,7 @@ describe("Outline conflict dialog", () => {
       fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
       expect(owner.getSnapshot()).toMatchObject({ kind: "conflict", open: false });
       fireEvent.click(screen.getByRole("button", { name: "查看大纲冲突" }));
-      fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+      fireEvent.click(screen.getByRole("button", { name: "打开最新版本" }));
       expect(owner.getSnapshot()).toMatchObject({ kind: "editable", generation: 1, node: { revision: 2 } });
       expect(fetchMock).not.toHaveBeenCalled();
       owner.dispose();
@@ -385,7 +381,7 @@ describe("Outline conflict dialog", () => {
     const owner = createOutlineConflictController(node());
     owner.raise(0, patch());
     render(createElement(OutlineConflictView, { controller: owner }));
-    fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+    fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
     expect(await screen.findByText(/复制失败/)).toBeInTheDocument();
     expect(screen.getByRole("dialog")).toHaveTextContent("复制失败");
     expect(owner.getSnapshot().kind).toBe("conflict");
@@ -397,7 +393,7 @@ describe("Outline conflict dialog", () => {
     const owner = createOutlineConflictController(node());
     owner.raise(0, patch());
     render(createElement(OutlineConflictView, { controller: owner }));
-    fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+    fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
     expect(screen.getByRole("dialog")).toHaveTextContent("复制失败");
     expect(owner.getSnapshot().kind).toBe("conflict");
     owner.dispose();
@@ -407,9 +403,9 @@ describe("Outline conflict dialog", () => {
     const owner = createOutlineConflictController(node());
     owner.raise(0, patch());
     render(createElement(OutlineConflictView, { controller: owner, allowLoad: false }));
-    expect(screen.getByRole("button", { name: "复制本地值" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制我的修改" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "稍后处理" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "加载服务端版本" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开最新版本" })).toBeNull();
     owner.dispose();
   });
 
@@ -422,7 +418,7 @@ describe("Outline conflict dialog", () => {
     const owner = createOutlineConflictController(node());
     owner.raise(0, patch());
     render(createElement(OutlineConflictView, { controller: owner }));
-    fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+    fireEvent.click(screen.getByRole("button", { name: "复制我的修改" }));
     await act(async () => {
       await Promise.resolve();
     });

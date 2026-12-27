@@ -103,7 +103,7 @@ try {
   await page.getByLabel("邮箱").fill(email);
   await page.getByLabel("密码").fill(password);
   await page.getByRole("button", { name: "登录", exact: true }).click();
-  await page.getByRole("heading", { name: "章节规则", exact: true }).waitFor({ timeout: 60_000 });
+  await page.getByRole("heading", { name: "章节安排", exact: true }).waitFor({ timeout: 60_000 });
 
   /** @param {number} [chapter] @param {string} [volume] @returns {Promise<RuleResource[]>} */
   async function list(chapter, volume) {
@@ -155,16 +155,16 @@ try {
     }
     await route.continue();
   });
-  await page.getByRole("button", { name: "创建规则", exact: true }).click();
-  let create = page.getByRole("form", { name: "创建章节规则" });
+  await page.getByRole("button", { name: "创建安排", exact: true }).click();
+  let create = page.getByRole("form", { name: "创建章节安排" });
   await create.getByLabel("章节号").fill("1");
-  await create.getByRole("button", { name: "创建规则", exact: true }).click();
+  await create.getByRole("button", { name: "创建安排", exact: true }).click();
   const first = await bounded(applied, "首次创建");
   assert.equal(first.volume_id, defaultVolume);
   assert.equal(await page.getByRole("button", { name: /第 1 章/u }).count(), 0, "响应未知前不得乐观插行");
   releaseLost();
-  await page.getByText("尚未确认创建结果；继续确认将复用原请求。").waitFor();
-  await page.getByRole("button", { name: "继续确认" }).click();
+  await page.getByText("可能已经创建成功。点“查看创建结果”即可确认，填写的内容会保留。").waitFor();
+  await page.getByRole("button", { name: "查看创建结果" }).click();
   await page.getByText(/还没有填写本章细纲/u).waitFor();
   await page.getByRole("button", { name: /第 1 章/u }).waitFor();
   const creates = writes.filter((write) => write.method === "POST");
@@ -180,22 +180,22 @@ try {
   );
 
   await page.getByRole("button", { name: "继续新建" }).click();
-  create = page.getByRole("form", { name: "创建章节规则" });
+  create = page.getByRole("form", { name: "创建章节安排" });
   await create.getByLabel("章节号").fill("2");
-  assert.equal(await create.getByLabel("钩子设计 JSON").isVisible(), false);
+  assert.equal(await create.getByLabel("结尾想留下什么？").isVisible(), false);
   await create.getByText("更多设置（可选）").click();
-  await create.getByLabel("卷 ID（留空使用默认卷）").fill(secondVolume);
+  await create.getByLabel("所属分卷").selectOption(secondVolume);
   await create.getByLabel("本章细纲").fill("第二章细纲");
   const secondResponse = page.waitForResponse(
     (response) =>
       response.request().method() === "POST" && response.url().endsWith(`/projects/${project}/rules`)
   );
-  await create.getByRole("button", { name: "创建规则", exact: true }).click();
+  await create.getByRole("button", { name: "创建安排", exact: true }).click();
   const second = await secondResponse;
   assert.equal(second.status(), 201, await second.text());
   assert.equal((await second.json()).data.volume_id, secondVolume);
   await page.getByRole("button", { name: /第 2 章/u }).waitFor();
-  await page.getByRole("region", { name: "新建章节规则" }).getByRole("button", { name: "收起" }).click();
+  await page.getByRole("region", { name: "新建章节安排" }).getByRole("button", { name: "收起" }).click();
 
   const csrfResponse = await context.request.get(`${base}/api/auth/csrf`);
   assert.equal(csrfResponse.status(), 200);
@@ -204,6 +204,7 @@ try {
   const secondRecord = (await list(2))[0];
   assert.ok(secondRecord);
   records.set(2, secondRecord);
+  const intent = { id: newId(), kind: "suspense", summary: "保留浏览器意图" };
   for (let chapter = 3; chapter <= 23; chapter += 1) {
     /** @type {string} */
     const volume = chapter % 2 === 0 ? secondVolume : defaultVolume;
@@ -214,8 +215,8 @@ try {
         chapter_number: chapter,
         volume_id: volume,
         detailed_outline: `第${chapter}章细纲`,
-        writing_constraints: {},
-        hook_design: { ending: "测试钩子" }
+        writing_constraints: chapter === 3 ? { pov: "second", nested: { keep: true } } : {},
+        hook_design: { ending: "测试钩子", ...(chapter === 3 ? { author_intents: [intent] } : {}) }
       }
     });
     assert.equal(response.status(), 201, await response.text());
@@ -224,13 +225,13 @@ try {
 
   /** @param {number | null} chapter @param {string | null} volume @param {number} expectedCount */
   async function filter(chapter, volume, expectedCount) {
-    const form = page.getByRole("form", { name: "规则筛选" });
+    const form = page.getByRole("form", { name: "筛选章节安排" });
     if (!(await form.getByLabel("章节号").isVisible())) await form.getByText(/^筛选章节/u).click();
     await form.getByLabel("章节号").fill(chapter === null ? "" : String(chapter));
-    await form.getByLabel("卷 ID").fill(volume ?? "");
+    await form.getByLabel("按分卷筛选").selectOption(volume ?? "");
     await form.getByRole("button", { name: "应用筛选" }).click();
     await page.waitForFunction(
-      (count) => document.querySelectorAll('section[aria-label="章节规则列表"] li').length === count,
+      (count) => document.querySelectorAll('section[aria-label="章节安排列表"] li').length === count,
       expectedCount
     );
   }
@@ -243,7 +244,7 @@ try {
   await filter(null, secondVolume, 11);
   await filter(3, defaultVolume, 1);
   await filter(3, secondVolume, 0);
-  await page.getByText("没有章节规则").waitFor();
+  await page.getByText("没有找到章节安排").waitFor();
 
   /** @param {string} id @param {number} revision @param {Partial<RuleResource>} fields */
   async function patchFromOutside(id, revision, fields) {
@@ -288,7 +289,7 @@ try {
       exact: true
     });
     await button.click();
-    await page.getByRole("form", { name: "编辑章节规则" }).waitFor();
+    await page.getByRole("form", { name: "编辑章节安排" }).waitFor();
     return record;
   }
   function patchCount() {
@@ -299,20 +300,22 @@ try {
     await page.waitForFunction(
       (expected) =>
         document
-          .querySelector('section[aria-label="当前章节规则"]')
+          .querySelector('section[aria-label="当前章节安排"]')
           ?.textContent?.includes(`版本 ${expected}`),
       revision
     );
   }
 
   const matched = await selectChapter(3);
-  let edit = page.getByRole("form", { name: "编辑章节规则" });
-  const intent = { id: newId(), kind: "suspense", summary: "保留浏览器意图" };
+  let edit = page.getByRole("form", { name: "编辑章节安排" });
   await edit.getByLabel("本章细纲").fill("断线后匹配的细纲");
-  assert.equal(await edit.getByLabel("写作约束 JSON").isVisible(), false);
+  assert.equal(await edit.getByLabel("想怎么讲？").isVisible(), false);
   await edit.getByText("更多设置（可选）").click();
-  await edit.getByLabel("写作约束 JSON").fill('{"pov":"second","nested":{"keep":true}}');
-  await edit.getByLabel("钩子设计 JSON").fill(JSON.stringify({ ending: "新结尾", author_intents: [intent] }));
+  assert.doesNotMatch(await edit.innerText(), /JSON|writing_constraints|author_intents|hook_design/u);
+  assert.match(await edit.innerText(), /保留浏览器意图/u);
+  assert.equal(await edit.getByLabel("结尾想留下什么？").inputValue(), "测试钩子");
+  await edit.getByLabel("想怎么讲？").fill("写出人物的迟疑。");
+  await edit.getByLabel("结尾想留下什么？").fill("新结尾");
   patchFault = { id: matched.id, kind: "matched" };
   let before = patchCount();
   await edit.getByRole("button", { name: "保存", exact: true }).click();
@@ -321,16 +324,20 @@ try {
   const matchedCurrent = (await list(3, matched.volume_id))[0];
   assert.ok(matchedCurrent);
   assert.equal(matchedCurrent.detailed_outline, "断线后匹配的细纲");
-  assert.deepEqual(matchedCurrent.writing_constraints, { pov: "second", nested: { keep: true } });
-  assert.deepEqual(matchedCurrent.hook_design["author_intents"], [intent]);
+  assert.deepEqual(matchedCurrent.writing_constraints, {
+    pov: "second",
+    nested: { keep: true },
+    author_note: "写出人物的迟疑。"
+  });
+  assert.deepEqual(matchedCurrent.hook_design, { ending: "新结尾", author_intents: [intent] });
 
   const unchanged = await selectChapter(4);
-  edit = page.getByRole("form", { name: "编辑章节规则" });
+  edit = page.getByRole("form", { name: "编辑章节安排" });
   await edit.getByLabel("本章细纲").fill("明确确认后重做");
   patchFault = { id: unchanged.id, kind: "unchanged" };
   before = patchCount();
   await edit.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByText("更新结果尚未确认；不会自动重发。").waitFor();
+  await page.getByText("还不能确定这次修改是否已保存。请先查看已保存的内容。").waitFor();
   assert.equal(patchCount(), before + 1);
   const unchangedCurrent = (await list(4, unchanged.volume_id))[0];
   assert.ok(unchangedCurrent);
@@ -340,19 +347,19 @@ try {
   assert.equal(patchCount(), before + 2, "只有用户明确确认后才允许再次 PATCH");
 
   const diverged = await selectChapter(5);
-  edit = page.getByRole("form", { name: "编辑章节规则" });
+  edit = page.getByRole("form", { name: "编辑章节安排" });
   await edit.getByLabel("本章细纲").fill("我的未确认修改");
   patchFault = { id: diverged.id, kind: "diverged" };
   before = patchCount();
   await edit.getByRole("button", { name: "保存", exact: true }).click();
-  let dialog = page.getByRole("dialog", { name: "Rule 已发生版本冲突" });
+  let dialog = page.getByRole("dialog", { name: "这份安排有两个版本" });
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /我的未确认修改/u);
   assert.match(await dialog.innerText(), /其他操作的版本/u);
   assert.equal(patchCount(), before + 1);
-  await dialog.getByRole("button", { name: "加载服务端版本" }).click();
+  await dialog.getByRole("button", { name: "打开最新版本" }).click();
   assert.equal(patchCount(), before + 1, "加载 current 不得写入");
-  edit = page.getByRole("form", { name: "编辑章节规则" });
+  edit = page.getByRole("form", { name: "编辑章节安排" });
   assert.equal(await edit.getByLabel("本章细纲").inputValue(), "其他操作的版本");
   await edit.getByLabel("本章细纲").fill("手工处理分叉");
   await edit.getByRole("button", { name: "保存", exact: true }).click();
@@ -363,7 +370,7 @@ try {
   assert.equal(divergedRetry.body["revision"], 3);
 
   const stale = await selectChapter(6);
-  edit = page.getByRole("form", { name: "编辑章节规则" });
+  edit = page.getByRole("form", { name: "编辑章节安排" });
   await edit.getByLabel("本章细纲").fill("旧版本本地输入");
   await patchFromOutside(stale.id, 1, { detailed_outline: "远端已更新" });
   before = patchCount();
@@ -372,14 +379,14 @@ try {
   );
   await edit.getByRole("button", { name: "保存", exact: true }).click();
   assert.equal((await conflictResponse).status(), 409);
-  dialog = page.getByRole("dialog", { name: "Rule 已发生版本冲突" });
+  dialog = page.getByRole("dialog", { name: "这份安排有两个版本" });
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /旧版本本地输入/u);
   assert.match(await dialog.innerText(), /远端已更新/u);
   assert.equal(patchCount(), before + 1);
-  await dialog.getByRole("button", { name: "加载服务端版本" }).click();
+  await dialog.getByRole("button", { name: "打开最新版本" }).click();
   assert.equal(patchCount(), before + 1);
-  edit = page.getByRole("form", { name: "编辑章节规则" });
+  edit = page.getByRole("form", { name: "编辑章节安排" });
   assert.equal(await edit.getByLabel("本章细纲").inputValue(), "远端已更新");
   await edit.getByLabel("本章细纲").fill("手工重做后的版本");
   await edit.getByRole("button", { name: "保存", exact: true }).click();
@@ -400,9 +407,9 @@ try {
   mobile.on("pageerror", (error) => pageErrors.push(error.message));
   await mobile.setViewportSize({ width: 390, height: 900 });
   await mobile.goto(`${base}/projects/${project}/rules`);
-  await mobile.getByRole("heading", { name: "章节规则", exact: true }).waitFor();
+  await mobile.getByRole("heading", { name: "章节安排", exact: true }).waitFor();
   await mobile.getByRole("button", { name: /第 1 章/u }).click();
-  const visibleEdit = mobile.getByRole("form", { name: "编辑章节规则" });
+  const visibleEdit = mobile.getByRole("form", { name: "编辑章节安排" });
   await visibleEdit.waitFor();
   const field = visibleEdit.getByLabel("本章细纲");
   assert.ok(
@@ -422,10 +429,10 @@ try {
   await mobile.close();
 
   await page.goto(`${base}/projects/${otherProject}/rules`);
-  await page.getByText("没有章节规则").waitFor();
-  assert.equal(await page.getByRole("form", { name: "编辑章节规则" }).count(), 0);
+  await page.getByText("没有找到章节安排").waitFor();
+  assert.equal(await page.getByRole("form", { name: "编辑章节安排" }).count(), 0);
   await page.goto(`${base}/projects/${newId()}/rules`);
-  await page.getByText("找不到该项目").waitFor();
+  await page.getByText("找不到这本书").waitFor();
   const anonymous = await browser.newContext();
   const anonymousPage = await anonymous.newPage();
   await anonymousPage.goto(`${base}/projects/${project}/rules`);

@@ -20,7 +20,6 @@ import type { RevertChapterCommand } from "../domain/commands.ts";
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import { chapterWriteInvariant, chapterRevisionConflict } from "./chapter-conflict.ts";
 import {
-  buildChapterFilePath,
   buildCommitAuthor,
   type ChapterPublishResult,
   chapterTransitionAllowed,
@@ -104,12 +103,12 @@ export async function revertChapter(
           chapter: { id: chapter.id, status: chapter.status, gitRef: chapter.gitRef },
           projectId: chapter.projectId,
           gitRepoPath: project.gitRepoPath,
-          chapterNumber: chapter.chapterNumber,
+          filePath: chapter.filePath,
           fromGitRef: chapter.gitRef, // revert 前的发布线 SHA（事件 from_git_ref 留痕；无发布版本时 null）
           reviewBasis
         };
       });
-      const filePath = buildChapterFilePath(read.chapterNumber);
+      const filePath = read.filePath;
       // ② 取目标版本正文（getFile by targetSha）：与 commit 同属「副作用可能已发生」的 retryable 面（idempotencyFinal:false）——
       // 不同于 publish 的 read 阶段（独立 PG 事务、纯 final 预校验），故此处单独 retryable 包装、**不用 callGitea**（那是 final）。
       // null（404）= 目标版本不存在 → version_not_found（commit 前拒）。注：此读取「目标版本正文」，与 commit 内部读的 HEAD 是两个不同 ref，不可省。

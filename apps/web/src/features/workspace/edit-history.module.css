@@ -1,0 +1,25 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：让撤销与重做在窄屏下也有独立点击区域。
+ */
+
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.tools button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 2.75rem;
+  white-space: nowrap;
+}
+.tools span {
+  font-size: 1.2em;
+  line-height: 1;
+}

@@ -53,6 +53,29 @@ export type ChapterStatus = z.infer<typeof ChapterStatusSchema>;
 export const DraftSubstateSchema = z.enum(["streaming", "paused", "done"]).nullable();
 export type DraftSubstate = z.infer<typeof DraftSubstateSchema>;
 
+/** 仅描述工作稿入口。首次开写的历史和暂停直写的终止证据还要由服务在章锁内确认。 */
+export function permitsWorkingDraft(
+  status: ChapterStatus,
+  substate: DraftSubstate,
+  gitRef: string | null
+): boolean {
+  switch (status) {
+    case "BACKLOG":
+      return substate === null && gitRef === null;
+    case "REVISING":
+      return substate === null;
+    case "DRAFTING":
+      return substate === "paused";
+    case "REVIEWING":
+    case "BLOCKED":
+    case "USER_REVIEW":
+    case "APPROVED":
+      return substate === null || substate === "done";
+    default:
+      return false;
+  }
+}
+
 export const GuidanceLevelSchema = z.enum(["guided", "balanced", "autonomous"]);
 export type GuidanceLevel = z.infer<typeof GuidanceLevelSchema>;
 
@@ -70,13 +93,15 @@ export type CurrencyCode = z.infer<typeof CurrencyCodeSchema>;
 
 // ── TaskKind：Layer C 任务边界标识（LLM 计费 / EventStore actor / 熔断器作用域同此粒度）──────
 // 真相源 `docs/backend/services/context-orchestrator-spec.md §3.1`。
-// 形状是「6 个固定值 + extension_<slug> 模板字面量」的联合——后者无法用 z.enum 穷举，
+// 形状是「固定值 + extension_<slug> 模板字面量」的联合——后者无法用 z.enum 穷举，
 // 故拆成 z.union([固定 enum, z.custom 校验扩展前缀])，z.infer 出来正好等于 spec 的联合类型：
 //   'writer_chapter_draft' | ... | 'import_analysis' | `extension_${string}`
 // 扩展槽 Phase 1 唯一实例是 'extension_stylist'（post_draft 扩展点）。
 export const FIXED_TASK_KINDS = [
   "writer_chapter_draft", // Writer 章节生成
+  "writer_proposal", // 单次委托的候选写作，不提交版本
   "chapter_review", // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
+  "director_planning", // 作者在主会话发起的工作区讨论或委托
   "director_inspiration", // Director 主线程 INSPIRATION 引导（每个安全用户意图一个任务）
   "director_side_query", // Director 隔离旁路线程的只读检索问答（执行由 #137 交付）
   "director_translate", // Director 审核报告归纳转译

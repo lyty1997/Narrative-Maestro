@@ -725,6 +725,7 @@ type WriterOrchestrationStreamErrorCode =
   | "writer.lease_lost"             // owner token 已失效；停止一切不可逆写入
   | "chapter.revision_conflict"     // 流结束后的章节 CAS 失败
   | "chapter.git_ref_conflict"      // Gitea 文件已偏离任务开始时的 expected base
+  | "rule.not_found"               // 生成期间作者确认了与原章或原安排冲突的关联
   | "content_safety.generated_blocked" // Writer 完整输出未通过 commit 前 L3 扫描（SSE 专用）
   | "gitea.unavailable"             // 正文 commit 阶段失败
   | "system.dependency_unavailable" // streaming 期间协调依赖断开
@@ -1460,7 +1461,7 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 提交的作者意图引用了不存在、已软删或不属于当前租户和项目的大纲节点时，返回 404 `outline.not_found`。
 
-**Side effects**：在同一 PG 事务内写 `rules`、追加 `rules.created`，并冻结幂等成功快照。同一项目同一 `chapter_number` 只能存在一条未删除 Rule；唯一约束竞争统一返回 `rule.chapter_conflict`（普通 409，无 `current`）。
+**Side effects**：在同一 PG 事务内写 `rules`、追加 `rules.created`，并冻结幂等成功快照。按 §10.3 的独立计划，原位置提示在作品、卷、`chapter_number` 内只留一条未删除 Rule。只筛章号可以跨卷返回多条。卷内竞争统一返回 `rule.chapter_conflict`（普通 409，无 `current`，`params.volume_id` 为解析后的卷，旧回执可缺）。
 
 #### PATCH `/api/v1/rules/{rule_id}`
 
@@ -1485,6 +1486,8 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 **Response `200`**：`RuleResource`。
 
 **Errors**：`rule.not_found`、`rule.revision_conflict`、`outline.not_found`。
+
+从章节编辑器保存创作意图时必须附 `chapter_id`。它只断言本次操作的原章，不修改关联。服务端在同一事务先锁作品目录，与确认关联互斥，按 §10.3 的本章安排判据核对归属，再比安排版本和更新。章节不可见、归属不符或已变更均返回 `404 rule.not_found`，不泄露其他章的安排。直接在安排页编辑仍可省略该字段。
 
 `chapter_number` / `volume_id` 不可由 PATCH 改动。service 先校验 `rule_id + expected revision`，revision 过期返回 409
 `rule.revision_conflict`，`params={ rule_id, expected_revision, actual_revision }` 且 `current` 为完整 `RuleResource`。
@@ -1560,7 +1563,7 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 保存作者编辑中的 L2 草稿。这里使用独立 `draft_revision`，不推进章节主 `revision`，避免 5 秒一次的草稿写入把章节元数据版本号冲得很高。
 
-**状态门禁**：仅当章节 `status ∈ {USER_REVIEW, APPROVED}` 时允许保存草稿；其余状态（BACKLOG / DRAFTING / REVIEWING / REVISING / BLOCKED）返回 `chapter.edit_not_allowed`(422)。此门禁由**后端 service 层**强制（不变量守卫落 service 层、不依赖前端只渲染入口按钮，见 `editor-and-author-mode.md` 编辑入口决议），与前端"仅 USER_REVIEW / APPROVED 显示 `[编辑章节正文]`"一致。
+**状态门禁**按 §10.1 扩展。服务端锁章后允许从未有正式版的 `BACKLOG`、`REVIEWING`、`REVISING`、`BLOCKED`、`USER_REVIEW`、`APPROVED` 保存独立工作稿。`DRAFTING.paused` 须核实原任务起止、当前版本和文件基线，无法排除外部写入时拒绝。其他直写状态也返回 `422 chapter.edit_not_allowed`。保存不推进工作流，不替换在审原件或当前定稿。
 
 **Request**：`DraftPatchRequest`
 
@@ -1627,8 +1630,7 @@ PATCH 随后依次比较以下条件，第一项失败即返回对应 409，保�
 
 **Headers**：`Idempotency-Key: chapter.draft.discard:<uuidv7>`、`X-CSRF-Token`。
 
-**状态门禁**：与保存草稿一致，只允许 `USER_REVIEW / APPROVED`。service 必须先锁 active chapter，再在锁内校验状态和
-`draft_revision`；状态已变化时返回 `chapter.edit_not_allowed` 并保留 L1/L2，防止迟到 tab 删除工作流已前进后的草稿。
+**状态门禁**按 §10.1 与保存草稿一致。服务端持锁复核资格及 `draft_revision`，不允许写入时返回 `chapter.edit_not_allowed`。显式丢弃不采用新依据，先保全实际丢弃的原稿。
 
 **Request**：`DraftDiscardRequest`
 
@@ -1648,6 +1650,8 @@ PATCH 随后依次比较以下条件，第一项失败即返回对应 409，保�
 
 **Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`、通用幂等错误。
 stale revision 即使当前已无草稿也返回 409 + `DraftConflictCurrent`，不能把另一 publish/discard 的结果猜成本操作成功。
+
+仅当撤销采纳、恢复原来的无工作稿状态时，另带采纳前的 `chapter_revision` 和 `base_git_ref`（可为 null）。两项成对提供，缺一为 `400 request.validation_failed`，纳入请求摘要。仍在同一章锁内，先核对草稿版本，再按保存的顺序核对章节版本、文件引用和现存工作稿的原始依据。冲突沿用 `409 chapter.revision_conflict`、`chapter.git_ref_conflict`、`chapter.draft_base_conflict`，不清稿。普通丢弃仅带草稿版本，语义不变。
 
 **Side effects**：真实清理与 `chapter.draft_discarded`、幂等成功快照同一 PostgreSQL 事务提交；EventStore 失败时清理
 一并回滚。无草稿 no-op 不写事件。丢弃不做内容安全扫描，因为内容不会进入已发布正文线。
@@ -1673,7 +1677,7 @@ stale revision 即使当前已无草稿也返回 409 + `DraftConflictCurrent`，
 ```
 
 Writer M1 要求 `rule_id` 与正整数 `rule_revision` **同时必填且非 null**，使 request hash 绑定实际 prompt 使用的
-Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` / `volume_id` 四元组、未软删且 revision
+Rule 快照。Rule 必须符合 §10.3 本章安排归属、仍可见且 revision
 一致，否则分别返回 `rule.not_found` / `rule.revision_conflict`；`detailed_outline` 为空返回
 `project.minimum_structure_missing`。不得悄悄改用别的 Rule，也不在本切片做“省略后自动解析”——否则同 key reclaim
 可能在 Rule 被 PATCH 后解析到另一版本，使同一幂等请求生成不同正文。
@@ -1716,10 +1720,17 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   成功。Writer 新 commit body 固定携 `NM-Task-Id` 与 `NM-Content-SHA256` trailer；若正文与当前文件完全相同，
   Git 端口可复用旧 SHA，此时不得伪造同正文 commit，当前 task 的持久证据由上述检查点承担。随后在最终章节 /
   EventStore / 幂等事务内
-  `DRAFTING(done) → REVIEWING`，写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated`，最后才发送
-  冻结本 Writer task 起点 Rule/author-intent snapshot 的 `review.auto_requested(cause=chapter.generated)`，最后才发送
+  `DRAFTING(done) → REVIEWING`，写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated`，并追加
+  携带本 Writer task 起点 Rule/author-intent 快照的 `review.auto_requested(cause=chapter.generated)`，事务提交后才发送
   `done.succeeded`。request 写失败整体回滚最终 PG 事务，不能出现 REVIEWING 却无 durable 审核意图；expected base 不符返回
   `chapter.git_ref_conflict`，绝不能用提交时刚读到的新 blob 覆盖对端。
+- 作者确认的关联优先。保存进度通知完成后，在准备检查点的短事务内先核对原章和原安排两端。
+  已经确认给别处时，不写本次准备检查点、不调 Git。能确认没有待核写入的暂停任务允许作者继续手改，见 §10.1。
+  最终 PG 事务（含严格恢复）也须先按目录共享锁、原章写锁的顺序复核，持锁到事务结束。两端仍未关联或确认的正是这一对时
+  沿用任务起点的审核依据，普通改文不替换该依据。任一端已确认给别处时，停止剩余写入，不登记版本、不送审，
+  暂停为 `DRAFTING.paused`，返回 `rule.not_found`（`params` 仅含请求的 `rule_id`、`retryable=false`）和 `done.failed`。
+  已明确拒绝的旧任务按 `failed_final` 重放。若 Git 已返回成功，在 `agent.task_failed` 的 `git_ref` 列记录返回的 SHA，
+  保留准备检查点、用量和 Git 证据供 #37 对账，不回滚外部文件，核对前阻止相冲突的写入。最终事务结果未知时仍执行下述恢复流程。
 - L3 扫描命中时不得调用 Gitea；章节收敛为 `DRAFTING.paused`，同一失败事务写
   `llm.stream_completed(completion_status=succeeded)`、脱敏 `content_safety.blocked` 与 `agent.task_failed`，SSE 返回
   `content_safety.generated_blocked + done.failed`。该结果对同 key 是 `failed_final`；用户调整结构后以新 key 发起新任务。
@@ -2231,6 +2242,7 @@ interface HookDesign extends Record<string, unknown> {
 
 interface RulePatchRequest {
   revision: number;
+  chapter_id?: UUIDv7; // 章节侧栏保存时断言归属
   detailed_outline?: string;
   writing_constraints?: Record<string, unknown>;
   hook_design?: HookDesign;
@@ -2338,9 +2350,9 @@ interface DraftResource {
   has_unpublished_draft: boolean;
 }
 
-interface DraftDiscardRequest {
-  draft_revision: number;
-}
+type DraftDiscardRequest =
+  | { draft_revision: number }
+  | { draft_revision: number; chapter_revision: number; base_git_ref: string | null };
 
 interface DraftDiscardResponse {
   chapter_id: UUIDv7;
@@ -2507,7 +2519,7 @@ interface ChapterRevertRequest {
 | `outline.order_conflict` | 409 | 同级 order_index 冲突 |
 | `outline.has_children` | 409 | M1 叶子删除命令命中仍有 active 子节点的节点；不级联删除 |
 | `rule.not_found` | 404 | 规则不存在或跨租户 |
-| `rule.chapter_conflict` | 409 | 同一项目同一章节号已有未删除 Rule |
+| `rule.chapter_conflict` | 409 | 同一作品卷内该位置已有安排，或本次确认的计划或原章已有明确关联 |
 | `rule.revision_conflict` | 409 | 规则 revision 不一致 |
 | `volume.not_found` | 404 | 显式卷不存在、已删除、跨 tenant 或不属于当前项目 |
 | `chapter.not_found` | 404 | 章节不存在、已删除或跨租户 |
@@ -2616,6 +2628,7 @@ M1 API 相关任务完成时必须满足：
    `404 director.writing_not_found`。使用 `Cache-Control: no-store`。响应含 `writing_id, chapter_id, action, status, basis`，
    `basis` 给出实际使用的材料及其版本。状态为 `queued / running / outcome_unknown / ready / failed / superseded`。
    `ready` 或下述仅供对照的合格结果可读 `text` 及可选的 `outline, chapter_plan`。失败给出可转译的原因，不把长正文放入消息列表。正文遵守编辑器 500,000 码点上限。
+   #449 的 `basis` 沿用原 `workspace`，另列 `stage, current_version_id, has_draft, story_order_revision`，已关联的 `plan`（`rule_id, revision, link_id`）、`outlines`（`id, revision`）、`previous`（`chapter_id, version_id, git_ref, decision_id`）和 `report_id`。未取用的材料为空或空列表。顶层 `action` 为实际动作。读取失败终态仅给可转译的 `error_code`，不带模型输出。仅改稿时即使原任务已完成，当前读取也显示 `superseded / compare`。不改写原任务，不触发调度。
 3. 受管任务以稳定的 `writer_task_id` 认领、续租和恢复。使用 `writer_proposal`，沿用 Writer 的上下文、网关、计量和内容检查，
    不走 §7.5 会自动写版本并触发审核的 `/generate`。外呼前登记本次尝试，物理调用逐次计量。租约过期只允许接手核对。
    无法证明外呼结果时进入 `outcome_unknown`，只读对账，不盲目重发。确认未执行或已有可核对结果后，才按原身份继续或恢复。写回前复核执行权、作品可写性与依据。
@@ -2623,7 +2636,7 @@ M1 API 相关任务完成时必须满足：
 4. 重连先按原消息身份与写作引用读取，不重新派发。明确终态失败后再发起的新委托用新键。“换一版”同理。主消息成功只表示已安排，
    只有可应用的 `ready` 结果才提示可以采纳。新增 `usage_mode`，取 `apply / compare / none`。只有仍匹配的 `ready` 可为 `apply`。仅因改稿失效且满足上条全部条件时为 `compare`。其余为 `none`，不回传正文。无论在哪一步失败，均能继续手写。
 5. 采纳走已有编辑器，复核当前身份、章、原始依据、编辑代次、范围与选区。整章先对比，续写只插入新增部分，选段改写只替换选中原文。
-   导入前校验合并后的整章码点和请求字节上限。超限可读、可另存，不截断。导入为工作稿后可撤销和继续编辑。实际采纳的文字保留来源，单纯讨论、查看、拒绝或撤销不能冒充成稿采用。保存本章安排、送审与定稿分别由作者确认。任何重放均不能再次应用。审核后由 Director 解释结果。
+   导入前校验合并后的整章码点和请求字节上限。超限可读、可另存，不截断。导入为工作稿后可撤销和继续编辑。只记录采纳过哪份建议并保全原稿。讨论、查看和拒绝不产生采纳。撤销恢复原稿，历史不证明成稿保留了哪些字。保存本章安排、送审与定稿分别由作者确认。任何重放均不能再次应用。审核后由 Director 解释结果。
 
 #### 手改与采纳共用的数据路径
 
@@ -2647,6 +2660,10 @@ M1 API 相关任务完成时必须满足：
 
 - 新增 POST 的操作名按本节各表登记到共享幂等清单。键仍为操作名加 UUIDv7。请求摘要覆盖目标、动作、全部预期版本、选择范围、授权和可选联动的准确请求。相同操作同参回原回执，异参沿用冲突码。异键仍核对资源的业务唯一性，GET 不发起任务。原有高频 PATCH 沿用版本比对。后续只读查回不得暗中重试。
 - `GET C/workbench` 并列回读章节版本、文件依据、当前正式版本、工作稿或无稿、有效作者决定或待核原因、送审原件与进度、当前可用报告、未结核对项。审核交回不代替作者决定。区分章节行版本、正文版本、目录版本、审核请求身份。§7 既有严格响应不追加未知字段。
+
+  #508 在同一只读快照返回 `project_id`、`chapter_id`、`chapter_revision`、`git_ref`、`current_version_id`、`catalog_revision`、`story_order_revision` 和 `draft`（沿用草稿资源）。`approval` 只含本作者当前有效的决定 ID、准确版本、方式、时间与可空的报告 ID。无决定时以 `pending_reason` 区分无正式版、版本待核、尚未批准及决定失效。失效仅针对指定决定，不能回退到上一版。`review` 回读当前在审原件的版本和进度，缺证不填版本。`report` 只给当前准确正式版的可见报告，`unresolved` 列出旧审核待核和失败。新工作稿送审在对应命令接入后按其冻结原件扩展。此读取不触发写入、模型、审核或费用。
+
+  **编辑入口核对（2026-12-22 已确认）。** `GET C/workbench?include_draft_eligibility=true` 在同一只读快照中附加布尔值 `draft_editable`。省略或传 `false` 保持原形，允许与 `include_adoptions` 一起使用。重复或非法值返回 `400 request.validation_failed`。沿用 §10.1 的工作稿判据，暂停时核实原任务安全结束，首次开写时排除旧正式版。此标志仅供核对当前章、章节版本、文件和草稿依据一致时的编辑入口。无法核实时只读，实际写入仍须在章锁内重新校验。不得以试写探测资格。
 - 先核实身份、操作和选择，再按作品目录与顺序、目标章、关联决定和请求的固定次序加锁。外部写入前核一次，最终事务再核一次。不要持数据库锁等待模型或文件服务。失败保留原稿及核对证据。只有最终提交成功才生效、清理精确匹配的稿并回读结果。存储和相同内容复用见[数据模型 §8](../data/data-model.md)。
 
 ### 10.3 目录、历史与采纳
@@ -2657,7 +2674,35 @@ M1 API 相关任务完成时必须满足：
 | `GET P/materials/{kind}/{id}/versions` 与其下 `/{version_id}` | 正文、大纲条目、本章安排各自按稳定身份分页，取回所选原文 | 预览零写入，含来源、时间、操作与可恢复性。相同内容不代表同一决定 |
 | 同一材料下 `POST .../versions`、`POST .../restorations` · `material.version.create`、`material.restore` | 手动留稿引用准确已存版本，可选名称。恢复带所选历史和当前编辑依据，正文还比工作稿 | 保留恢复前原件与较新历史。只产生工作稿或待确认编辑版。竞争沿用章、草稿、大纲、安排版本错误 |
 | 同一材料下 `POST .../confirmations` · `material.confirm` | 确认大纲或安排的准确版本、关联与作者选定的变更，未建章计划使用独立身份 | 保存该次原文、上游版本与待整理范围。不能以确认安排批准正文，普通暂存不触发分析 |
-| `POST C/draft/adoptions` · `chapter.draft.adopt` | 候选、章节和草稿版本、文件引用、动作、源和目标范围。按 Unicode 码点左闭右开，整章替换先对比 | 原依据仍匹配才把采纳、来源与新工作稿一起写入。冲突沿用精确版本码，其他过期选区返回 `409 director.proposal_stale`。不能按相同句子猜位置或重复应用 |
+| `POST C/draft/adoptions` · `chapter.draft.adopt` | 候选、章节和草稿版本、文件引用、动作、源和目标范围。按 Unicode 码点左闭右开，整章替换先对比 | 原依据仍匹配才把建议引用、原稿和新工作稿一起写入。冲突沿用精确版本码，其他过期选区返回 `409 director.proposal_stale`。不能按相同句子猜位置或重复应用 |
+
+**按所选范围采纳（#452）。** 作者在 `POST C/draft/adoptions` 提交 `writing_id`、`chapter_revision`、`draft_revision`、`base_git_ref`、`draft_session_id` 和 `base_sha256`。摘要取正在比较的整份未改写原文的 UTF-8 字节，写成小写十六进制。已存工作稿优先，包括空串。没有工作稿才读准确登记的正式版本，首次空白取空串。版本、文件与原始依据仍按保存顺序校验。摘要只核实显示内容相同，无权替代版本。页面在比较和提交前均检查编辑代次、同步状态和选区。
+
+`source`、`target` 各为 `{start, end}`，前者从完整合格候选取非空区间，后者在原稿定位。动作 `action` 为 `replace` 或 `insert`。除空白起稿外替换的目标须非空。整章替换包括空白起稿需先对照并携带 `compared: true`。插入仅接受相同起止点。续写只追加到末尾，选段改写只能替换委托指定的原区间。越界、依据改变、用途或选择不符为 `409 director.proposal_stale`，资源不可见仍返回 404。合并后正文沿用草稿完整长度与请求字节限制。成功返回 201，含 `adoption_id`、原件留稿条目 `before_version_id` 和草稿保存回执 `draft`，回放不再采纳。正式版本、本章安排、审核和作者决定均不变。
+
+**采纳记录和撤销（#455）。** 编辑以成稿为主，只在本次对比和写入时使用选区。后台关联作者明确采纳过的建议、原章、操作前原件和这次生成的工作稿版本。后续手改、删空、撤销和重做均不追加采纳，也不按字追踪。查看、讨论和拒绝没有采纳记录。`PATCH C/draft` 沿用原请求和响应，作者不用填来源。
+
+`GET C/workbench?include_adoptions=true` 在 §10.2 同一快照附可空的 `last_adoption`，普通请求保持原形。最近记录只给 `adoption_id`、`before_version_id`、`chapter_revision`、采纳生成的 `draft_revision` 和建议引用（`writing_id`，#409 的外部建议用 `cli_contribution_id`，二选一）。只能按本人本章回读，不含原文或位置。按留稿条目读取原件。仍在这次采纳的版本且本地无更新，作者重登也能通过已有保存或丢弃操作恢复原稿，区分无稿和已存空稿。换稿后仅可对照，不能用旧撤销覆盖新稿。原有历史条目的 `source_ranges` 保持兼容，不从采纳推导任何片段归属。
+
+**读取目录（#424）。** `GET P/catalog` 返回同一快照的 `catalog_revision`、`story_order_revision`、`numbering`（全书连续 `continuous` 或卷内重排 `per_volume`）和有序 `chapters`。每项含 `chapter_id`、`title`、`volume_id`、`display_number`、`effective_order`、`in_main_order`、`in_story`。显示号和有效顺序从 1 起算，两项归类独立。空作品返回空数组。仅改变编号策略不会推进剧情顺序版本。§7.5 的 `chapter_number` 继续表示不可复用的内部章号。
+
+作者选择外部助手材料时可用 `GET P/catalog?include_volumes=true`。同一快照附按卷号排序的 `volumes`，每项只含 `volume_id, volume_number, title`，含未建章的活动卷。省略该选项保持原响应。卷名仅用于本人辨认，不扩展助手获得的材料。
+
+**读取本章安排。** `GET C/plan` 按本人原章读取，200 返回 `{project_id, chapter_id, match, rule}`，禁止缓存。已确认关联用 `match="confirmed"`，只在章与安排两端均未关联时允许按同卷、同内部章号匹配，用 `match="position"`。匹配时 `rule` 是原有完整 `RuleResource`，保留安排自身的位置。没有可见匹配时两项均为 null，已有关系不可因安排或其卷失效而退回位置猜测。原章不可见返回 `404 chapter.not_found`。读取不创建关系。写作、发布、回退、章节侧栏共用这一判据。
+
+**作者确认独立计划与原章的关联（#427）。** `POST P/materials/chapter_plan/{rule_id}/confirmations` 带计划的 `revision`、作者选定的 `chapter_id` 和 `chapter_revision`，使用 `material.confirm`。按作品、原章、计划核对可见性与准确版本。身份失配为相应资源 404，版本过期用既有章或安排版本冲突。已有明确归属再以不同操作重绑返回 `rule.chapter_conflict`。这次选择只确认关联，不改正文、批准状态或其他材料。
+
+返回 201 和该次历史条目。按 `GET P/materials/chapter_plan/{rule_id}/versions` 查列表，按其下 `/{version_id}` 读原件。条目记录身份、原章、双方版本、当时目录版本、操作、来源、发生时间和可恢复性。确认原件含当时位置和完整安排，原计划后续编辑不改变旧证据。旧建章断言和单次送审或写作的显式选用不产生这项关联，也不能越过已有明确归属。
+
+**手动留稿与操作前原件（#432）。** `kind` 为 `manuscript`（原章 ID）、`outline`（条目 ID）或 `chapter_plan`（安排 ID）。`POST .../versions` 只接受已保存的依据和可选非空 `name`。正文带 `draft_revision`、`chapter_revision`、`git_ref`，按此顺序校验。优先保留已存工作稿，包括空串及当时的原始依据。没有工作稿时须有准确登记的正式版。大纲和安排带 `revision`。无可留原件用 `request.validation_failed`，按对象区分 404 和版本冲突。回执 201，不包含原文。重放只返回原决定并重新核实可见性。
+
+`GET .../versions` 返回时间倒序的独立留稿记录。沿用已有 `link` 记录，只有它能证明关联。新条目以 `snapshot_id` 定位准确原件，区分主动留稿 `manual` 和替换、丢弃前的 `before_replace`、`before_discard`。正文的 `revision` 为当时草稿版本，另含 `chapter_revision`。详情兼容 `original` 和旧 `source_ranges`。缺少片段证据时整篇标未知，不向作者显示逐字归属。大纲、安排沿用完整节点和安排资源，文字范围分别对应正文栏与情节栏。正文有稿与无稿分开，正式版按准确版本取文件。来源不明的旧文字保留未知。留稿不批准正文、不派发任务。
+
+**阶段稿（#435）。** 在同一清单中，`day_start` 为开写前，`day_end` 为当日最后一次有变化的已同步稿，`checkpoint` 为连续写作期间每 15 分钟时已有的变化稿。新建材料仅一份时用收尾稿兼作开头。后续保存只替换尚未固定的当日收尾点，原件与已固定点保持身份。按作者时区分日，时间取服务端，首尾及阶段稿不依赖关页消息、浏览器时间或在线计时器。
+
+阶段稿按各自留存时点保留最近 30 天。#438 到期后从清单移除，按该阶段点取详情返回对应资源 404。手动留稿、操作保全及仍有效的其他独立记录不受影响。读取历史不执行清理，不续期。
+
+#375 在分页前合并连续相同的阶段稿，清单只列其中较新的一份。包括隔夜收尾与次日起点，也包括开写后改回原文且期间没有其他阶段稿的情况。逐字比较完整内容、原始依据与来源，不因普通同步只变动版本计数或编辑会话而重复。各固定留稿点的历史 ID 仍可查到其自身到期。主动留稿、操作保全与关联决定各自独立。
 
 ### 10.4 送审、定稿、取消与恢复
 
@@ -2684,11 +2729,15 @@ M1 API 相关任务完成时必须满足：
 | `POST P/evidence/{id}/decisions` · `evidence.decide` | 携争议双方准确版本、作者选择或解释或搁置。原文另行修改。阅读或裁决依据变化返回 `409 evidence.source_changed`，不得继承旧费用许可 |
 | `POST P/exports` · `export.create`，`GET P/exports/{id}/download` 和 `GET P/exports/{id}/sources` | 选择章、卷或全书、工作稿或定稿或资料包、格式。返回有序清单、来源和缺口。下载和另存说明均重新验权且复用同一清单。无法复现返回 `409 export.snapshot_unavailable`，不拼接后来的版本 |
 
+导出说明按预览所选的原章和版本冻结当时可核实的建议采纳历史。对应的原稿保留在作品中。仅列曾采纳的建议，不推定成稿保留的字句、字数或比例。未见记录和历史不全分开说明。讨论、查看、拒绝及后来发生的采纳不能写进这份说明。单章原文独立下载，说明可另存，完整资料包附同版说明。
+
 ### 10.6 新错误的边界
 
 本节各表及 §10.1 定义的状态码增补 §9。另有 `409 review.recovery_stale`、`409 review.reconciliation_required`、`429 review.retry_limited` 和 `429 quota.monthly_token_limit_reached`。冷却返回最早可重试时间，月度额度指出输入或输出。项目月度上限沿用 `quota.project_monthly_cost_limit_reached`。无有效价格或账本不可用停止外发。材料归属、重放冲突、文件与版本、内容安全仍先用原有准确错误，未知状态不得映射为成功。新旧客户端都只显示可翻译的原因和安全查询编号。支付前提见[费用保护](../../cross-cutting/quota-billing.md)。
 
 ### 10.7 本机外部协作（#348，接口已确认）
+
+> 下列条目描述原本机接口和主会话。自[单书交接和委托绑定](#单书交接和委托绑定)起为已确认的增量，按[子项](../../implementation-plan.md#348-m1-增补验收)分别验收。
 
 [CLI 行为](../services/agent-tools-spec.md)与[授权边界](../../cross-cutting/security-boundary.md)共同适用。P 沿用 §10.2，X 指仅本机开放的 `/api/cli/v1`。P 仍须网页登录和原写入防护。X 仅接受本次配对凭据。两者沿用 §1 的追踪、严格字段、大小限制、错误封套及禁止缓存规则。服务端推导作者、租户、来源和权限，客户端不得指定。网页操作均针对当前作品。
 
@@ -2700,12 +2749,12 @@ M1 API 相关任务完成时必须满足：
 | `POST X/contributions` · `cli.contribution.create` | `basis_id`、`kind`、`text`。操作号生成 §1 幂等键。成功只返回回执，含操作号、贡献 ID、种类、原目标、依据、`source=external_cli` 和时间 |
 | `GET X/receipts/{operation_id}` | 限原授权和本次操作，按授权及操作号唯一，贡献和问答之间不可复用同号，返回原回执或明确未找到。授权失效后的核对由本人在网页完成 |
 | `GET P/cli-contributions`、`GET P/cli-contributions/{id}` | 按 §1 游标列出本人作品的结果，可按原章或操作号定位。详情显示问题、原文依据引用、提交内容和是否已过时，不能因展示触发模型 |
-| 网页复用 `POST C/draft/adoptions`（#409） | 只允许本人从本章已收到的 `draft` 选择候选。用 `cli_contribution_id` 代替站内 Writer 候选引用，两者互斥。服务端核对作品、原章、依据及当前授权用户的编辑权限，沿用 §10.3 采纳与冲突规则。稿件来源取自保存的贡献，不能由调用方指定 |
+| 网页复用 `POST C/draft/adoptions`（#409） | 只允许本人从本章已收到的 `draft` 选择候选。用 `cli_contribution_id` 代替站内 Writer 候选引用，两者互斥。服务端核对作品、原章、依据及当前授权用户的编辑权限，沿用 §10.3 采纳与冲突规则。由服务端关联该份贡献和原稿，不追踪文字归属 |
 
 1. `materials` 可为空，最多 16 项，种类为 `outline | rule | draft | chapter`。只允许本作品明确选定的记录。目标章一并核对当时章节版本、文件引用和工作稿版本，未选中的正文不返回。没有既有正文也可指定新章。只讨论可以不指定章。总原文至多 500,000 个 Unicode 码点，超限请缩小选择，不自动截断。问题非空、至多 4,000 码点。
 2. `allow` 为可提交种类的无重复子集，空集只读。`kind` 为 `discussion | draft | review_note`。整章候选和审阅意见必须有目标章，审阅须指定被检查的准确原文。提交正文非空白、保留原换行和尾部空格，至多 500,000 码点。提交路由按 §1.5.4 使用 4 MiB 档，其他新增写入沿用 32 KiB。现有内容安全规则适用。
 3. `--jsonl` 每行一个严格对象，`op` 取 `status | context | submit | receipt | exit`。提交附 `operation_id`（UUIDv7）和表内三字段，查回附 `operation_id`。启动输出配对码。随后每次只输出一行成功数据或脱敏错误，正文仅出现在明确请求的结果中。不得将配对密钥、登录信息或正文塞入进程参数、诊断或测试报告。退出码 0 表示正常结束，2 表示启动参数错误，1 表示不可恢复的运行错误。逐条业务拒绝有独立错误结果。
-4. 先验当前授权再查幂等。摘要覆盖服务端解析的授权 ID、依据、种类及未改写的原文。原操作同参重放仅回原回执，异参沿用 `409 request.idempotency_conflict`，不同授权不得重放他次回执。新提交在最终事务内复核授权、目标和所有依据。同一授权的每个操作号至多落一份贡献。撤权先提交则迟到结果不落库，贡献先提交则保留作者网页记录。换稿不能使已存贡献覆盖新稿。网页明确采纳候选走 #381 的版本、保全和来源检查。外部意见永远不走 `review.user_decided`。
+4. 先验当前授权再查幂等。摘要覆盖服务端解析的授权 ID、依据、种类及未改写的原文。原操作同参重放仅回原回执，异参沿用 `409 request.idempotency_conflict`，不同授权不得重放他次回执。新提交在最终事务内复核授权、目标和所有依据。同一授权的每个操作号至多落一份贡献。撤权先提交则迟到结果不落库，贡献先提交则保留作者网页记录。换稿不能使已存贡献覆盖新稿。网页明确采纳候选走 #381 的版本、保全和建议身份检查。外部意见永远不走 `review.user_decided`。
 5. 缺失、过期或撤回的凭据统一 `401 cli.grant_invalid`，操作超范围 `403 cli.scope_denied`，跨归属或未知资源 `404 cli.resource_not_found`，依据变化 `409 cli.basis_changed`，重复绑定配对码 `409 cli.pair_used`。字段、体积、内容安全及幂等失败沿用现有错误。任何拒绝均不得派发模型或改稿。
 
 #### 作品检索与 Director 共享会话（M1 已确认）
@@ -2722,6 +2771,69 @@ M1 API 相关任务完成时必须满足：
 | `POST X/director/turns/{turn_id}/reply` | `cli.director.reply` 需要原 basis_id、expected_revision、非空 content（沿用 Director 回复限制）及 executor（codex 或 codex_subagent，客户端声明）。服务端固定来源 external_cli，回问答 ID、顺序、版本及操作回执。两种写入均支持原键核对，CLI 复用 receipt，按操作类型区分回执。普通 submit discussion 仍只留建议，不重复发主消息 |
 
 仅在 §10.1 可用阶段讨论。授权已包含的初始问题须由作者明确发送。一个授权至多一条当前待答问题，同版本竞争返回 `409 director.turn_in_progress`。等待外部作答不占站内租约。交回时复核当前授权、材料、原轮、会话版本和主会话写权，按原有输入输出安全规则检查。站内先推进则旧轮失效，返回 `409 director.turn_superseded`，保留问题供作者重提，不拼接过期答案。材料变化返回 `409 cli.basis_changed`，失权、越界、同键异参按上文。换版后旧待答轮次不再占用提问位置。成功重放只查回原结果。网页用本人权限读已提交问答，撤权不删除历史，CLI 再次读取须有有效授权。不得以历史授权隐式恢复撤销的取材权。
+
+#### 单书交接和委托绑定
+
+**#541、#542 的委托契约。** 本节到「多 Agent 署名增量」覆盖 §10.7 上述本机基线的对应行为。所有新字段严格解析，ID 为 UUID，时间为服务端 UTC。网页沿用登录、CSRF（防止其他网站代发写入）、追踪、幂等键和错误封套。CLI 不能签发作品权限。租户、作者、原登录由写作机解析。登记设备、临时委托和单书授权分层，见[数据 §8.1](../data/data-model.md#委托与交接增量)。
+
+| 入口 | 输入与成功结果 | 限制 |
+|---|---|---|
+| 写作机专用通道 `pair.begin` | v2 严格输入 `{session_id, entry_id, assistant, pair_code, mode}`。mode 为 `foreground` 或 `independent`。返回 `{session_id, pair_code, pending_until}` | 设备来自[连接身份](../../cross-cutting/security-boundary.md#22-两台自管机器提案)，不能在消息里指定。assistant 为执行方枚举中除子代理外的四值。申请 10 分钟有效，原申请重试不延时 |
+| 网页 `POST /api/v1/cli-pair-previews` | `{pair_code}` → 200 `{session_id,device_name,assistant,pending_until}` | 已登录、校验来源、限频、不缓存，纯查询不领写入键。只显示待确认的公开信息。未知、已用、过期均不提供详情。旧版前台须单独明确选择，禁止把失效的新码当旧码 |
+| 网页原单书和书目授权 POST | 新入口带 `session_id` 及原字段。原子核对并消费同一申请。成功仍为 201，新增信息只在新版读协议返回 | 配对码、设备、入口、模式和申请一致。书目另取码，不能原码升权。旧入口不传 session_id，只可用未登记的本机码 |
+| 单书授权 POST 的交接条件 | 新网页必传 `expected_grant_id: UUID 或 null`。无旧授权传 null。成功返回新授权，产生新依据。书目不传此字段 | 比较同租户、作者、作品跨登录的实际有效授权。旧客户端省略等同仅在当前没有授权时创建。已存在或已变化时拒绝替换，重新展示当前助手和范围 |
+| 新版授权列表、授权详情和状态 | 以请求头 `X-Maestro-Version: 2` 选择，原数据增加 `binding: {session_id,device_name,assistant,mode} 或 null`。旧记录为 null | 只读本人或当前委托，未知协议拒绝。旧协议不附加字段。旧码新旧客户端均不得恢复或补签 |
+
+**#531 首次添加电脑的连接核对（2026-12-21 已确认）。** [向导](../services/agent-tools-spec.md#352-首次添加电脑)核对在下文业务帧之前独立完成。只在受限 SSH 中接受已由本机管理员预登记的实际公钥。网页、回环、助手命令与已进入业务的连接都不开放这两步。核对连接只能顺序交互一次，不能切换到业务。两步各为最大 32 KiB 的严格 UTF-8 单行对象，沿用 §1 响应、已有错误码和连接限时。
+
+- `{v:2,op:"device.test",request_id,request_sha256,answer_sha256}` 按申请和答复各自的原始字节核对小写十六进制 SHA-256。只读回复 `{v:2,host_key}`。不得携带设备编号、入口、委托证明或其他字段。
+- 客户端核对版本和公开主机身份后，仅在原连接发送同字段的 `device.activate`。服务端复核原申请、实际公钥和启用状态，只按预登记的公开信息幂等登记设备，返回 `{activated:true}` 后关闭。客户端收到核对通过的回执才切换本机默认设置。失联可用原申请重测，禁用后不得重新激活。全程不申请委托、不发作品权限、不读书名或材料、不调模型。
+- **#531、#532 登记与清理。** 写作机沿用本机受管文件，保存防重所需的公开申请、答复及其对应关系。待核对的设备无业务权，已启用和禁用以原 `cli_devices` 为准。移除使未完成的登记也无法激活。清理成功只保留防重、识别已移除和拒绝旧登记所需的编号与摘要。保留原管理员预设的兼容性。状态和移除只走现有本机管理通道。
+
+**v2 传输契约。** 除首次添加电脑的专用核对外，受限 SSH 的固定入口只收 UTF-8 单行帧 `{v:2,op,session_id,proof,payload}`。普通本机新版通过仅回环的 `POST X/session` 传同一帧，沿用 §2.1 的直连、来源和不缓存检查，独立校验 v2 证明，不与旧 Authorization 头混用。正式跨机入口只走受限本机通道。设备身份来自受信传输，帧不接收 device_id。proof 是原生层补入的 32 字节凭据的无填充 base64url 值，只在受保护的传输中存在，禁止记录请求体。session_id 为客户端新建 UUIDv7。表中同名参数在帧顶层只出现一次。登记时按[安全 §2.2](../../cross-cutting/security-boundary.md#22-两台自管机器提案)从 proof 核对公开码和验证摘要。旧绑定不得经新版协议恢复。
+
+- op 限 §10.7 业务动作（不含本地 exit）、pair.begin、auth.logout 以及本节列出的受限续期动作。payload 仅含原命令缺少外层字段后的参数。写入 operation_id 由首次发起方产生并保留。新版入口由绑定派生主助手声明。单帧含外层上限 4 MiB，业务数据仍守原分档。返回沿用 §1 成功与错误封套，SSH 每请求一帧，回环响应按原操作状态码。登记成功 201，查询状态、结束、挑战和续期成功 200。已登记待授权时 status 只回 `{state:"pending",pending_until}`。未绑定的业务调用返回 401。
+- 网页 v2 单书列表附 `meta.active_grant_id: UUID 或 null`，独立于当前页，按同一快照提供，确认前须能读到对应记录。原列表翻页找不到时可用 `GET P/cli-grants/{id}` 读取本人本书原授权，越权用 404。不得将当前页没有活动记录视为全书无授权。旧端遇未识别的署名应停止并提示升级，不能删去某一轮后伪装完整历史。
+- 交接先校验新申请、授权范围和版本，再按[事务 §8](../data/repository-and-transaction-contract.md#8-service-facade)比较并切换。撤旧和签新只允许一起提交。只保留已交回内容，不转移旧回执、未答问题或未选问答。新助手须按新授权重新发问。共享历史仍按原件逐对勾选。新授权失败不影响仍有效的旧授权。Codex 委派隔离子代理不经过此交接。
+
+- 新增 `409 cli.handoff_changed`（无参数），提示“这本书的授权已变化，请重新核对”。申请不匹配或过期用 `401 cli.grant_invalid`，重复消费用 `409 cli.pair_used`，版本或字段非法用 `400 request.validation_failed`。操作号冲突、原件变化、权限不足沿用 §10.7。相同创建请求重放只返回原签发事实，必须重新查列表，不再次收旧发新。
+- v2 每次操作带原委托证明，由写作机绑定至唯一授权，仍执行 X 相同的服务层校验。新增 `auth.logout` 只结束本委托，输入 `{session_id,operation_id}`，成功返回 `{ended:true}`。原证明只可核对同号结束结果，不得查询已撤回的业务回执。断线未确认显示“本机已退出，写作机是否收回尚未确认”，网页仍可收回。设备移除走独立管理通道。
+
+#### 作者活动与自动收回
+
+**#527–#529、#543、#544 的计时契约。** [计时规则](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)和[已登记操作](../data/repository-and-transaction-contract.md#8-service-facade)同时适用。#527 只登记操作与校验规则。网页活动使用 `cli.grant.activity`，设备本人确认使用 `cli.grant.renew`，当前委托退出使用 `cli.grant.end`。三个键后缀均为 UUIDv7。后两者由服务端按原 operation_id 派生，不接受网页请求头指定。
+
+- 网页 `POST /api/v1/cli-grant-activity` 的严格请求体二选一。书内为 `{scope:"project",project_id:UUID,grant_id:UUID}`，书目页为 `{scope:"catalog",grant_id:UUID}`。每次只对页面已知的一份授权报告，书目页有多份时分别发送。校验原登录、作者、种类和原授权归属，客户端不得传时间、正文或登录标识。旧标签页发来的操作不能续新授权。空对象和混合字段返回 400。CLI 不开放此入口。
+- 成功为 200 `{updated:boolean}`，无匹配有效授权或无法再延长为 false，不披露其他人的授权。原键重放读取原结果，查询列表才代表现状。服务端在锁后复核并计时，不接受过期后补报。
+- **#543、#544 本人确认前的最小状态（2026-12-21 已确认）。** Windows 提醒程序经已登记的设备通道以 v2 `status` 和严格的 `payload: {"for_renewal":true}` 查询原委托。只接受该委托的证明，不接受设备或授权编号。已生效时仅返回 `{scope,grant_id,expires_at,binding}`，单书另含 `title` 供本人核对。待确认仍只回 `{state:"pending",pending_until}`，失权沿用 401。该查询不续期，不读取书目列表、材料、历史或正文。CLI 助手输入、原 `status {}`、本机回环和旧协议均不增加字段。本人确认仍需原授权编号、挑战和签名。
+- Windows 原生提醒程序仅经已登记设备的专用通道调用 `renew.challenge {session_id,grant_id,operation_id}`。只在剩余时间大于 0 且不超过 300 秒、仍可延长时签发。返回 `{challenge_id,challenge,expires_at,grant_expires_at}`，一次性随机挑战 32 字节，最长 120 秒，不超过当前授权截止。重复申请同号不刷新有效期。
+- `renew.confirm {session_id,grant_id,operation_id,challenge_id,signature}` 复用挑战的操作号。挑战与签名均为无填充 base64url。写作机使用登记的本人验证公钥，按[安全 §2.1](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)核验后返回 `{updated:true,expires_at}`。同号同参只回原结果，过期撤权后仍拒绝。拒绝签名、非本人入口或提前请求用 403 `cli.scope_denied`，证明失效或已收权用 401，截止点已变先刷新，不得沿用旧挑战。此操作不能扩大范围。
+- 列表与 `status.expires_at` 取若无后续操作时的截止点。空闲用 `expired`，人工收回、交接或移除用 `revoked`，原登录结束用 `session_ended`。已收结果仍可由本人网页查看。
+
+#### 多 Agent 署名增量
+
+沿用原贡献和答复路由、操作名及 `source=external_cli`。跨机只允许受限通道。租户、作者和分享范围不由助手指定，署名不增加权限。
+
+- `executor` 为客户端声明的字符串枚举，允许 `codex | codex_subagent | antigravity | claude_code | external_agent`。通用外部助手明确选用最后一项，拒绝把未知字符串映射为通用助手。配置由作者在助手外指定并固定到本次入口，Codex 子代理仍须按 §3.4 隔离并由主助手核实后交回。模型不可自由传入或覆盖执行方。仅凭声明不能认证厂商、模型或审核资格。
+- #522 继续要求 `director.reply` 和对应 HTTP 请求必填执行方。原轮回执、主会话及获准历史投影原样返回。原有两值和幂等摘要算法保持不变。
+- #523 为 `submit`、`POST X/contributions` 增加可选 `executor`。新版入口发送，原号回执、网页列表及详情按原记录返回。旧请求省略时沿用原摘要和原响应形状，禁止从当前连接推断。显式声明时将该值纳入摘要，缺省与显式值有别。署名随原件保留，后续采纳不产生新的执行方。
+- #524 主入口声明固定。仅 Codex 入口可在隔离与交接证明核实后，由主助手标明本轮 Director 回答来自 codex_subagent。隔离失败不得代签。贡献仍由入口署名。其余越过配置的声明在客户端和写作机均拒绝。新绑定缺声明不得按旧客户端处理。配置或用法错退出 2，传输或协议失败退出 1，禁止换人、改签、移除字段或换目标重投。
+- 已知字段的非法值或缺少必填字段用 `400 request.validation_failed`。先验原授权，同号换署名用 `409 request.idempotency_conflict`，撤权后用 `401 cli.grant_invalid`。原操作结果未知只按原号核对。先升级[数据约束](../data/data-model.md)及所有读端，再启用写入。新值不兼容旧严格读端时提示升级，不删改历史。无新增业务错误码。
+
+#### 客户端工具适配提案
+
+MCP 适配另议，本轮 M1 增补可独立验收。若以后采纳，[发现与连接](../services/agent-tools-spec.md#35-发现与连接提案)拟为明确选择的客户端提供本地 MCP 标准输入输出适配。此适配无新增 HTTP 端点、通用代理、登录方式和业务错误码。
+
+| 工具名 | 输入与结果 |
+|---|---|
+| `maestro_pair`、`maestro_status`、`maestro_close` | 无参数。分别建立前台会话并返回公开配对码、读本次授权、释放进程。已打开时重复配对沿用同一进程和码。换书或从书目进单书须明确关闭再配对。 |
+| `maestro_project_list`、`maestro_project_search`、`maestro_project_show` | 依次映射 `project.list`、`project.search`、`project.show`，查询条件和分页沿用 §10.7。 |
+| `maestro_context`、`maestro_director_history` | 分别映射无参 `context` 与可分页 `director.history`。只返回网页已授权范围。 |
+| `maestro_director_chat`、`maestro_director_reply`、`maestro_submit`、`maestro_receipt` | 沿用上述逐行命令的输入与回执，工具名确定动作。回复执行方由已配置的客户端入口声明，不作为模型可选参数。写入分配唯一操作号，丢失回执后须按原号查回。 |
+
+适配层不得接受 URL、任意命令、目录、凭据、租户或用户参数。配对密钥始终由前台 CLI 持有。客户端在派发写入前保留原操作号、单书依据、目标及原问题身份，禁止把过期意图重新绑定到最新稿。未配对、连接失败或版本不兼容时报告本地工具失败，不伪造业务结果。服务端错误保留原错误码。未知结果保留操作号，断线或重复请求不能自行创建新操作。失去配对只能由本人在网页核对。
+
+如提供适配，回复与交稿均沿用[多 Agent 署名增量](#多-agent-署名增量)。
 
 ## 关联文档
 

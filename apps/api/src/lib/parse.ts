@@ -6,7 +6,7 @@
 
 /**
  * 入站 JSON body 的 zod 解析（系统边界校验，§5）。解析失败统一映射成 request.validation_failed（400），
- * 内部细节（zod 报文）只落 logMessage、不进响应体。各路由 handler 复用，避免散写 try/catch。
+ * 日志只保留校验类型，避免未经信任的字段名带出正文或凭据。各路由 handler 复用。
  */
 import type { Context } from "hono";
 import type { z } from "zod";
@@ -14,17 +14,27 @@ import type { z } from "zod";
 import { AppError } from "./app-error.ts";
 import type { AppEnv } from "../types.ts";
 
-export async function parseJsonBody<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T> {
+export async function parseJsonBody<T>(
+  c: Context<AppEnv>,
+  schema: z.ZodType<T>,
+  options?: { strictUtf8: true }
+): Promise<T> {
   let raw: unknown;
   try {
-    raw = await c.req.json();
+    // 逐字交稿时，拒绝损坏的编码，不能默默以替换字符改写原文。
+    raw = options?.strictUtf8
+      ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await c.req.arrayBuffer()))
+      : await c.req.json();
   } catch {
     throw new AppError("request.validation_failed", { logMessage: "请求体不是合法 JSON" });
   }
   const result = schema.safeParse(raw);
   if (!result.success) {
-    // zod 报文进 logMessage（仅日志）；响应只暴露稳定错误码。
-    throw new AppError("request.validation_failed", { logMessage: result.error.message });
+    // 完整 zod 报文会回显用户提交的未知字段名。
+    const kinds = new Set(result.error.issues.map((issue) => issue.code));
+    throw new AppError("request.validation_failed", {
+      logMessage: `请求校验失败（${[...kinds].join(",")}）`
+    });
   }
   return result.data;
 }

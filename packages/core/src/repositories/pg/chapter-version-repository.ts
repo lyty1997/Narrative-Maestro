@@ -10,14 +10,22 @@
  * chapter_versions 是 append-only（migration 0001：BEFORE UPDATE/DELETE 触发器硬拒 + 仅授 SELECT/INSERT），
  * 故本类只 insert + select。Drizzle 行结构（camelCase）与 ChapterVersionRecord 同形，直接返回（同 PgChapterRepository）。
  */
-import { and, desc, eq, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import { and, desc, eq, sql, ne, isNull } from "drizzle-orm";
 import { z } from "zod";
 
 import type { ChapterId, PageQuery } from "../../context.ts";
-import { chapterVersions } from "../../db/schema.ts";
+import {
+  chapterVersions,
+  chapterDecisions as decisions,
+  chapters,
+  tenants,
+  projects
+} from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { ChapterVersionRecord } from "../../domain/records.ts";
 import type {
+  CurrentChapterApproval,
   ChapterVersionInsert,
   ChapterVersionRecordPage,
   ChapterVersionRepository
@@ -30,6 +38,7 @@ import {
   toPage
 } from "./cursor.ts";
 import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
+import { inActiveVolume } from "./volume-repository.ts";
 import { requireRow } from "./mappers.ts";
 
 // 游标形状：(created_at ISO, git_ref)。对应 ORDER BY created_at DESC, git_ref DESC 的 keyset。
@@ -44,6 +53,40 @@ const ChapterVersionCursorSchema = z
     sha: PostgresTextCursorSchema
   })
   .strict();
+
+// 关联外层原章，每章至多取一个决定。工作台保留失效原因，前文取材仅接收尚有效的行。
+export function currentChapterDecision(tx: DbTransaction) {
+  const invalidations = alias(decisions, "invalidations");
+  return tx
+    .select({
+      id: decisions.id,
+      mode: decisions.mode,
+      versionId: decisions.versionId,
+      gitRef: decisions.gitRef,
+      reviewReportId: decisions.reviewReportId,
+      createdAt: decisions.createdAt,
+      invalidatedBy: sql<string | null>`${invalidations.id}`.as("invalidated_by")
+    })
+    .from(decisions)
+    .leftJoin(
+      invalidations,
+      and(eq(invalidations.invalidatesId, decisions.id), eq(invalidations.versionId, decisions.versionId))
+    )
+    .where(
+      and(
+        eq(decisions.versionId, chapters.currentVersionId),
+        eq(decisions.tenantId, chapters.tenantId),
+        eq(decisions.projectId, chapters.projectId),
+        eq(decisions.chapterId, chapters.id),
+        eq(decisions.gitRef, chapters.gitRef),
+        eq(decisions.userId, sql`current_setting('app.user_id',true)::uuid`),
+        ne(decisions.mode, "invalidated")
+      )
+    )
+    .orderBy(desc(isNull(invalidations.id)), desc(decisions.createdAt), desc(decisions.id))
+    .limit(1)
+    .as("current_decision");
+}
 
 export class PgChapterVersionRepository implements ChapterVersionRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -77,6 +120,67 @@ export class PgChapterVersionRepository implements ChapterVersionRepository {
       }
       throw err;
     }
+  }
+
+  // 只认命中原章当前登记版本的有效决定。授权、顺序资格和剧情归属另判。
+  async readCurrentApproval(chapterId: ChapterId): Promise<CurrentChapterApproval | null> {
+    const fact = currentChapterDecision(this.tx);
+    const [row] = await this.tx
+      .select({
+        chapter: chapters,
+        catalogRevision: projects.catalogRevision,
+        storyOrderRevision: projects.storyOrderRevision,
+        decision: {
+          id: fact.id,
+          mode: fact.mode,
+          versionId: fact.versionId,
+          reviewReportId: fact.reviewReportId,
+          createdAt: fact.createdAt
+        },
+        invalidatedBy: fact.invalidatedBy
+      })
+      .from(chapters)
+      .innerJoin(
+        projects,
+        and(
+          eq(projects.id, chapters.projectId),
+          eq(projects.tenantId, chapters.tenantId),
+          isNull(projects.deletedAt)
+        )
+      )
+      .innerJoin(
+        tenants,
+        and(
+          eq(tenants.id, projects.tenantId),
+          eq(tenants.ownerUserId, sql`current_setting('app.user_id',true)::uuid`)
+        )
+      )
+      .leftJoinLateral(fact, sql`true`)
+      .where(
+        and(
+          eq(chapters.id, chapterId),
+          inActiveVolume(this.tx),
+          eq(chapters.tenantId, sql`current_setting('app.tenant_id',true)::uuid`),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .limit(1);
+    if (!row) return null;
+    const { chapter, decision, invalidatedBy, catalogRevision, storyOrderRevision } = row;
+    const base = { chapter, catalogRevision, storyOrderRevision };
+    if (!decision || decision.mode === "invalidated" || invalidatedBy !== null) {
+      const pendingReason =
+        chapter.gitRef === null
+          ? "no_version"
+          : chapter.currentVersionId === null
+            ? "version_unverified"
+            : invalidatedBy === null
+              ? "not_approved"
+              : "invalidated";
+      return { ...base, approval: null, pendingReason };
+    }
+    const { id, mode, versionId, reviewReportId, createdAt } = decision;
+    return { ...base, approval: { id, mode, versionId, reviewReportId, createdAt }, pendingReason: null };
   }
 
   async findByGitRef(chapterId: ChapterId, gitRef: string): Promise<ChapterVersionRecord | null> {

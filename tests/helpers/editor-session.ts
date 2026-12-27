@@ -35,7 +35,7 @@ import { PublishFixture } from "./publish.ts";
 import { api, info, body, history, draft, report, receipt } from "./revert.ts";
 import { historyReply } from "./versions.ts";
 import { CHAPTER, PROJECT } from "./writer-fixture.ts";
-import { writerJson } from "./writer-stream.ts";
+import { planReply, writerJson } from "./writer-stream.ts";
 
 export const checkpoints = new Set<AuthTransitionCheckpointConsumer>();
 export const memories = new Set<AuthTransitionMemoryConsumer>();
@@ -68,7 +68,7 @@ export async function click(name: string): Promise<void> {
   const node = await screen.findByRole("button", { name });
   fireEvent.click(node);
 }
-export const source = () => screen.getByRole("textbox", { name: "Markdown 源码" });
+export const source = () => screen.getByRole("textbox", { name: "正文与格式标记" });
 export function change(value: string): void {
   fireEvent.change(source(), { target: { value } });
 }
@@ -145,6 +145,26 @@ export function editorFixture(initial: DraftResource = d.absent, changes: Partia
   });
   const chapter = vi.fn((): Response | Promise<Response> => writerJson(f.snapshot().chapter));
   const metadata = vi.fn((): Response | Promise<Response> => writerJson(f.snapshot().metadata));
+  const workbench = () => {
+    const { metadata: current } = f.snapshot();
+    return {
+      project_id: PROJECT,
+      chapter_id: CHAPTER,
+      chapter_revision: current.revision,
+      git_ref: current.git_ref,
+      current_version_id: null,
+      catalog_revision: 1,
+      story_order_revision: 1,
+      draft: f.draft,
+      draft_editable: true,
+      approval: null,
+      pending_reason: current.git_ref === null ? "no_version" : "version_unverified",
+      review: null,
+      report: null,
+      unresolved: []
+    };
+  };
+  const eligibility = vi.fn((): Response | Promise<Response> => writerJson(workbench()));
   const serve = (path: string, init: RequestInit): Response | Promise<Response> => {
     if (init.method === "GET") {
       if (path === me) return account();
@@ -152,7 +172,8 @@ export function editorFixture(initial: DraftResource = d.absent, changes: Partia
       if (path === info) return metadata();
       if (path === body) return chapter();
       if (path === draft) return read();
-      if (path.startsWith(project + "/rules?")) return historyReply(f.rule ? [f.rule] : []);
+      if (path === api + "/workbench?include_draft_eligibility=true") return eligibility();
+      if (path === "/api/v1/chapters/" + CHAPTER + "/plan") return planReply(f.rule);
       if (path === history) return historyReply(f.history);
     }
     if (typeof init.body !== "string") throw Error("未约定的读取 " + path);
@@ -177,5 +198,21 @@ export function editorFixture(initial: DraftResource = d.absent, changes: Partia
     const view = await mountChapterWorkspace(serve, true, "OUTLINE");
     return view;
   }
-  return { f, locks, account, workspace, chapter, metadata, read, save, send, drop, writes, serve, open };
+  return {
+    f,
+    locks,
+    account,
+    workspace,
+    chapter,
+    metadata,
+    read,
+    eligibility,
+    workbench,
+    save,
+    send,
+    drop,
+    writes,
+    serve,
+    open
+  };
 }

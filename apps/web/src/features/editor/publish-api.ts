@@ -51,15 +51,14 @@ export function manualSubject(at: Date): string {
 
 export function publishMessage(status: EditorSnapshot["status"], subject: string, submit: boolean): string {
   const note = subject.trim();
-  const message =
-    (submit ? "[author] re-review: " : "[author] edit: ") +
-    note +
-    (submit && status === "APPROVED" ? " (re-review after approved)" : "");
+  const prefix = submit ? "[author] re-review: " : "[author] edit: ";
+  const suffix = submit && status === "APPROVED" ? " (re-review after approved)" : "";
+  const message = prefix + note + suffix;
   const result = ChapterPublishRequestSchema.options[0].shape.commit_message.safeParse(message);
+  if (!result.success && result.error.issues.some((issue) => issue.code === "too_big"))
+    throw new PublishInputError(`这条备注最多可写 ${160 - prefix.length - suffix.length} 个字符。`);
   if (!note || /[\r\n]/u.test(note) || !result.success)
-    throw new PublishInputError(
-      "请填写一行有效备注，含系统说明在内最长 160 个字符。也可以留空使用默认备注。"
-    );
+    throw new PublishInputError("请填写一行有效备注，也可以留空使用默认备注。");
   return result.data;
 }
 

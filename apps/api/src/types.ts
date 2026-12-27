@@ -11,6 +11,7 @@
  * 由 core 单点拥有；apps/api 直接复用并 re-export，避免两份同名类型分叉——曾经 apps/api 用
  * startedAt: number、core 用 startedAt: Date，A.08 接线把 c.var 传进 service 时会撞类型。
  */
+import type { HttpBindings, Http2Bindings } from "@hono/node-server";
 import type { RequestContext, TenantContext, TenantRecord, UserRecord } from "@narrative-maestro/core";
 
 import type { AppLogger } from "./lib/logger.ts";
@@ -20,6 +21,7 @@ export type { RequestContext };
 
 // Hono 泛型环境：c.get("requestContext") / c.get("logger") 由此获得强类型，无需 as 断言。
 export interface AppEnv {
+  Bindings: Partial<HttpBindings | Http2Bindings>;
   Variables: {
     requestContext: RequestContext;
     logger: AppLogger;

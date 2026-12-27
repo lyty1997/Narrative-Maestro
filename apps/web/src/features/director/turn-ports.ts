@@ -73,23 +73,30 @@ function waitForSharedRequest(request: Promise<unknown>, signal: AbortSignal): P
   });
 }
 
-export function createDirectorTurnPorts(client: QueryClient, projectId: string): DirectorTurnPorts {
+export function createDirectorTurnPorts(
+  client: QueryClient,
+  projectId: string,
+  includeSource = false
+): DirectorTurnPorts {
   const canonicalProjectId = UuidSchema.parse(projectId).toLowerCase();
-  const queryKey = qk.directorMessages(canonicalProjectId);
+  const plainKey = qk.directorMessages(canonicalProjectId);
+  const workspaceKey = qk.directorWorkspaceMessages(canonicalProjectId);
 
   return {
     isActive: () => !isRetiredSessionQueryClient(client),
     subscribeRetirement: (listener) => subscribeSessionQueryClientRetirement(client, listener),
     subscribeHistory: (listener) => {
       const cache = client.getQueryCache();
-      const { queryHash } = client.defaultQueryOptions({ queryKey });
+      const plainHash = client.defaultQueryOptions({ queryKey: plainKey }).queryHash;
+      const workspaceHash = client.defaultQueryOptions({ queryKey: workspaceKey }).queryHash;
       return cache.subscribe((event) => {
+        const { queryHash } = event.query;
         if (
           isRetiredSessionQueryClient(client) ||
           event.type !== "updated" ||
           event.action.type !== "success" ||
           event.action.manual ||
-          event.query.queryHash !== queryHash
+          (queryHash !== plainHash && queryHash !== workspaceHash)
         )
           return;
         const query = cache.get<DirectorHistoryPage, Error, HistoryPages>(queryHash);
@@ -98,7 +105,7 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
         const committed = event.action.data as HistoryPages;
         let history: DirectorHistory | DirectorHistoryIntegrityError;
         try {
-          history = new DirectorHistory(committed);
+          history = new DirectorHistory(committed, [], false, queryHash === workspaceHash);
         } catch (error: unknown) {
           if (!(error instanceof DirectorHistoryIntegrityError)) throw error;
           history = error;
@@ -114,6 +121,8 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
       retainDirectorMessageEvidence(client, canonicalProjectId, messages);
     },
     async readHistory(context) {
+      const workspace = context.includeWorkspace === true;
+      const queryKey = workspace ? workspaceKey : plainKey;
       const timeout = (): void => {
         if (
           context.signal.reason instanceof DirectorTurnControllerError &&
@@ -143,7 +152,10 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
                 ...(cursor === null ? {} : { cursor })
               },
               { signal: context.signal, traceId: context.traceId },
-              context.assertActive
+              context.assertActive,
+              // 对账可能早于页面首读，不能靠缓存中有没有来源来决定主会话的读取协议。
+              !workspace && includeSource,
+              workspace
             );
             assertReadActive(context);
             recordDirectorPageCursor(seen, page);
@@ -154,7 +166,7 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
 
           const data: HistoryPages = { pages, pageParams };
           // 先验证整条新链；权威证据立即交给 reconciler，缓存写入仍须等待并发请求结束。
-          const history = new DirectorHistory(data);
+          const history = new DirectorHistory(data, [], false, workspace);
           context.observe?.(history);
           assertReadActive(context);
           if (isRetiredSessionQueryClient(client)) return history;
@@ -164,7 +176,12 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
             assertReadActive(context);
             const current = client.getQueryCache().find({ queryKey, exact: true });
             if (committed !== undefined && current?.state.data === committed && !current.promise) {
-              releaseDirectorMessageEvidence(client, canonicalProjectId);
+              releaseDirectorMessageEvidence(client, canonicalProjectId, workspace);
+              const otherKey = workspace ? plainKey : workspaceKey;
+              if (client.getQueryCache().find({ queryKey: otherKey, exact: true }))
+                void client
+                  .invalidateQueries({ queryKey: otherKey, exact: true, refetchType: "none" })
+                  .catch(() => undefined);
               return history;
             }
           }
@@ -274,5 +291,5 @@ export function createProjectDirectorTurnController(
   client: QueryClient,
   projectId: string
 ): DirectorTurnController {
-  return createDirectorTurnController({ ports: createDirectorTurnPorts(client, projectId) });
+  return createDirectorTurnController({ ports: createDirectorTurnPorts(client, projectId, true) });
 }

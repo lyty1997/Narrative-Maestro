@@ -33,7 +33,7 @@ interface Workspace {
 }
 
 // 先订阅再点击，所有写入都由页面触发。只输出失败层和状态，不能打印登录请求或响应正文。
-async function submit(page: Page, target: Locator, path: string, method = "POST"): Promise<Response> {
+export async function submit(page: Page, target: Locator, path: string, method = "POST"): Promise<Response> {
   const [response] = await Promise.all([
     page.waitForResponse((r) => r.request().method() === method && new URL(r.url()).pathname === path),
     target.click()
@@ -42,8 +42,28 @@ async function submit(page: Page, target: Locator, path: string, method = "POST"
   return response;
 }
 
-async function data(response: Response): Promise<unknown> {
+export async function data(response: Response): Promise<unknown> {
   return z.object({ data: z.unknown() }).parse(await response.json()).data;
+}
+
+export async function loginAuthor(
+  page: Page,
+  env: ReturnType<typeof chapterEnvironment>
+): Promise<ReturnType<typeof AuthMeResponseSchema.parse>> {
+  await page.getByLabel("邮箱").fill(env.credentials.email);
+  await page
+    .getByLabel("密码")
+    .fill(env.credentials.password)
+    .catch(() => {
+      throw new Error("UI 登录密码输入失败");
+    });
+  const [me] = await Promise.all([
+    page.waitForResponse((r) => r.ok() && new URL(r.url()).pathname === "/api/v1/auth/me"),
+    submit(page, button(page, "登录"), "/api/auth/dev-login")
+  ]);
+  const author = AuthMeResponseSchema.parse(await data(me));
+  assert.ok(author.user.email === env.credentials.email);
+  return author;
 }
 
 async function checkNavigation(page: Page): Promise<void> {
@@ -51,7 +71,7 @@ async function checkNavigation(page: Page): Promise<void> {
   await nav.waitFor();
   assert.deepEqual(
     await nav.getByRole("link").evaluateAll((links) => links.map((a) => a.getAttribute("aria-label"))),
-    ["灵感构思", "大纲规划", "创作规则", "章节创作"]
+    ["灵感构思", "大纲规划", "章节安排", "章节创作"]
   );
   assert.equal(await page.locator('a[href*="/settings"]').count(), 0);
 }
@@ -84,24 +104,12 @@ export async function createInWorkspace(
 
   console.log("网页登录和新建作品");
   await page.goto("/");
-  await page.getByLabel("邮箱").fill(env.credentials.email);
-  await page
-    .getByLabel("密码")
-    .fill(env.credentials.password)
-    .catch(() => {
-      throw new Error("UI 登录密码输入失败");
-    });
-  const [me] = await Promise.all([
-    page.waitForResponse((r) => r.ok() && new URL(r.url()).pathname === "/api/v1/auth/me"),
-    submit(page, button(page, "登录"), "/api/auth/dev-login")
-  ]);
-  const author = AuthMeResponseSchema.parse(await data(me));
-  assert.ok(author.user.email === env.credentials.email);
-  const create = page.getByRole("form", { name: "创建项目" });
-  await create.getByLabel("项目标题").fill(title);
-  await create.getByLabel("启用自动流程建议").check();
+  const author = await loginAuthor(page, env);
+  const create = page.getByRole("form", { name: "创建作品" });
+  await create.getByLabel("书名").fill(title);
+  await create.getByLabel("让 Director 建议下一步").check();
   const project = ProjectResourceSchema.parse(
-    await data(await submit(page, button(page, "创建项目"), "/api/v1/projects"))
+    await data(await submit(page, button(page, "创建作品"), "/api/v1/projects"))
   );
   assert.ok(project.git_repo_ready && project.auto_advance && project.title === title);
   assert.equal(project.status, "INSPIRATION");
@@ -140,7 +148,7 @@ export async function createInWorkspace(
   await page.waitForURL(route + "/outline");
   const node = await editOutline(page, base, shots);
   assert.equal(node.project_id, project.id);
-  await page.getByRole("link", { name: "创作规则" }).click();
+  await page.getByRole("link", { name: "章节安排" }).click();
   await page.waitForURL(route + "/rules");
   const rule = await editRule(page, base, shots, node.body);
   assert.equal(rule.project_id, project.id);
@@ -152,7 +160,7 @@ export async function createInWorkspace(
   await form.getByLabel("章节号").fill("1");
   await form.getByLabel("章节标题").fill("雨夜来信");
   await form.getByText(rule.detailed_outline, { exact: true }).waitFor();
-  await form.getByLabel("使用本章规则").check();
+  await form.getByLabel("使用这份安排").check();
   const created = await submit(page, button(page, "创建章节"), base + "/chapters");
   const selected = ChapterCreateRequestSchema.parse(created.request().postDataJSON());
   assert.equal(selected.rule_id, rule.id);
@@ -216,18 +224,30 @@ export async function createInWorkspace(
   };
 }
 
+// PATCH 回执先于权威清单刷新。识别新编辑期后再取证，避免对着已卸载的旧表单截图。
+async function verifySavedForm(form: Locator, label: string, expected: string): Promise<void> {
+  const area = form.getByLabel(label).and(form.locator("textarea:enabled"));
+  await area.waitFor();
+  assert.equal(await area.inputValue(), expected);
+  for (const name of ["撤销", "重做"])
+    assert.ok(await form.getByRole("button", { name, exact: true }).isDisabled());
+}
+
 async function editOutline(page: Page, base: string, shots: string): Promise<OutlineNodeResource> {
   console.log("创建并修改大纲节点");
-  await button(page, "创建首个节点").click();
-  const outline = page.getByRole("form", { name: "创建大纲节点" });
+  await button(page, "写第一段大纲").click();
+  const outline = page.getByRole("form", { name: "创建大纲段落" });
   await outline.getByLabel("标题").fill("第一幕 · 雨夜来信");
   await outline.getByLabel("正文").fill("记者收到匿名信。");
+  await outline.getByText("更多设置（可选）").click();
+  assert.doesNotMatch(await outline.innerText(), /JSON|Metadata|node_type|节点|父节点|数字排序/u);
+  assert.equal(await outline.getByLabel("段落类型").inputValue(), "act");
   const node = OutlineNodeResourceSchema.parse(
-    await data(await submit(page, button(page, "创建节点"), base + "/outlines"))
+    await data(await submit(page, button(page, "添加段落"), base + "/outlines"))
   );
-  await page.getByRole("region", { name: "当前节点" }).getByRole("heading", { name: node.title }).waitFor();
-  await page.getByRole("region", { name: "新建大纲节点" }).getByRole("button", { name: "收起" }).click();
-  const form = page.getByRole("form", { name: "编辑大纲节点" });
+  await page.getByRole("region", { name: "当前段落" }).getByRole("heading", { name: node.title }).waitFor();
+  await page.getByRole("region", { name: "新建大纲段落" }).getByRole("button", { name: "收起" }).click();
+  const form = page.getByRole("form", { name: "编辑大纲段落" });
   const body = "记者核对信上的地址，发现那里早已废弃。";
   await form.getByLabel("正文").fill(body);
   const save = form.getByRole("button", { name: "保存", exact: true });
@@ -235,25 +255,34 @@ async function editOutline(page: Page, base: string, shots: string): Promise<Out
     await data(await submit(page, save, "/api/v1/outlines/" + node.id, "PATCH"))
   );
   assert.ok(changed.id === node.id && changed.revision === node.revision + 1 && changed.body === body);
+  await verifySavedForm(form, "正文", body);
   await capture(shots, "outline", form);
   return changed;
 }
 
 async function editRule(page: Page, base: string, shots: string, body: string): Promise<RuleResource> {
   console.log("创建并更新第一章安排");
-  await button(page, "创建规则").click();
-  const rules = page.getByRole("form", { name: "创建章节规则" });
+  await button(page, "创建安排").click();
+  const rules = page.getByRole("form", { name: "创建章节安排" });
   await rules.getByLabel("章节号").fill("1");
   await rules.getByLabel("本章细纲").fill(body);
+  await rules.getByText("更多设置（可选）").click();
+  const note = "只写记者看见的事。";
+  await rules.getByLabel("想怎么讲？").fill(note);
+  assert.doesNotMatch(await rules.innerText(), /JSON|author_intents|卷 ID|Rule|钩子设计/u);
   const initial = RuleResourceSchema.parse(
-    await data(await submit(page, rules.getByRole("button", { name: "创建规则" }), base + "/rules"))
+    await data(await submit(page, rules.getByRole("button", { name: "创建安排" }), base + "/rules"))
   );
   await button(page, "第 1 章").waitFor();
-  await page.getByRole("region", { name: "新建章节规则" }).getByRole("button", { name: "收起" }).click();
+  await page.getByRole("region", { name: "新建章节安排" }).getByRole("button", { name: "收起" }).click();
   await button(page, "第 1 章").click();
-  const form = page.getByRole("form", { name: "编辑章节规则" });
+  const form = page.getByRole("form", { name: "编辑章节安排" });
   const plan = body + "门缝里又塞进了一封信。";
   await form.getByLabel("本章细纲").fill(plan);
+  await form.getByText("更多设置（可选）").click();
+  assert.equal(await form.getByLabel("想怎么讲？").inputValue(), note);
+  const ending = "先不揭晓寄信人。";
+  await form.getByLabel("结尾想留下什么？").fill(ending);
   const save = form.getByRole("button", { name: "保存", exact: true });
   const rule = RuleResourceSchema.parse(
     await data(await submit(page, save, "/api/v1/rules/" + initial.id, "PATCH"))
@@ -261,6 +290,12 @@ async function editRule(page: Page, base: string, shots: string, body: string): 
   assert.ok(
     rule.id === initial.id && rule.revision === initial.revision + 1 && rule.detailed_outline === plan
   );
+  assert.deepEqual(rule.writing_constraints, { author_note: note });
+  assert.deepEqual(rule.hook_design, { ending });
+  await verifySavedForm(form, "本章细纲", plan);
+  if (!(await form.getByLabel("结尾想留下什么？").isVisible()))
+    await form.getByText("更多设置（可选）").click();
+  assert.equal(await form.getByLabel("结尾想留下什么？").inputValue(), ending);
   await capture(shots, "rule", form);
   return rule;
 }

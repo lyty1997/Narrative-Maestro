@@ -13,6 +13,12 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
+import { verifyAdoptionJourney } from "./adoption-journey.ts";
+import { verifyRevertedUndo } from "./adoption-revert.ts";
+import { verifyProposals } from "./draft-proposals.ts";
+import { verifyEditHistory } from "./edit-history.ts";
+import { verifyHandwriting } from "./handwrite.ts";
+import { checkPlanChoice } from "./plan-choice.ts";
 import { createInWorkspace } from "./m1-workspace.ts";
 import {
   approve,
@@ -38,7 +44,12 @@ const sql = postgres(env.database, {
   connect_timeout: 5,
   connection: { statement_timeout: 5000, default_transaction_read_only: true }
 });
-const scenarios = process.argv[2] === "m1" ? (["m1"] as const) : (["first", "resubmit", "retain"] as const);
+const scenarios =
+  process.argv[2] === "handwrite"
+    ? (["handwrite"] as const)
+    : process.argv[2] === "m1"
+      ? (["m1"] as const)
+      : (["first", "resubmit", "retain"] as const);
 type Scenario = (typeof scenarios)[number];
 
 async function exercise(browser: Browser, scenario: Scenario, width: number): Promise<void> {
@@ -56,6 +67,24 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     assert.equal(await marker.text(), env.marker);
     const page = await context.newPage();
     const title = `夜行手记 ${scenario} ${width}`;
+    if (scenario === "handwrite") {
+      const facts = await verifyHandwriting(page, env, title, shots, sql, git);
+      const history = await verifyEditHistory(await context.newPage(), title, shots, sql);
+      const result = {
+        scenario,
+        width,
+        browser: browser.version(),
+        node: process.version,
+        ...facts,
+        history
+      };
+      await writeFile(join(shots, String(width) + "-facts.json"), JSON.stringify(result, null, 2) + "\n", {
+        flag: "wx",
+        mode: 0o600
+      });
+      console.log("手写验收通过", JSON.stringify(result));
+      return;
+    }
     const workspace = scenario === "m1" ? await createInWorkspace(page, env, title, shots, sql) : null;
     const fixture =
       workspace === null ? await prepareChapter(context.request, env, title) : workspace.fixture;
@@ -128,10 +157,28 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     });
     traffic.check(expected, direction);
     await verifyCommands(sql, fixture.chapter.project_id, traffic.writes);
+    const undoAfterRevert =
+      scenario === "resubmit"
+        ? await verifyRevertedUndo(actor, fixture, env, shots, first, approved)
+        : undefined;
     const journey = await workspace?.verify();
+    if (workspace) {
+      await checkPlanChoice(page, fixture, env, shots);
+      // 前一本书已经核验完成。后面的重登不再让旧验证页跟随账号变化。
+      await page.close();
+    }
+    const proposals = workspace
+      ? await verifyProposals(await context.newPage(), env, title + " 的另稿", shots)
+      : undefined;
+    const choices = workspace
+      ? await verifyAdoptionJourney(await context.newPage(), env, title + " 的选段", shots)
+      : undefined;
     const result = {
       scenario,
+      choices,
+      undoAfterRevert,
       journey,
+      proposals,
       width,
       browser: browser.version(),
       node: process.version,
@@ -160,7 +207,8 @@ try {
     ...(env.chrome ? { executablePath: env.chrome } : { channel: "chrome" }),
     headless: true,
     args: ["--disable-background-networking"],
-    env: { HOME: process.env["HOME"] ?? tmpdir(), PATH: process.env["PATH"] ?? "" }
+    // 中文文件名由浏览器进程编码，页面的 zh-CN 不能替代系统字符集。
+    env: { HOME: process.env["HOME"] ?? tmpdir(), PATH: process.env["PATH"] ?? "", LANG: "C.UTF-8" }
   });
   try {
     for (const width of [1440, 390]) {

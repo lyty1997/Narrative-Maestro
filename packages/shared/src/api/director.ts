@@ -7,6 +7,8 @@
 import { z } from "zod";
 
 import { IsoDateSchema, UuidSchema } from "./common.ts";
+import { WriterStreamErrorCodeSchema } from "./llm-stream.ts";
+import { GitRefSchema } from "./chapters.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
 /** 仅 Director 消息的持久失败重放返回该证明；错误 payload 仍保持首次快照。 */
@@ -15,11 +17,101 @@ export const DIRECTOR_FINAL_REPLAY_VALUE = "failed_final";
 
 const MessageSequenceSchema = z.number().int().positive().max(2_147_483_647);
 
+export const ChapterWorkspaceSchema = z
+  .strictObject({
+    kind: z.literal("chapter"),
+    chapter_id: UuidSchema,
+    chapter_revision: MessageSequenceSchema,
+    base_git_ref: GitRefSchema.nullable(),
+    draft_revision: MessageSequenceSchema,
+    action: z.enum(["auto", "discuss", "draft", "continue", "rewrite"]),
+    scope: z.enum(["book", "chapter", "selection"]).default("book"),
+    selection: z
+      .strictObject({ start: z.number().int().min(0), end: z.number().int().positive().max(500_000) })
+      .refine((s) => s.start < s.end)
+      .optional()
+  })
+  .refine((w) => (w.scope === "selection") === (w.selection !== undefined), { path: ["selection"] });
+export type ChapterWorkspace = z.infer<typeof ChapterWorkspaceSchema>;
+export const WritingProposalSchema = z.strictObject({ kind: z.literal("writing"), writing_id: UuidSchema });
+
+const writingIdentity = {
+  writing_id: UuidSchema,
+  chapter_id: UuidSchema,
+  action: z.enum(["draft", "continue", "rewrite"]),
+  basis: z.strictObject({
+    workspace: ChapterWorkspaceSchema,
+    stage: z.enum(["INSPIRATION", "OUTLINE"]),
+    current_version_id: UuidSchema.nullable(),
+    has_draft: z.boolean(),
+    story_order_revision: MessageSequenceSchema.nullable(),
+    plan: z
+      .strictObject({ rule_id: UuidSchema, revision: MessageSequenceSchema, link_id: UuidSchema })
+      .nullable(),
+    outlines: z.array(z.strictObject({ id: UuidSchema, revision: MessageSequenceSchema })),
+    previous: z
+      .array(
+        z.strictObject({
+          chapter_id: UuidSchema,
+          version_id: UuidSchema,
+          git_ref: GitRefSchema,
+          decision_id: UuidSchema
+        })
+      )
+      .max(3),
+    report_id: UuidSchema.nullable()
+  })
+};
+const direction = PostgresTextSchema.min(1).max(4000);
+const writingContent = {
+  text: PostgresTextSchema.min(1)
+    .max(1_000_000)
+    .refine((t) => t.trim().length > 0 && Array.from(t).length <= 500_000),
+  outline: direction.optional(),
+  chapter_plan: direction.optional()
+};
+// 仅正式生成会因作者另行确认安排而暂停，候选稿不执行正式送审。
+export const WritingFailureCodeSchema = WriterStreamErrorCodeSchema.exclude(["rule.not_found"]);
+export type WritingFailureCode = z.infer<typeof WritingFailureCodeSchema>;
+export const WritingResourceSchema = z
+  .union([
+    z.strictObject({
+      ...writingIdentity,
+      status: z.enum(["queued", "running", "outcome_unknown", "superseded"]),
+      usage_mode: z.literal("none")
+    }),
+    z.strictObject({
+      ...writingIdentity,
+      status: z.literal("failed"),
+      usage_mode: z.literal("none"),
+      error_code: WritingFailureCodeSchema
+    }),
+    z.strictObject({
+      ...writingIdentity,
+      status: z.literal("ready"),
+      usage_mode: z.literal("apply"),
+      ...writingContent
+    }),
+    z.strictObject({
+      ...writingIdentity,
+      status: z.literal("superseded"),
+      usage_mode: z.literal("compare"),
+      ...writingContent
+    })
+  ])
+  .refine(
+    (r) =>
+      r.chapter_id.toLowerCase() === r.basis.workspace.chapter_id.toLowerCase() &&
+      (r.basis.workspace.action === "auto" || r.basis.workspace.action === r.action)
+  );
+export type WritingResource = z.infer<typeof WritingResourceSchema>;
+
 export const DirectorMessageCreateRequestSchema = z
   .object({
     client_message_id: UuidSchema,
     content: PostgresTextSchema.trim().min(1).max(4_000),
-    response_mode: z.literal("sync")
+    response_mode: z.literal("sync"),
+    workspace: ChapterWorkspaceSchema.optional()
   })
   .strict();
 export type DirectorMessageCreateRequest = z.infer<typeof DirectorMessageCreateRequestSchema>;
@@ -33,6 +125,7 @@ export const DirectorUserMessageResourceSchema = z
     client_message_id: UuidSchema,
     task_id: UuidSchema,
     reply_to_message_id: z.null(),
+    workspace: ChapterWorkspaceSchema.optional(),
     created_at: IsoDateSchema
   })
   .strict()
@@ -55,6 +148,7 @@ export const DirectorAssistantMessageResourceSchema = z
     client_message_id: z.null(),
     task_id: UuidSchema,
     reply_to_message_id: UuidSchema,
+    proposal: WritingProposalSchema.optional(),
     created_at: IsoDateSchema
   })
   .strict();
@@ -82,6 +176,14 @@ export const DirectorMessageCreateResponseSchema = z
         code: "custom",
         path: ["task_id"],
         message: "顶层 task_id 必须与两条消息一致"
+      });
+    }
+    const workspace = response.user_message.workspace;
+    if (response.assistant_message.proposal && (!workspace || workspace.action === "discuss")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["assistant_message", "proposal"],
+        message: "只有作者本轮委托才能安排写作"
       });
     }
     if (response.assistant_message.reply_to_message_id !== response.user_message.id) {

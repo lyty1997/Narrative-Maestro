@@ -179,7 +179,7 @@ describe("Director 对话页面", () => {
     });
     expect(input).toHaveValue("第一轮");
     expect(screen.getByText("等待确认")).toBeInTheDocument();
-    expect(screen.getByText("Director 正在处理本轮消息…")).toBeInTheDocument();
+    expect(screen.getByText("Director 正在回复…")).toBeInTheDocument();
     expect(screen.getByLabelText("阶段条件")).toHaveTextContent("false/true");
 
     const body = calls[0]?.body;
@@ -192,7 +192,7 @@ describe("Director 对话页面", () => {
     await waitFor(() => expect(input).toHaveValue(""));
     const authoritative = history([response.assistant_message, response.user_message]);
     view.rerender(createElement(Harness, { controller, projection: query(authoritative) }));
-    const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
+    const list = screen.getByRole("list", { name: "对话记录（按时间排序）" });
     expect(
       within(list)
         .getAllByRole("listitem")
@@ -324,7 +324,7 @@ describe("Director 对话页面", () => {
     const retry = await screen.findByRole("button", { name: "按原内容重试" });
     expect(input).toHaveValue("需要重试");
     expect(screen.queryByText("等待确认")).not.toBeInTheDocument();
-    expect(screen.getByText(/director.turn_in_progress/u)).toBeInTheDocument();
+    expect(screen.getByText(/当前对话仍有回复正在生成/u)).toBeInTheDocument();
     expect(screen.getByText(/请求编号/u)).toBeInTheDocument();
     view.rerender(createElement(Harness, { controller, projection: query(), status: "OUTLINE" }));
     expect(screen.getByRole("button", { name: "按原内容重试" })).toBeEnabled();
@@ -350,7 +350,7 @@ describe("Director 对话页面", () => {
     const input = screen.getByRole("textbox", { name: "你的想法" });
     await user.type(input, "不应被覆盖");
     await user.click(screen.getByRole("button", { name: /发送消息/u }));
-    expect(await screen.findByText(/消息证据发生冲突/u)).toBeInTheDocument();
+    expect(await screen.findByText(/这条消息与对话记录不一致/u)).toBeInTheDocument();
     expect(input).toHaveValue("不应被覆盖");
     expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
     const other = pair({
@@ -362,9 +362,9 @@ describe("Director 对话页面", () => {
       createElement(Harness, { controller, projection: query(history([other]), { refetch: refresh }) })
     );
     expect(screen.queryByRole("button", { name: "作为新一轮发送" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "继续对账" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "查看处理结果" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("阶段条件")).toHaveTextContent("false/true");
-    await user.click(screen.getByRole("button", { name: "重新读取历史" }));
+    await user.click(screen.getByRole("button", { name: "刷新对话记录" }));
     expect(refresh).toHaveBeenCalledOnce();
     expect(controller.getSnapshot().turn?.status).toBe("conflict");
     expect(input).toHaveValue("不应被覆盖");
@@ -380,7 +380,7 @@ describe("Director 对话页面", () => {
     });
     const { controller } = fixture();
     render(createElement(Harness, { controller, projection: query(partial), status: "FUTURE_STAGE" }));
-    expect(screen.getByText("关联的提问尚未加载")).toBeInTheDocument();
+    expect(screen.getByText("正在等待原问题显示")).toBeInTheDocument();
     expect(screen.getByText("已送达 · 回复尚未确认")).toBeInTheDocument();
     expect(screen.getByLabelText("阶段条件")).toHaveTextContent("false/true");
     const user = userEvent.setup();
@@ -420,7 +420,7 @@ describe("Director 对话页面", () => {
     await user.type(screen.getByRole("textbox", { name: "你的想法" }), "新一轮");
     expect(screen.getByLabelText("阶段条件")).toHaveTextContent("true/true");
     expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
-    expect(screen.getByText(/最新消息仍可能收到回复/u)).toBeInTheDocument();
+    expect(screen.getByText(/上一条消息仍可能收到回复/u)).toBeInTheDocument();
     expect(calls).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "作为新一轮发送" }));
     await waitFor(() => {
@@ -663,7 +663,7 @@ describe("Director 对话页面", () => {
     );
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "加载更早消息" }));
-    await user.click(screen.getByRole("button", { name: "重新读取历史" }));
+    await user.click(screen.getByRole("button", { name: "刷新对话记录" }));
     expect(older).toHaveBeenCalledOnce();
     expect(refresh).toHaveBeenCalledOnce();
     expect(screen.queryByText("不应显示的内部信息")).not.toBeInTheDocument();
@@ -703,7 +703,7 @@ describe("Director 对话页面", () => {
       })
     );
     fireEvent.change(screen.getByRole("textbox", { name: "你的想法" }), { target: { value: "不应发送" } });
-    expect(screen.getByText("回合状态无法识别，请刷新后重试")).toBeInTheDocument();
+    expect(screen.getByText("无法确认对话进度，请刷新后重试")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
     unknownView.unmount();
     const response = pair(turn.intent.body);
@@ -766,7 +766,7 @@ describe("Director 对话页面", () => {
     const input = screen.getByRole("textbox", { name: "你的想法" });
     fireEvent.change(input, { target: { value: "新想法" } });
     expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
-    expect(screen.getByText(/上一轮仍可能完成/u)).toBeInTheDocument();
+    expect(screen.getByText(/上一个问题可能还会收到回复/u)).toBeInTheDocument();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "作为新一轮发送" }));
       await vi.advanceTimersByTimeAsync(0);
@@ -775,7 +775,7 @@ describe("Director 对话页面", () => {
     expect(controller.getSnapshot().retainedTurns).toHaveLength(1);
     expect(screen.getByLabelText("阶段条件")).toHaveTextContent("false/true");
     view.rerender(createElement(Harness, { controller, projection: query(), status: "OUTLINE" }));
-    const oldRetry = screen.getByRole("button", { name: "继续对账" });
+    const oldRetry = screen.getByRole("button", { name: "查看处理结果" });
     expect(oldRetry).toBeEnabled();
     expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
     await act(async () => {
@@ -804,7 +804,7 @@ describe("Director 对话页面", () => {
         await vi.advanceTimersByTimeAsync(30_000);
       });
       expect(controller.getSnapshot().turn?.status).toBe("outcome_unknown");
-      expect(screen.getByRole("button", { name: "继续对账" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "查看处理结果" })).toBeEnabled();
       expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
       expect(screen.getAllByRole("listitem")).toHaveLength(1);
       expect(EventSourceSpy).not.toHaveBeenCalled();

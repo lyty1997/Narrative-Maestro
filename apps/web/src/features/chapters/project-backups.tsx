@@ -72,5 +72,5 @@ export function ProjectBackups({ projectId }: Readonly<{ projectId: string }>): 
       owner.abort();
     };
   }, [projectId, session]);
-  return failed ? <p role="status">未能完成本机发布备份检查，无法核实的副本已保留。</p> : null;
+  return failed ? <p role="status">这台设备上的正式版备份还没检查完，原有副本已保留。</p> : null;
 }

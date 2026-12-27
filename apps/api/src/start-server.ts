@@ -11,6 +11,7 @@ import { serve } from "@hono/node-server";
 import { databaseErrorDiagnostic } from "@narrative-maestro/core";
 import { ZodError } from "zod";
 
+import type { CliTransport } from "./cli/transport.ts";
 import { createApp } from "./app.ts";
 import type { AppConfig } from "./config/env.ts";
 import { loadAppConfig } from "./config/env.ts";
@@ -32,11 +33,29 @@ function loadConfigOrExit(): AppConfig {
 
 export async function startApiServer(bind?: { port: number; hostname: string }): Promise<void> {
   const config = loadConfigOrExit();
+  if (config.localCliEnabled && bind !== undefined && bind.hostname !== "127.0.0.1") {
+    throw new Error("本机协作只能绑定 127.0.0.1");
+  }
   const container = await buildContainer(config, process.env);
+  let transport: CliTransport | undefined;
+  try {
+    // 只有常规写作机入口能接管系统登记。指定临时监听地址的受管演练只启用自身回环，
+    // 不读取宿主 SSH 设置，也不能让真实设备连入临时作者和样书。
+    if (config.localCliEnabled && bind === undefined) {
+      const { openCliTransport } = await import("./cli/transport.ts");
+      transport = await openCliTransport(container.cliService);
+    }
+  } catch {
+    await container.close();
+    throw new Error("受限连接无法核实，请检查本机准备状态");
+  }
   const app = createApp({
     authService: container.authService,
+    cliService: container.cliService,
+    valkeyClient: container.valkeyClient,
     projectService: container.projectService,
     chapterService: container.chapterService,
+    materialService: container.materialService,
     ruleService: container.ruleService,
     outlineService: container.outlineService,
     directorService: container.directorService,
@@ -72,16 +91,26 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
       process.exit(1);
     }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
     forceExit.unref();
+    // 先停止定时扫描和在途 Director 的唤醒。close 同步取消执行，容器再统一等待任务退出。
+    void container.writingCoordinator.close().catch((err: unknown) => {
+      rootLogger.error(
+        { event: "writing.shutdown_failed", ...errorLogFields(err) },
+        "候选写作协调器关闭失败"
+      );
+    });
+    // HTTP 可能还在排空长连接。立即接管套接字关闭的成败，任一失败仍须关闭数据库。
+    const drained = Promise.allSettled([transport?.close(), container.cliService.closeContextReads()]);
     server.close((httpErr) => {
       // server.close 回调里再关 container：此刻已无新连接进来，停止 timer、等待任务并 drain socket。
-      void container
-        .close()
-        .then(() => {
-          const hadError = httpErr !== undefined;
-          if (hadError) {
+      void drained
+        .then(async (results) => {
+          const cliFailed = results.some((result) => result.status === "rejected");
+          if (cliFailed) rootLogger.error({ event: "cli.transport_shutdown_failed" }, "关闭专用连接失败");
+          if (httpErr !== undefined) {
             console.error("HTTP server 关闭出错：", databaseErrorDiagnostic(httpErr) ?? httpErr);
           }
-          process.exit(hadError ? 1 : exitCode);
+          await container.close();
+          process.exit(httpErr !== undefined || cliFailed ? 1 : exitCode);
         })
         .catch((closeErr: unknown) => {
           console.error("关闭 API 外部资源出错：", databaseErrorDiagnostic(closeErr) ?? closeErr);

@@ -8,7 +8,24 @@ import * as React from "react";
 
 import { LogoutButton } from "../../src/features/auth/components.tsx";
 import { ProjectsHub } from "../../src/features/projects/projects-hub.tsx";
+import { ComputerGuide } from "../../src/features/cli/computer-guide.tsx";
+import { CatalogAssistant } from "../../src/features/cli/catalog-assistant.tsx";
+import { showLocalCli } from "../../src/server/local-cli.ts";
 
 export default function ProjectsPage(): React.ReactElement {
-  return <ProjectsHub accountAction={<LogoutButton />} />;
+  return (
+    <ProjectsHub
+      accountAction={
+        <>
+          {showLocalCli() ? (
+            <>
+              <CatalogAssistant />
+              <ComputerGuide />
+            </>
+          ) : null}
+          <LogoutButton />
+        </>
+      }
+    />
+  );
 }

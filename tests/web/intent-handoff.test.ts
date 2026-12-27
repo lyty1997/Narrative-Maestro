@@ -9,12 +9,16 @@
 import { act, screen, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
-import { chapterRuleScope, readFreshRuleChapter } from "../../apps/web/src/features/rules/use-rule-list.ts";
+import { invalidateChapterPlans, removeRevokedChapter } from "../../apps/web/src/api/query-cache.ts";
+import {
+  readFreshChapterPlan,
+  readCurrentChapterPlan
+} from "../../apps/web/src/features/rules/chapter-plan.ts";
 import { delayedRead } from "../helpers/browser-chapter-locks.ts";
-import { pageReply, mountChapterWorkspace } from "../helpers/chapter-workspace.ts";
+import { mountChapterWorkspace } from "../helpers/chapter-workspace.ts";
 import { editorAuth, setupEditorRoute, click, button, entry } from "../helpers/editor-session.ts";
-import { PROJECT, VOLUME, TASK } from "../helpers/writer-fixture.ts";
-import { writerFailure, writerJson } from "../helpers/writer-stream.ts";
+import { PROJECT, CHAPTER, TASK } from "../helpers/writer-fixture.ts";
+import { planReply, writerFailure, writerJson } from "../helpers/writer-stream.ts";
 import {
   intentFixture,
   localText,
@@ -31,6 +35,48 @@ import {
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
 setupEditorRoute();
 
+it("确认关联使两端的在途和已读安排失效。旧响应、手填缓存均不能恢复写权", async () => {
+  const t = intentFixture();
+  const app = await t.start();
+  const { client } = app;
+  const current = t.f.snapshot().chapter;
+  const key = qk.chapterRule(PROJECT, CHAPTER);
+  const second = qk.chapterRule(PROJECT, TASK);
+  const elsewhere = qk.chapterRule(TASK, CHAPTER);
+  const list = qk.rules(PROJECT);
+  const first = readCurrentChapterPlan(client, current);
+  expect(first?.match).toBe("position");
+  for (const k of [second, elsewhere, list]) client.setQueryData(k, {});
+  const late = delayedRead<Response>();
+  const request = vi.fn(() => late.promise);
+  t.rules.mockImplementationOnce(request).mockImplementation(() => planReply(null));
+  const prior = client.refetchQueries({ queryKey: key, exact: true });
+  await waitFor(() => {
+    expect(request).toHaveBeenCalledOnce();
+  });
+  await act(async () => {
+    await invalidateChapterPlans(client, PROJECT);
+    late.resolve(planReply(t.f.rule));
+    await prior;
+  });
+  await waitFor(() => {
+    expect(readCurrentChapterPlan(client, current)?.match).toBeNull();
+  });
+  expect(client.getQueryState(second)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(elsewhere)?.isInvalidated).toBe(false);
+  expect(client.getQueryState(list)?.isInvalidated).toBe(false);
+  act(() => {
+    client.setQueryData(key, first);
+  });
+  expect(readCurrentChapterPlan(client, current)).toBeUndefined();
+  expect(summary()).toHaveValue(localText);
+  expect(button(saveIntent)).toBeDisabled();
+  expect(t.patches).toHaveLength(0);
+  removeRevokedChapter(client, CHAPTER);
+  expect(client.getQueryData(key)).toBeUndefined();
+  expect(client.getQueryData(second)).toBeDefined();
+});
+
 describe.each([true, false])("#188 接手后的首次权威读取 strict=%s", (strict) => {
   it.each(["有缓存", "首次读取"] as const)(
     "%s 时不能把接手前已发出的 GET 当作此次编辑的规则",
@@ -38,8 +84,8 @@ describe.each([true, false])("#188 接手后的首次权威读取 strict=%s", (s
       const t = intentFixture();
       const app = await mountChapterWorkspace(t.serve, strict);
       await screen.findByRole("button", { name: entry });
-      const scope = chapterRuleScope(t.f.snapshot().chapter);
-      const read = () => readFreshRuleChapter(app.client, scope, new AbortController().signal);
+      const scope = t.f.snapshot().chapter;
+      const read = () => readFreshChapterPlan(app.client, scope, new AbortController().signal);
       if (state === "有缓存") await read();
       const delayed = delayedRead<Response>();
       const old = ruleWith("交接前仍未返回的内容。", 7);
@@ -56,7 +102,7 @@ describe.each([true, false])("#188 接手后的首次权威读取 strict=%s", (s
         await click(title);
       } finally {
         await act(async () => {
-          delayed.resolve(pageReply([old]));
+          delayed.resolve(planReply(old));
           await prior;
         });
       }
@@ -100,7 +146,7 @@ describe.each(["首次", "令牌刷新"] as const)("#188 %s 准备请求时旧�
         if (why === "规则更新") {
           t.f.rule = ruleWith(alternate);
           await app.client.invalidateQueries({
-            queryKey: qk.rules(PROJECT, { volume_id: VOLUME, chapter_number: 4 })
+            queryKey: qk.chapterRule(PROJECT, CHAPTER)
           });
         }
       });

@@ -26,7 +26,6 @@ import {
   type ChapterConflictCurrentMapper
 } from "./chapter-conflict.ts";
 import {
-  buildChapterFilePath,
   buildCommitAuthor,
   type ChapterPublishResult,
   chapterTransitionAllowed,
@@ -146,7 +145,7 @@ export async function publishChapter(
           projectId: chapter.projectId,
           gitRepoPath: project.gitRepoPath, // 权威取 projects.git_repo_path（不硬编码 repos/{id} 约定）
           content: chapter.draftContentTemp, // 回调内已判非空 → 收窄为 string 带出
-          chapterNumber: chapter.chapterNumber,
+          filePath: chapter.filePath,
           reviewBasis
         };
       });
@@ -159,7 +158,7 @@ export async function publishChapter(
         throw new ContentSafetyDomainError("commit", safetyResult);
       }
       // ③ content_hash；④⑤ commitFile + change_size（commitAndMeasureChange 内部读 HEAD 带出 previousContentLength）。
-      const filePath = buildChapterFilePath(read.chapterNumber);
+      const filePath = read.filePath;
       const contentHash = sha256Hex(read.content);
       const measure = await commitAndMeasureChange(deps.gitContentStore, {
         chapter: read.chapter,

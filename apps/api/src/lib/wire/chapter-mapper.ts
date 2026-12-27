@@ -17,13 +17,18 @@ import {
   ChapterSummarySchema,
   ChapterVersionContentResourceSchema,
   ChapterVersionResourceSchema,
+  ChapterWorkbenchSchema,
+  unresolvedReviewChecks,
   DraftConflictCurrentSchema,
   DraftDiscardResponseSchema,
+  DraftAdoptionReceiptSchema,
+  type DraftAdoptionReceipt,
   DraftPatchResponseSchema,
   DraftResourceSchema,
   GitRefConflictCurrentSchema
 } from "@narrative-maestro/shared";
 import type {
+  ChapterWorkbenchResource,
   AutoReviewSummary,
   ChapterDiffResource,
   ChapterResource,
@@ -37,6 +42,7 @@ import type {
 
 import type {
   ChapterConflictErrorCode,
+  ChapterWorkbench,
   ChapterDetail,
   ChapterDraft,
   ChapterPublishResult,
@@ -46,6 +52,7 @@ import type {
   ChapterVersionListItem,
   ChapterVersionRecord,
   DraftDiscardResult,
+  AdoptionReceipt,
   DraftSaveResult
 } from "@narrative-maestro/core";
 
@@ -121,12 +128,66 @@ export function draftToResource(draft: ChapterDraft): DraftResource {
   });
 }
 
+export function chapterWorkbenchToResource(current: Readonly<ChapterWorkbench>): ChapterWorkbenchResource {
+  const { chapter, approval, review, report, lastAdoption: last } = current;
+  return ChapterWorkbenchSchema.parse({
+    project_id: chapter.projectId,
+    chapter_id: chapter.id,
+    chapter_revision: chapter.revision,
+    catalog_revision: current.catalogRevision,
+    story_order_revision: current.storyOrderRevision,
+    git_ref: chapter.gitRef,
+    current_version_id: chapter.currentVersionId,
+    draft: draftToResource(chapter),
+    ...(current.draftEditable !== undefined && { draft_editable: current.draftEditable }),
+    ...(last === undefined
+      ? {}
+      : {
+          last_adoption: last && {
+            adoption_id: last.id,
+            ...(last.writingId !== undefined
+              ? { writing_id: last.writingId }
+              : { cli_contribution_id: last.cliContributionId }),
+            before_version_id: last.beforeVersionId,
+            chapter_revision: last.chapterRevision,
+            draft_revision: last.resultRevision
+          }
+        }),
+    approval: approval
+      ? {
+          id: approval.id,
+          mode: approval.mode,
+          version_id: approval.versionId,
+          review_report_id: approval.reviewReportId,
+          decided_at: approval.createdAt.toISOString()
+        }
+      : null,
+    pending_reason: current.pendingReason,
+    review: review
+      ? {
+          version_id: review.status === "legacy_unresolved" ? null : chapter.currentVersionId,
+          progress: review
+        }
+      : null,
+    report: report ? reviewReportRecordToSummary(report) : null,
+    unresolved: unresolvedReviewChecks(review)
+  });
+}
+
 export function draftDiscardToResponse(result: DraftDiscardResult): DraftDiscardResponse {
   return DraftDiscardResponseSchema.parse({
     chapter_id: result.chapterId,
     draft_revision: result.draftRevision,
     discarded: result.discarded,
     has_unpublished_draft: false
+  });
+}
+
+export function adoptionToReceipt(result: AdoptionReceipt): DraftAdoptionReceipt {
+  return DraftAdoptionReceiptSchema.parse({
+    adoption_id: result.adoptionId,
+    before_version_id: result.beforeVersionId,
+    draft: draftSaveResultToResource(result.draft)
   });
 }
 

@@ -676,11 +676,13 @@ M1 规则：
   “相同即复用”短路**之前**校验当前章节文件的 `lastCommitSha`（首发为 null）仍等于 expected base，并把读后到
   PUT 间的 blob 竞争翻译为 `chapter.git_ref_conflict`；不得因提交瞬间重新读到了新 blob 就覆盖。崩溃恢复不再次
   调此写端口，而走下述 trailer 读证据路径。
-- Writer 在 terminal usage 已提交、commit 级内容安全通过并再次确认租约所有权后，须先用独立 PG 短事务追加
+- Writer 在 terminal usage 已提交、commit 级内容安全通过并再次确认租约所有权后，须先用独立 PG 短事务按目录共享锁、原章写锁顺序核实
+  [原章和安排的归属](../api/m1-api-contract.md)。已冲突的本次尝试在写检查点前停止。通过后在该事务中追加
   `writer.output_prepared { task_id, chapter_id, base_git_ref, content_hash, final_call_id, usage_event_ids[], total_chunks }`，随后在真正
   调 Git 写端口前同时重检任务取消信号与 Valkey 当前 owner。Git 返回后、最终 PG 事务前再次执行相同复核；失去执行权
   时保留 Git 恢复证据并落 `failed_retryable`，不得推进 Chapter。该事件是不含正文的外部副作用前检查点，不是业务成功事件，也不允许推进 Chapter
   或幂等状态；这是 §7.2“业务写 + 成功事件 + markSucceeded 同事务”之外的显式 intent-checkpoint 事务。
+  最终事务按相同顺序核实归属，等锁结束和交回成功结果前再次检查本地失权信号。不得在事务内等待 Git 或 Valkey。
 - `processing`：同 key + 同 hash retry 固定返回 `request.idempotency_in_progress`；只有不同 key 的新操作争用同章活租约时才返回 final `chapter.streaming_locked`。`failed_retryable` 的同 key reclaim 若在旧 attempt 失败已公开、租约清理尚未完成的窗口撞锁，必须继续落 retryable，不得把同一行改写为 `failed_final` 423。
 - `succeeded`：`response_status=200`，幂等快照保存 `response_mode='writer_sse_terminal'` 及
   `task_id / chapter_id / git_ref / chapter_revision / event_id / usage_event_ids`。replay 返回短 SSE，只发送
@@ -804,7 +806,20 @@ type OperationType =
   | "project.stage.advance"
   | "outline.create"
   | "outline.delete"
-  | "rule.create";
+  | "rule.create"
+  | "cli.grant.create"
+  | "cli.grant.revoke"
+  | "cli.contribution.create"
+  | "cli.catalog.authorize"
+  | "cli.catalog.revoke"
+  | "cli.director.chat"
+  | "cli.director.reply"
+  | "material.confirm"
+  | "material.version.create"
+  | "chapter.draft.adopt"
+  | "cli.grant.activity"
+  | "cli.grant.renew"
+  | "cli.grant.end";
 
 interface CommandContext {
   operationType: OperationType; // 业务操作标识；唯一约束与 request_hash 的权威来源
@@ -819,7 +834,7 @@ Project PATCH/DELETE 不属于 `OperationType`，直接走 tenant transaction；
 
 `OperationType` 的**唯一物理 ABI owner** 是 `packages/shared/src/idempotency.ts`：`OPERATION_TYPES` 是精确常量元组，
 `OperationTypeSchema` 与 TypeScript `OperationType` 只能从它派生，并继续由 `@narrative-maestro/shared` 根出口导出。该文件必须精确
-等于上方 13 项，不允许保留 `project.update / project.delete / chapter.draft.save / outline.update` 等无持久 key 的“兼容成员”。
+等于上方清单，不允许保留 `project.update / project.delete / chapter.draft.save / outline.update` 等无持久 key 的“兼容成员”。
 数据库列刻意保持 `text + 长度/文法 CHECK`：PG 只拒绝结构非法值，当前应用可执行的语义闭集由 shared ABI 拒绝；二者不是两份
 重复枚举，也不为每次新增 operation 改成 PG enum migration。
 
@@ -827,6 +842,30 @@ M1.C 由独立 shared ABI 叶子一次性收口该文件、根 export、exact-se
 顺手增删枚举。#194 独占 Outline DTO 与 `outline.has_children` 等 Outline 专属 ABI，#202 独占 DraftResource / Discard DTO，
 #181 独占 AuthorIntent / ReviewBasis。未来若新增持久幂等操作，必须先建立或明确指定 shared ABI owner 并让业务纵切 blocked-by，
 禁止恢复“先触碰者负责”。
+
+本机协作 #348 的共享操作清单独立维护[已确认的本机协作写入](../api/m1-api-contract.md)。
+其中单书授权与撤回已在 #411 使用。#413 提交、#512 书目授权及撤回、#513 对话提问及交回应在本清单验证通过后接入。
+读取材料、书目检索、回执查询和历史回看没有写入键。网页和 CLI 发起同一种对话操作时沿用同一操作名。
+网页可为作者提问生成键。交回成果与回答的操作键仅由前台 CLI 提供。每次写入和重放仍须验证当前授权。
+
+**#348 受限写入。** #527 独立登记下表三种操作并维护数据库映射、摘要、入口白名单与浏览器可用子集。业务接入见[接口 §10.7](../api/m1-api-contract.md#作者活动与自动收回)。[配对与交接](../api/m1-api-contract.md#单书交接和委托绑定)沿用既有授权操作，增加显式传入的 session_id、expected_grant_id 到摘要，缺省的旧请求不变。
+
+| 已登记操作 | 唯一入口和键 | 摘要中的服务端身份与输入 |
+|---|---|---|
+| `cli.grant.activity` | 原登录网页，前缀加冒号和 UUIDv7 | 原登录摘要、scope、grant_id、单书 project_id。跨登录或改范围同键不同参 |
+| `cli.grant.renew` | 仅设备通道本人确认，后缀为 operation_id | 设备、入口、委托、授权、challenge_id 和签名摘要。不可从网页或助手命令生成 |
+| `cli.grant.end` | 仅当前委托退出，后缀为 operation_id | 设备、入口、委托和授权。服务端关闭成功后同一证明只允许短时核对原结束结果 |
+
+以上操作作用域均含原租户和作者，沿用 UUIDv7 及既有重放、冲突、失败规则。申请、设备导入和挑战分别按 session_id、申请 ID 和挑战操作号防重，不能用新键刷新旧请求。设备管理归本机管理员，不冒用网页作者。严禁将密钥、签名或正文写入幂等快照和诊断。
+
+1. #542 交接事务先锁作品，再锁涉及的设备、委托、单书授权和原登录。同类多行按 ID 排序。读取先定位归属，持锁后重新查验。书目省去作品锁。所有入口遵守同一相对顺序，不持锁等待 SSH、文件读取或人机确认。[行锁](https://www.postgresql.org/docs/current/explicit-locking.html)覆盖同书首次授权时尚无旧行的情况。旧授权已失效按无有效授权比较。
+2. 交接比较预期授权和实际有效行，复核原件和新申请。撤旧、归档失效行、绑定新申请、写新授权和成功回执同一事务提交。回滚时不消费新码、不改变旧权。丢响应只按原键查结果。A→B 后重放 A 的签发、迟到答复或网页活动绝不能替换或延长 B。旧助手的已收贡献和问答仍归原记录。
+3. #528、#543 在授权行锁内以数据库当前时刻 t 复核设备、原登录、范围、有效期和（如有）一次性挑战。仅当 t 严格早于原截止点且新期限更晚，才将最后活动设为 t，截止设为 min(t + 60 分钟, 原登录截止)。不得先更新再判断过期。计时、挑战消费和回执同一事务。先查历史成功记录避免二次消费，返回外部结果前仍须复核授权。
+4. #532 先独占设备行提交禁用，授权裁决都检查该行。清理按同序另起事务，避免先锁设备再反锁作品。已提交的结果可由本人核对，禁用后不接受新访问。材料外部读取后、写入落库前及回执交付前均复核。前台断开释放进程，独立命令退出不自动执行结束操作。
+
+#519 独立登记[作者操作 §10.3](../api/m1-api-contract.md)中的确认关联、主动留稿和采纳。#427、#432、#452 依次使用
+`material.confirm`、`material.version.create` 和 `chapter.draft.adopt`。外部候选与站内候选共用作者采纳命令，
+外部助手没有采纳权限。材料列表、原文预览和普通暂存均不领持久操作键。
 
 `chapter.review` 的 M1 例外：key 固定 `chapter.review:<review.auto_requested.event_id>`，不是浏览器新建的用户操作 ID；受控 HTTP
 wake 也必须携同一 key/request ID。该例外只改变身份来源，不改变 `(tenant,user,operation,key)` 唯一作用域、request hash、
@@ -876,6 +915,7 @@ processing/retryable/final/replay 语义。
 - 历史 `rule.create` 的 record 解析器曾丢弃 `writing_constraints / hook_design` 的顶层 `__proto__`。按迁移先于应用的升级顺序，已在本库 `0011_outlines` 记账前结算的成功或最终失败可以按旧表示重放原快照。其余记录保留完整 hash 比较；嵌套键、其他字段和未结算写入不使用该兼容路径。
 - `createRule` 使用 `operationType="rule.create"`、201 成功语义和 Rule wire snapshot；先校验 active Project，再按与 Chapter 相同规则解析真实 Volume。`insertRule` 的 `(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL` 唯一冲突翻译为 final `rule.chapter_conflict`；Rule 与 `rules.created`、幂等成功快照同事务。
 - `listRules` 先验证 active Project，再调用 cursor Repository；GET 不产事件。
+- 章节按稳定 ID 查询本章安排，先查确认关系，只有两端未关联才匹配原位置。读取、确认、重放和取材均排除已删除卷。章节侧栏 PATCH 携带 `chapterId` 时先取作品目录共享锁，核实活动原章和安排身份，与确认关系的目录写锁串行。安排本身仍由 revision 比较并更新。
 - `patchRule` 直接走 `withTenantTransaction`，不经过幂等 UoW。读取 active Rule 后，Project 与 active Volume
   两次独立父资源读取可并发发起；Project 不存在/已软删，或 Volume 不存在（含软删）时统一返回
   `rule.not_found`。`rules_volume_owner_fk (tenant_id, project_id, volume_id)` 已在结构上保证 Rule 与 Volume
@@ -911,6 +951,7 @@ create/delete 与 update 共享 RLS、active owning Project 和复合 parent FK 
   expected draft revision 顺序校验；无草稿且 revision 匹配返回 `{discarded:false}` no-op，真实草稿则调用
   `discardDraftIfCurrent` 并在同一事务追加一条 `chapter.draft_discarded`。事件或成功快照失败必须回滚清理。
 - 客户端不提交 `draftSessionId`；事件从锁内 current 取原 session。discard 不扫内容安全、不改主 revision/status/git ref。
+- 撤销采纳恢复无工作稿时，命令额外携带 `expectedRevision` 与可空的 `expectedBaseGitRef`，在同一章锁内按保存顺序复核，成功才清稿。普通丢弃不受此附加条件影响。
 
 ### 8.3 ChapterService.publish
 

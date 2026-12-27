@@ -53,7 +53,10 @@ import {
 } from "../../apps/api/src/lib/wire/outline-mapper.ts";
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 import * as schema from "../../packages/core/src/db/schema.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 
@@ -91,6 +94,7 @@ async function seedProject(): Promise<Fixture> {
   const projectId = createUuidV7();
   await client.system`insert into users (id, email) values (${userId}, ${`${userId}@outline-read.test`})`;
   await client.system`insert into tenants (id, name, owner_user_id) values (${tenantId}, ${tenantId}, ${userId})`;
+  await client.system`insert into tenant_members (tenant_id, user_id) values (${tenantId}, ${userId})`;
   await client.system`
     insert into projects (id, tenant_id, title, template_id, git_repo_path)
     values (${projectId}, ${tenantId}, ${projectId}, 'xuanhuan', ${`repos/${projectId}`})
@@ -140,6 +144,7 @@ function makeApp(ctx: TenantContext, override?: OutlineService) {
     endSession: () => Promise.resolve()
   };
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     outlineService:
       override ??
@@ -160,6 +165,7 @@ function makeApp(ctx: TenantContext, override?: OutlineService) {
     ruleService: { createRule: reject, listRules: reject, patchRule: reject },
     chapterService: createUnexpectedChapterService(),
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

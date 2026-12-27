@@ -712,7 +712,7 @@ describe("Chapter create form", () => {
     );
     try {
       const error = await screen.findByRole("alert");
-      expect(error).toHaveTextContent("项目不存在或已不可访问。");
+      expect(error).toHaveTextContent("这本书已不存在，或你暂时无法查看。");
       expect(error).toHaveTextContent("018f0000…0a08");
       expect(error).toHaveTextContent("018f0000…0a07");
       expect(screen.queryByRole("form")).not.toBeInTheDocument();
@@ -739,7 +739,7 @@ describe("Chapter create form", () => {
       expect(screen.getByRole("alert")).toHaveTextContent("章节号必须是 1 至 100000 的整数。");
       expect(screen.getByRole("button", { name: "创建章节" })).toBeDisabled();
       fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
-      await screen.findByLabelText("暂不选择规则");
+      await screen.findByLabelText("暂不选安排");
       fireEvent.change(screen.getByLabelText("章节标题"), { target: { value: " " } });
       expect(screen.getByRole("alert")).toHaveTextContent("请填写 1 至 120 字的章节标题。");
       fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
@@ -765,9 +765,11 @@ describe("Chapter create form", () => {
       fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
       fireEvent.change(screen.getByLabelText("章节标题"), { target: { value: "章节标题" } });
       fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
-      await screen.findByRole("button", { name: "继续确认" });
+      await screen.findByRole("button", { name: "查看创建结果" });
       expect(screen.queryByText(/发生未预期错误/)).not.toBeInTheDocument();
-      expect(screen.getByText("尚未确认创建结果；继续确认将复用原请求。")).toBeInTheDocument();
+      expect(
+        screen.getByText("可能已经创建成功。点“查看创建结果”即可确认，填写的内容会保留。")
+      ).toBeInTheDocument();
     } finally {
       view.unmount();
     }
@@ -796,15 +798,187 @@ describe("Chapter create form", () => {
     try {
       fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
       fireEvent.change(screen.getByLabelText("章节标题"), { target: { value: "章节标题" } });
-      expect(screen.getByLabelText("暂不选择规则")).toBeChecked();
+      expect(screen.getByLabelText("暂不选安排")).toBeChecked();
       fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
       await waitFor(() => {
         expect(controller.getSnapshot().kind).toBe("succeeded");
       });
       expect(writes).toEqual([{ chapter_number: 2, title: "章节标题", volume_id: null, rule_id: null }]);
-      expect(screen.getByText("章节已创建；生成前请先补充规则和细纲。")).toBeInTheDocument();
+      expect(screen.getByText("章节已创建。可以直接开始写作。")).toBeInTheDocument();
     } finally {
       rules.resolve(envelope([], 200, { cursor: null, next_cursor: null, limit: 20, has_more: false }));
+      view.unmount();
+    }
+  });
+
+  it.each(["原已关联", "选后才关联"])(
+    "同号安排%s且关联藏在次页，核实后禁选并允许不选安排创建",
+    async (when) => {
+      const page = { cursor: null, next_cursor: null, limit: 100, has_more: false };
+      const first = deferred<Response>();
+      const common = {
+        id: TRACE,
+        kind: "chapter_plan",
+        material_id: RULE,
+        revision: 1,
+        catalog_revision: 1,
+        source: "author",
+        created_at: "2026-08-01T00:00:00.000Z",
+        restorable: true
+      };
+      const link = { ...common, id: REQUEST, operation: "link", chapter_id: OTHER, chapter_revision: 1 };
+      let retry = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string) => {
+          if (input.includes("/rules?")) return envelope([rule()], 200, { ...page, limit: 20 });
+          if (input.endsWith("/versions?limit=100")) {
+            if (!retry) return first.promise;
+            return envelope(
+              [
+                {
+                  ...common,
+                  operation: "day_end",
+                  chapter_id: null,
+                  chapter_revision: null,
+                  name: null,
+                  snapshot_id: OTHER
+                }
+              ],
+              200,
+              { ...page, has_more: true, next_cursor: "next" }
+            );
+          }
+          if (input.endsWith("&cursor=next")) return envelope([link], 200, { ...page, cursor: "next" });
+          throw new Error("未预期请求");
+        })
+      );
+      const client = appClient();
+      const execute = vi.fn<NonNullable<ChapterCreateDependencies["execute"]>>().mockResolvedValue(chapter());
+      if (when === "选后才关联") execute.mockRejectedValueOnce(failure("rule.not_found", 404));
+      const controller = owner(client, {
+        execute,
+        refreshChapters: () => Promise.resolve(),
+        createKey: () => (execute.mock.calls.length === 0 ? KEY : KEY2)
+      });
+      const view = render(
+        createElement(QueryClientProvider, { client }, createElement(ChapterCreateFormView, { controller }))
+      );
+      try {
+        fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
+        fireEvent.change(screen.getByLabelText("章节标题"), { target: { value: "章节标题" } });
+        const choice = await screen.findByLabelText(/使用这份安排/u);
+        expect(choice).toBeDisabled();
+        if (when === "选后才关联") {
+          first.resolve(envelope([], 200, page));
+          await waitFor(() => {
+            expect(choice).toBeEnabled();
+          });
+          fireEvent.click(choice);
+          retry = true;
+          fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
+        } else {
+          first.resolve(envelope([{ ...link, material_id: OTHER }], 200, page));
+          const button = await screen.findByText("重新核对归属");
+          retry = true;
+          fireEvent.click(button);
+        }
+        await screen.findByText("已关联其他章节，不能用于新章。");
+        await waitFor(() => {
+          expect(controller.getSnapshot().kind).toBe("editing");
+        });
+        expect(screen.getByLabelText(/使用这份安排/u)).toBeDisabled();
+        if (when === "原已关联")
+          act(() => {
+            controller.selectRule(RULE);
+          });
+        else expect(controller.getSnapshot().form.rule_id).toBe(RULE);
+        fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
+        expect(execute).toHaveBeenCalledTimes(when === "选后才关联" ? 1 : 0);
+        fireEvent.click(screen.getByLabelText("暂不选安排"));
+        fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
+        await waitFor(() => {
+          expect(controller.getSnapshot().kind).toBe("succeeded");
+        });
+        expect(execute.mock.calls.at(-1)?.[1]).toMatchObject({ rule_id: null, volume_id: null });
+      } finally {
+        view.unmount();
+      }
+    }
+  );
+
+  it("跨卷同号细纲相同时先区分卷名，分卷暂不可用时仍可不选安排", async () => {
+    const secondRule = "018f0000-0000-7000-8000-000000000a11";
+    const choices = [rule(), { ...rule(VOLUME2), id: secondRule }];
+    const writes: unknown[] = [];
+    const catalog = vi
+      .fn<() => Promise<Response>>()
+      .mockResolvedValueOnce(envelope({ volumes: [] }))
+      .mockResolvedValueOnce(
+        envelope({
+          catalog_revision: 1,
+          story_order_revision: 1,
+          numbering: "per_volume",
+          chapters: [],
+          volumes: [
+            { volume_id: VOLUME, volume_number: 1, title: "春山" },
+            { volume_id: VOLUME2, volume_number: 2, title: "归途" }
+          ]
+        })
+      );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit): Promise<Response> => {
+        if (input === "/api/auth/csrf") return Promise.resolve(envelope({ csrf_token: "csrf-test" }));
+        if (input.includes("/rules?"))
+          return Promise.resolve(
+            envelope(choices, 200, {
+              cursor: null,
+              next_cursor: null,
+              limit: 20,
+              has_more: false
+            })
+          );
+        if (input.endsWith("/catalog?include_volumes=true")) return catalog();
+        if (input.includes("/versions?limit=100"))
+          return Promise.resolve(
+            envelope([], 200, { cursor: null, next_cursor: null, limit: 100, has_more: false })
+          );
+        if (input.endsWith("/chapters")) {
+          writes.push(jsonBody(init));
+          return Promise.resolve(envelope(chapter(VOLUME2, PROJECT, "山路"), 201));
+        }
+        throw new Error("未预期请求");
+      })
+    );
+    const client = appClient();
+    const controller = owner(client, { refreshChapters: () => Promise.resolve() });
+    const view = render(
+      createElement(QueryClientProvider, { client }, createElement(ChapterCreateFormView, { controller }))
+    );
+    try {
+      fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
+      fireEvent.change(screen.getByLabelText("章节标题"), { target: { value: "山路" } });
+      const retry = await screen.findByRole("button", { name: "重新加载分卷" });
+      expect(screen.getByLabelText("暂不选安排")).toBeChecked();
+      expect(screen.getByRole("button", { name: "创建章节" })).toBeEnabled();
+      for (const choice of screen.getAllByRole("radio", { name: /使用这份安排/u }))
+        expect(choice).toBeDisabled();
+      fireEvent.click(retry);
+      const second = await screen.findByLabelText(/第2卷「归途」/u);
+      await waitFor(() => expect(second).toBeEnabled());
+      expect(screen.getByLabelText(/第1卷「春山」/u)).not.toBeChecked();
+      expect(view.container).not.toHaveTextContent(VOLUME2);
+      fireEvent.click(second);
+      fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
+      await waitFor(() => {
+        expect(writes).toHaveLength(1);
+      });
+      expect(writes[0]).toMatchObject({ chapter_number: 2, volume_id: VOLUME2, rule_id: secondRule });
+      await waitFor(() => {
+        expect(controller.getSnapshot().kind).toBe("succeeded");
+      });
+    } finally {
       view.unmount();
     }
   });
@@ -815,6 +989,10 @@ describe("Chapter create form", () => {
       "fetch",
       vi.fn((input: string, init?: RequestInit) => {
         if (input === "/api/auth/csrf") return Promise.resolve(envelope({ csrf_token: "csrf-test" }));
+        if (input.includes("/versions?limit=100"))
+          return Promise.resolve(
+            envelope([], 200, { cursor: null, next_cursor: null, limit: 100, has_more: false })
+          );
         if (input.includes("/rules?"))
           return Promise.resolve(
             envelope([rule(VOLUME2)], 200, { cursor: null, next_cursor: null, limit: 20, has_more: false })
@@ -835,7 +1013,7 @@ describe("Chapter create form", () => {
     try {
       fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
       fireEvent.change(screen.getByLabelText("章节标题"), { target: { value: "章节标题" } });
-      const choice = await screen.findByLabelText("使用本章规则");
+      const choice = await screen.findByLabelText("使用这份安排");
       await waitFor(() => {
         expect(choice).toBeEnabled();
       });

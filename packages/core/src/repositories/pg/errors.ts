@@ -46,6 +46,15 @@ function readPgError(err: unknown): postgres.PostgresError | null {
   return null;
 }
 
+export function isCheckViolation(err: unknown, name: string): boolean {
+  const pg = readPgError(err);
+  return pg?.code === "23514" && pg.constraint_name === name;
+}
+
+export function isInsufficientPrivilege(err: unknown): boolean {
+  return readPgError(err)?.code === "42501";
+}
+
 /** 驱动会把绑定值写进 message 和 stack，日志只能使用白名单动词及 SQLSTATE。 */
 export function databaseErrorDiagnostic(error: unknown): { db_operation: string; sqlstate?: string } | null {
   const seen = new Set<Error>();

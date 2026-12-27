@@ -16,6 +16,7 @@
 import { Hono } from "hono";
 
 import type {
+  MaterialService,
   GenerateChapterCommand,
   PublishChapterCommand,
   CreateChapterReviewDecisionCommand,
@@ -28,10 +29,12 @@ import type {
 } from "@narrative-maestro/core";
 import {
   ChapterDetailQuerySchema,
+  ChapterPlanSchema,
   ChapterGenerateRequestSchema,
   ChapterPublishWireSchema,
   ChapterRevertWireSchema,
   DraftDiscardRequestSchema,
+  DraftAdoptionRequestSchema,
   DraftPatchRequestSchema,
   GitRefSchema,
   ReviewCreateRequestSchema,
@@ -43,19 +46,22 @@ import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
 import { createWriterSseChannel } from "../lib/writer-sse-channel.ts";
-import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
+import { includeField, parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import {
   chapterPublishResultToVersionResource,
   chapterDetailToResource,
+  chapterWorkbenchToResource,
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
+  adoptionToReceipt,
   draftDiscardToResponse,
   draftSaveResultToResource,
   draftToResource
 } from "../lib/wire/chapter-mapper.ts";
 import { WriterSseMapper, encodeWriterSseChunk } from "../lib/wire/llm-stream-mapper.ts";
 import { reviewReportRecordToSummary } from "../lib/wire/reviewer-mapper.ts";
+import { ruleRecordToResource } from "../lib/wire/rule-mapper.ts";
 import type { BusinessRouteDeps } from "./projects.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -65,6 +71,7 @@ const VERSIONS_MAX_LIMIT = 50;
 const HTTP_QVALUE_RE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 
 interface ChapterRouteDeps extends BusinessRouteDeps {
+  readonly materialService: MaterialService;
   readonly writerGenerationService: WriterGenerationService;
   readonly reviewerService: ReviewerService;
 }
@@ -103,7 +110,7 @@ function requireGitRef(value: string | undefined, field: string): string {
   return parsed.data;
 }
 
-export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppEnv> {
+export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>, cliEnabled = false): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
 
   // GET /api/v1/chapters/{chapterId}：单个章节（不存在 / 软删 / 跨租户 → chapter.not_found）。
@@ -126,6 +133,63 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     }
     const detail = await deps.chapterService.getChapterDetail(ctx, chapterId);
     return ok(c, chapterDetailToResource(detail));
+  });
+
+  routes.get("/:chapterId/plan", async (c) => {
+    const id = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const { projectId, chapterId, rule } = await deps.chapterService.getChapterPlan(
+      c.get("tenantContext"),
+      id
+    );
+    return ok(
+      c,
+      ChapterPlanSchema.parse({
+        project_id: projectId,
+        chapter_id: chapterId,
+        match: rule ? (rule.confirmedChapterId ? "confirmed" : "position") : null,
+        rule: rule ? ruleRecordToResource(rule) : null
+      })
+    );
+  });
+
+  routes.get("/:chapterId/workbench", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const current = await deps.chapterService.getWorkbench(
+      c.get("tenantContext"),
+      chapterId,
+      includeField(c, "include_adoptions"),
+      includeField(c, "include_draft_eligibility")
+    );
+    return ok(c, chapterWorkbenchToResource(current));
+  });
+
+  routes.post("/:chapterId/draft/adoptions", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id").toLowerCase();
+    const body = await parseJsonBody(c, DraftAdoptionRequestSchema, { strictUtf8: true });
+    if (!cliEnabled && "cli_contribution_id" in body) throw new AppError("cli.resource_not_found");
+    const result = await deps.materialService.adoptDraft(
+      c.get("tenantContext"),
+      c.get("requestContext"),
+      {
+        chapterId,
+        ...("writing_id" in body
+          ? { writingId: body.writing_id.toLowerCase() }
+          : { cliContributionId: body.cli_contribution_id.toLowerCase() }),
+        expectedRevision: body.chapter_revision,
+        expectedDraftRevision: body.draft_revision,
+        expectedBaseGitRef: body.base_git_ref,
+        draftSessionId: body.draft_session_id.toLowerCase(),
+        baseSha256: body.base_sha256,
+        source: body.source,
+        target: body.target,
+        action: body.action,
+        compared: body.compared === true
+      },
+      requireCommandContext(c, "chapter.draft.adopt")
+    );
+    return result.replayed
+      ? replayResponse(c, result.responseBody, result.responseStatus)
+      : ok(c, adoptionToReceipt(result.result), 201);
   });
 
   // 专用恢复入口会返回未发布全文，禁止 HTTP 缓存跨会话重用。
@@ -160,7 +224,13 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
   routes.post("/:chapterId/draft/discard", async (c) => {
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const body = await parseJsonBody(c, DraftDiscardRequestSchema);
-    const command: DiscardDraftCommand = { chapterId, expectedDraftRevision: body.draft_revision };
+    const command: DiscardDraftCommand = {
+      chapterId,
+      expectedDraftRevision: body.draft_revision,
+      ...("chapter_revision" in body
+        ? { originalBase: { expectedRevision: body.chapter_revision, expectedBaseGitRef: body.base_git_ref } }
+        : {})
+    };
     const outcome = await deps.chapterService.discardDraft(
       c.get("tenantContext"),
       c.get("requestContext"),

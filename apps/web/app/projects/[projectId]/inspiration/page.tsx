@@ -6,8 +6,9 @@
 
 import * as React from "react";
 
+import { showLocalCli } from "../../../../src/server/local-cli.ts";
 import { InspirationWorkspace } from "../../../../src/features/director/stage-advance-view.tsx";
 
 export default function InspirationWorkspacePage(): React.ReactElement {
-  return <InspirationWorkspace />;
+  return <InspirationWorkspace localCli={showLocalCli()} />;
 }

@@ -279,8 +279,8 @@ describe("Outline delete controller", () => {
     await owner.continueDelete();
     expect(execute).toHaveBeenCalledTimes(1);
     render(createElement(OutlineDeleteAction, { controller: owner, node: leaf() }));
-    expect(screen.queryByRole("button", { name: "删除节点" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "继续确认删除" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "删除段落" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "查看删除结果" })).toBeNull();
   });
 
   it("操作快照独立冻结，不冻结或跟随树缓存中的 metadata", async () => {
@@ -327,8 +327,8 @@ describe("Outline delete controller", () => {
     expect(state.kind).toBe("succeeded");
     if (state.kind === "succeeded") expect(state.refreshError).toBeInstanceOf(Error);
     render(createElement(OutlineDeleteAction, { controller: owner, node: leaf() }));
-    expect(screen.getByText("删除请求已确认。")).toBeTruthy();
-    expect(screen.queryByText("节点已不在活动树中。")).toBeNull();
+    expect(screen.getByText("段落已删除。")).toBeTruthy();
+    expect(screen.queryByText("这段内容已从大纲中移除。")).toBeNull();
   });
 
   it("unknown 读取失败保留原写入错误，只显式重读或同身份继续", async () => {
@@ -343,8 +343,8 @@ describe("Outline delete controller", () => {
     await owner.confirm(leaf());
     expect(owner.getSnapshot()).toMatchObject({ kind: "settlement_pending", error: failure, readError });
     const view = render(createElement(OutlineDeleteAction, { controller: owner, node: leaf() }));
-    expect(screen.getByRole("button", { name: "重新读取" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "继续确认删除" })).toBeNull();
+    expect(screen.getByRole("button", { name: "刷新" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "查看删除结果" })).toBeNull();
     view.unmount();
     await owner.continueDelete();
     expect(execute).toHaveBeenCalledTimes(1);
@@ -459,11 +459,11 @@ describe("Outline delete action", () => {
     const view = render(
       createElement(OutlineDeleteAction, { controller: owner, node: { ...leaf(), children: [child] } })
     );
-    expect(screen.queryByRole("button", { name: "删除节点" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "删除段落" })).toBeNull();
     view.rerender(createElement(OutlineDeleteAction, { controller: owner, node: leaf() }));
-    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除段落" }));
     expect(execute).not.toHaveBeenCalled();
-    expect(screen.getByRole("group", { name: "确认删除叶子节点" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "确认删除段落" })).toBeTruthy();
     view.rerender(
       createElement(OutlineDeleteAction, { controller: owner, node: { ...leaf(), children: [child] } })
     );

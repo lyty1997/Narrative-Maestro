@@ -18,8 +18,7 @@ function formatSnapshot(revision: number, form: OutlinePatchForm): string {
     `版本：${revision}`,
     `标题：${form.title}`,
     `正文：\n${form.body}`,
-    `数字排序：${form.order_index}`,
-    `Metadata：\n${form.metadata}`
+    `排列顺序：${form.order_index}`
   ].join("\n");
 }
 
@@ -27,7 +26,7 @@ function localSnapshot(evidence: OutlineConflictEvidence): string {
   if (evidence.kind === "patch") {
     return formatSnapshot(evidence.attempt.base.revision, evidence.attempt.form);
   }
-  return `待删除节点\n\n${formatSnapshot(evidence.operation.base.revision, evidence.operation.form)}`;
+  return `准备删除的段落\n\n${formatSnapshot(evidence.operation.base.revision, evidence.operation.form)}`;
 }
 
 export function OutlineConflictView({
@@ -48,7 +47,7 @@ export function OutlineConflictView({
     };
   }, []);
   if (state.kind === "failed_closed") {
-    return <p role="alert">无法安全读取大纲冲突，当前写操作已关闭。</p>;
+    return <p role="alert">无法对比这段大纲的两个版本，保存已暂停。</p>;
   }
   if (state.kind !== "conflict") return null;
   if (!state.open) {
@@ -69,7 +68,7 @@ export function OutlineConflictView({
     {
       kind: "action",
       id: "copy-local",
-      label: "复制本地值",
+      label: "复制我的修改",
       intent: "secondary",
       onSelect: () => {
         setCopyError(false);
@@ -122,7 +121,7 @@ export function OutlineConflictView({
           {
             kind: "action" as const,
             id: "load-current",
-            label: "加载服务端版本",
+            label: "打开最新版本",
             intent: "primary" as const,
             onSelect: () => {
               controller.loadCurrent(state.generation, state.dialogVersion);
@@ -136,14 +135,14 @@ export function OutlineConflictView({
       <ConflictDialog
         model={{
           kind: "conflict",
-          title: "大纲节点已发生版本冲突",
+          title: "这段大纲有两个版本",
           description: copyError
-            ? "复制失败，请手动选中本地快照。加载服务端版本后需手工重做修改。"
-            : "本地操作已冻结。查看或复制本地内容；加载服务端版本后需手工重做修改。",
-          localSnapshot: { kind: "text", label: "本地快照", content: local },
+            ? "复制失败。请选中你写的内容手动复制，再打开最新版本。"
+            : "另一处保存了新版本。打开最新版本会替换本页的修改，你可以先复制想保留的内容。",
+          localSnapshot: { kind: "text", label: "我写的内容", content: local },
           serverSnapshot: {
             kind: "text",
-            label: "服务端版本",
+            label: "另一处保存的版本",
             content: formatSnapshot(
               state.evidence.current.revision,
               outlinePatchFormFromNode(state.evidence.current)

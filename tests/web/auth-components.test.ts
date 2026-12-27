@@ -217,7 +217,7 @@ describe("Auth components", () => {
     const controller = fakeController(anonymousState());
     renderWithAuth(controller, createElement(LoginScreen, { nextPath: "/projects/p1?tab=rules" }));
 
-    expect(await screen.findByRole("heading", { name: "开发环境登录" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "登录创作工作台" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "登录" }));
     expect(screen.getByRole("alert")).toHaveTextContent("请输入邮箱和密码");
     expect(controller.loginMock).not.toHaveBeenCalled();
@@ -239,7 +239,7 @@ describe("Auth components", () => {
     await waitFor(() => {
       expect(navigation.replace).toHaveBeenCalledWith("/projects/p1/rules?chapter=3");
     });
-    expect(screen.queryByRole("heading", { name: "开发环境登录" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "登录创作工作台" })).not.toBeInTheDocument();
     first.unmount();
     navigation.replace.mockReset();
 
@@ -252,7 +252,7 @@ describe("Auth components", () => {
     });
   });
 
-  it("已知 Auth 错误保留登录表单并展示保守文案、错误码与关联短编号", async () => {
+  it("已知登录错误保留表单，显示原因并折叠关联短编号", async () => {
     const anonymous = reduceAuthSessionState(anonymousState(), {
       type: "login_validation_failed",
       error: new ApiError({
@@ -266,8 +266,10 @@ describe("Auth components", () => {
     renderWithAuth(fakeController(anonymous), createElement(LoginScreen));
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("当前环境未启用开发登录");
-    expect(alert).toHaveTextContent("auth.dev_provider_disabled");
+    expect(alert).toHaveTextContent("暂时无法使用试用账号登录");
+    expect(alert).not.toHaveTextContent("auth.dev_provider_disabled");
+    expect(alert.querySelector("details")).not.toHaveAttribute("open");
+    expect(alert.querySelector("summary")).toHaveTextContent("查看问题编号");
     expect(alert).toHaveTextContent("018f0000…0011");
     expect(alert).toHaveTextContent("018f0000…0012");
     expect(screen.getByRole("button", { name: "登录" })).toBeVisible();
@@ -339,7 +341,7 @@ describe("Auth components", () => {
       createElement(AuthGate, { children: createElement("button", {}, "不得出现") })
     );
 
-    expect(await screen.findByText("登录安全边界不可用")).toBeVisible();
+    expect(await screen.findByText("暂时无法确认登录状态")).toBeVisible();
     expect(screen.getAllByRole("button")).toHaveLength(1);
     expect(screen.getByRole("button", { name: "重新加载" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "不得出现" })).not.toBeInTheDocument();

@@ -196,6 +196,27 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0044_cli_transport.down.sql \
+  packages/core/migrations/0043_cli_single_grant.down.sql \
+  packages/core/migrations/0042_cli_pair_sessions.down.sql \
+  packages/core/migrations/0041_cli_author_activity.down.sql \
+  packages/core/migrations/0040_cli_contribution_executors.down.sql \
+  packages/core/migrations/0039_cli_director_executors.down.sql \
+  packages/core/migrations/0038_external_adoptions.down.sql \
+  packages/core/migrations/0037_draft_adoptions.down.sql \
+  packages/core/migrations/0036_writing_attempts.down.sql \
+  packages/core/migrations/0035_director_writings.down.sql \
+  packages/core/migrations/0034_material_retention.down.sql \
+  packages/core/migrations/0033_material_stages.down.sql \
+  packages/core/migrations/0032_material_history.down.sql \
+  packages/core/migrations/0031_chapter_decisions.down.sql \
+  packages/core/migrations/0030_plan_links.down.sql \
+  packages/core/migrations/0029_chapter_catalog.down.sql \
+  packages/core/migrations/0028_cli_history.down.sql \
+  packages/core/migrations/0027_cli_director.down.sql \
+  packages/core/migrations/0026_cli_catalog.down.sql \
+  packages/core/migrations/0025_cli_contributions.down.sql \
+  packages/core/migrations/0024_cli_grants.down.sql \
   packages/core/migrations/0023_chapter_draft_base.down.sql \
   packages/core/migrations/0022_chapter_draft_consistency.down.sql \
   packages/core/migrations/0021_chapter_stream_history.down.sql \
@@ -515,6 +536,169 @@ legacy_writer=""
 assert_contains "$output" "cannot remove persisted chapter draft bases" "0023 有版本但无引用也必须保护"
 assert_equals "$(draft_state)" "1|2|3" "0023 拒绝后仍保留结构和账本"
 assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX <<< 'SELECT draft_base_chapter_revision FROM chapters WHERE draft_revision=4')" "7" "0023 拒绝后来源仍在"
+
+echo "▶ #411 验证本机授权可空库往返、有配对记录时禁止有损降级"
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE users(id uuid PRIMARY KEY);
+CREATE TABLE sessions(user_id uuid, session_token text, expires timestamptz);
+CREATE TABLE tenant_members(tenant_id uuid, user_id uuid, role text);
+CREATE TABLE projects(tenant_id uuid,id uuid,PRIMARY KEY(tenant_id,id));
+CREATE TABLE chapters(tenant_id uuid,project_id uuid,id uuid,PRIMARY KEY(tenant_id,project_id,id));
+SQL
+grant_migration=packages/core/migrations/0024_cli_grants
+map_migration_test_file "$grant_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" < "$grant_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT to_regclass('public.cli_grants') IS NULL AND to_regprocedure('public.cli_principal(text)') IS NULL AND to_regprocedure('public.cli_session_deadline(text)') IS NULL")" "t" "配对表及验权函数一同回退"
+map_migration_test_file "$grant_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<'SQL'
+INSERT INTO users VALUES(gen_random_uuid());
+INSERT INTO projects VALUES(gen_random_uuid(),gen_random_uuid());
+INSERT INTO cli_grants(id,tenant_id,user_id,project_id,pair_code,session_digest,basis_id,question,materials,allowed,created_at,expires_at)
+SELECT gen_random_uuid(),p.tenant_id,u.id,p.id,repeat('A',43),repeat('0',64),gen_random_uuid(),'样书','[]','{}',now(),now()+interval '1 hour'
+FROM users u CROSS JOIN projects p;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$grant_migration.down.sql" 2>&1)"; then
+  echo "✗ 0024 意外删除配对记录" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI grants" "配对记录不可丢失"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_grants')" "1" "回退被拒后保留配对"
+
+contribution_migration=packages/core/migrations/0025_cli_contributions
+map_migration_test_file "$contribution_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" < "$contribution_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT to_regclass('public.cli_contributions') IS NULL")" "t" "空表回退只移除外部提交"
+map_migration_test_file "$contribution_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<'SQL'
+INSERT INTO cli_contributions(id,tenant_id,user_id,project_id,grant_id,basis_id,operation_id,kind,body,source)
+SELECT gen_random_uuid(),tenant_id,user_id,project_id,id,basis_id,'00000000-0000-7000-8000-000000000001','discussion','样本','external_cli' FROM cli_grants;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$contribution_migration.down.sql" 2>&1)"; then
+  echo "✗ 0025 意外删除外部提交" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI contributions" "外部提交不可丢失"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_contributions')" "1" "回退被拒后保留交稿"
+
+echo "▶ 书目上线前的单书配对也不可复用，回退不能遗失书目许可"
+catalog_migration=packages/core/migrations/0026_cli_catalog
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE tenants(id uuid PRIMARY KEY);
+INSERT INTO tenants SELECT tenant_id FROM projects;
+ALTER TABLE projects ADD COLUMN deleted_at timestamptz;
+SQL
+map_migration_test_file "$catalog_migration.sql" | psql_db "$BROKEN_DB"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_pair_codes')" "1" "回填已占用配对码"
+psql_db "$BROKEN_DB" < "$catalog_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT count(*) FROM cli_principal(repeat('A',43))")" "1" "空书目回退后原单书配对可用"
+map_migration_test_file "$catalog_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<'SQL'
+INSERT INTO cli_catalog_grants(id,tenant_id,user_id,pair_code,session_digest,project_ids,created_at,expires_at)
+SELECT gen_random_uuid(),tenant_id,user_id,repeat('B',42)||'A',session_digest,ARRAY[project_id],now(),now()+interval '30 minutes' FROM cli_grants;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$catalog_migration.down.sql" 2>&1)"; then
+  echo "✗ 0026 意外删除书目许可" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI catalog grants" "书目许可不可丢失"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_pair_codes')" "2" "两类配对均保留"
+
+echo "▶ 对话上线前的交稿也占用操作号，对话许可不可丢失"
+director_migration=packages/core/migrations/0027_cli_director
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE conversations (tenant_id uuid,project_id uuid,id uuid, UNIQUE (tenant_id,project_id,id));
+CREATE TABLE conversation_messages (tenant_id uuid,project_id uuid,conversation_id uuid,id uuid,role text,
+  sequence integer,content text,task_id uuid,reply_to_message_id uuid,UNIQUE (tenant_id,project_id,conversation_id,id));
+SQL
+map_migration_test_file "$director_migration.sql" | psql_db "$BROKEN_DB"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_operation_ids')" "1" "交稿操作号必须回填"
+psql_db "$BROKEN_DB" < "$director_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT to_regclass('public.cli_director_turns') IS NULL AND (SELECT count(*) FROM cli_contributions)=1")" "t" "回退只移除空对话"
+map_migration_test_file "$director_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<< 'UPDATE cli_grants SET director_chat=true'
+if output="$(psql_db "$BROKEN_DB" < "$director_migration.down.sql" 2>&1)"; then
+  echo "✗ 0027 意外删除对话许可" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI Director" "已开启的对话许可不可丢失"
+
+echo "▶ 旧授权不自动共享历史，历史许可不得静默丢弃"
+history_migration=packages/core/migrations/0028_cli_history
+map_migration_test_file "$history_migration.sql" | psql_db "$BROKEN_DB"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT cardinality(history_message_ids) FROM cli_grants')" "0" "旧许可未选择消息"
+psql_db "$BROKEN_DB" < "$history_migration.down.sql"
+map_migration_test_file "$history_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<< 'UPDATE cli_grants SET history_message_ids=ARRAY[gen_random_uuid(),gen_random_uuid()]'
+if output="$(psql_db "$BROKEN_DB" < "$history_migration.down.sql" 2>&1)"; then
+  echo "✗ 0028 意外删除历史共享范围" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI history" "历史授权不可丢失"
+
+echo "▶ #424 旧章含已删行与长章号，往返保留旧路径，目录改变后禁止无损假象"
+catalog_paths=packages/core/migrations/0029_chapter_catalog
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE volumes(id uuid,tenant_id uuid,project_id uuid,volume_number integer,deleted_at timestamptz);
+CREATE TABLE chapter_versions(tenant_id uuid,project_id uuid,chapter_id uuid);
+ALTER TABLE chapters ADD COLUMN chapter_number integer, ADD COLUMN volume_id uuid, ADD COLUMN deleted_at timestamptz;
+INSERT INTO chapters(tenant_id,project_id,id,chapter_number,volume_id,deleted_at)
+SELECT tenant_id,id,gen_random_uuid(),n,gen_random_uuid(),CASE WHEN n=7 THEN now() END
+FROM projects CROSS JOIN (VALUES(7),(10001)) numbers(n);
+SQL
+for pass in 1 2; do
+  psql_db "$BROKEN_DB" < "$catalog_paths.sql"
+  assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT string_agg(catalog_position||':'||file_path,',' ORDER BY chapter_number) FROM chapters")" "7:chapters/v01/ch007.md,10001:chapters/v01/ch10001.md" "旧文件定位 $pass"
+  if [[ $pass == 1 ]]; then
+    psql_db "$BROKEN_DB" < "$catalog_paths.down.sql"
+    psql_db "$BROKEN_DB" < "$catalog_paths.down.sql"
+    assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM chapters WHERE deleted_at IS NOT NULL')" "1" "旧章回退保留软删除"
+  fi
+done
+psql_db "$BROKEN_DB" <<< "UPDATE chapters SET catalog_position=1 WHERE chapter_number=10001"
+if output="$(psql_db "$BROKEN_DB" < "$catalog_paths.down.sql" 2>&1)"; then
+  echo "✗ 0029 误删变更后的目录" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove changed chapter catalog" "防止丢失新目录"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT file_path FROM chapters WHERE catalog_position=1")" "chapters/v01/ch10001.md" "降级拒绝后保留原章"
+
+echo "▶ #427 同号旧章、旧安排和建章提示不能补造作者确认"
+plan_links=packages/core/migrations/0030_plan_links
+psql_db "$BROKEN_DB" <<'SQL'
+ALTER TABLE tenants ADD COLUMN owner_user_id uuid;
+UPDATE tenants SET owner_user_id=(SELECT id FROM users LIMIT 1);
+ALTER TABLE tenant_members ADD PRIMARY KEY(tenant_id,user_id);
+INSERT INTO tenant_members SELECT id,owner_user_id,'owner' FROM tenants;
+CREATE TABLE rules(tenant_id uuid,project_id uuid,id uuid,volume_id uuid,chapter_number integer,deleted_at timestamptz,UNIQUE(tenant_id,project_id,id));
+CREATE UNIQUE INDEX rules_tenant_project_chapter_active_idx ON rules(tenant_id,project_id,chapter_number) WHERE deleted_at IS NULL;
+INSERT INTO rules SELECT tenant_id,project_id,gen_random_uuid(),volume_id,chapter_number FROM chapters WHERE deleted_at IS NULL;
+SQL
+for pass in 1 2; do
+  map_migration_test_file "$plan_links.sql" | psql_db "$BROKEN_DB"
+  assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT (SELECT count(*) FROM rules),(SELECT count(*) FROM material_versions)')" "1|0" "旧安排无关联 $pass"
+  if [[ $pass == 1 ]]; then
+    psql_db "$BROKEN_DB" < "$plan_links.down.sql"
+    psql_db "$BROKEN_DB" < "$plan_links.down.sql"
+  fi
+done
+psql_db "$BROKEN_DB" <<< 'INSERT INTO rules SELECT tenant_id,project_id,gen_random_uuid(),gen_random_uuid(),chapter_number FROM rules'
+if output="$(psql_db "$BROKEN_DB" < "$plan_links.down.sql" 2>&1)"; then
+  echo "✗ 0030 意外丢失跨卷同号安排" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove plan links" "旧约束无法还原时拒绝降级"
+psql_db "$BROKEN_DB" <<'SQL'
+DELETE FROM rules WHERE NOT EXISTS(SELECT FROM chapters c WHERE c.volume_id=rules.volume_id);
+INSERT INTO material_versions(id,tenant_id,user_id,project_id,rule_id,chapter_id,revision,chapter_revision,catalog_revision,operation,original,trace_id)
+SELECT gen_random_uuid(),r.tenant_id,t.owner_user_id,r.project_id,r.id,c.id,1,1,1,'link','{}',gen_random_uuid()
+  FROM rules r JOIN tenants t ON t.id=r.tenant_id JOIN chapters c ON c.volume_id=r.volume_id;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$plan_links.down.sql" 2>&1)"; then
+  echo "✗ 0030 意外删除作者确认" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove plan links" "作者确认不可删除"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM material_versions')" "1" "拒绝降级仍保留依据"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

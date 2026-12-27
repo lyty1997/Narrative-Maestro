@@ -11,12 +11,13 @@ import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import {
   EMPTY_DIRECTOR_TURN_SNAPSHOT,
   type DirectorTurnController,
+  type DirectorTurnOwner,
   type DirectorTurnSnapshot
 } from "./turn-controller.ts";
 import { reduceDirectorTurn } from "./turn-reconciler.ts";
 
 interface ProjectOwner {
-  readonly controller: DirectorTurnController;
+  readonly controller: DirectorTurnOwner;
   leases: number;
   retiring: boolean;
   handoff: DirectorTurnSnapshot | undefined;
@@ -59,8 +60,7 @@ function handoffSnapshot(snapshot: DirectorTurnSnapshot): DirectorTurnSnapshot |
   });
 }
 
-function invalidateHistoryOnHandoff(client: QueryClient, projectId: string): void {
-  const key = qk.directorMessages(projectId);
+function invalidateHistoryOnHandoff(client: QueryClient, key: readonly string[]): void {
   const cache = client.getQueryCache();
   const query = cache.find({ queryKey: key, exact: true });
   const pending = query?.promise;
@@ -84,7 +84,7 @@ function invalidateHistoryOnHandoff(client: QueryClient, projectId: string): voi
 export function shareProjectTurnOwner(
   client: QueryClient,
   projectId: string,
-  create: (restored?: DirectorTurnSnapshot) => DirectorTurnController
+  create: (restored?: DirectorTurnSnapshot) => DirectorTurnOwner
 ): DirectorTurnController {
   if (isRetiredSessionQueryClient(client)) return create();
   let projects = owners.get(client);
@@ -144,8 +144,9 @@ export function shareProjectTurnOwner(
       subscriptions.add(release);
       return release;
     },
-    send: (content) => (released ? Promise.resolve() : shared.controller.send(content)),
-    startNewTurn: (content) => (released ? Promise.resolve() : shared.controller.startNewTurn(content)),
+    send: (content, chapter) => (released ? Promise.resolve() : shared.controller.send(content, chapter)),
+    startNewTurn: (content, chapter) =>
+      released ? Promise.resolve() : shared.controller.startNewTurn(content, chapter),
     retry: () => (released ? Promise.resolve() : shared.controller.retry()),
     continueReconciliation: (key) =>
       released ? Promise.resolve() : shared.controller.continueReconciliation(key),
@@ -172,7 +173,7 @@ export function shareProjectTurnOwner(
 
       // 先固定可交接快照；abort 和缓存通知可同步挂载新视图并接手它。
       shared.retiring = true;
-      shared.handoff = handoffSnapshot(releasedSnapshot);
+      shared.handoff = handoffSnapshot(shared.controller.getReleaseSnapshot());
       shared.unwatch();
       const cleanup = shared.controller.dispose();
       try {
@@ -198,8 +199,10 @@ export function shareProjectTurnOwner(
             hasUnsettledRetained(releasedSnapshot) ||
             releasedSnapshot.busy ||
             releasedSnapshot.reconciling)
-        )
-          invalidateHistoryOnHandoff(client, projectId);
+        ) {
+          invalidateHistoryOnHandoff(client, qk.directorMessages(projectId));
+          invalidateHistoryOnHandoff(client, qk.directorWorkspaceMessages(projectId));
+        }
         if (registry.get(projectId) === shared) registry.delete(projectId);
         void cleanup.then(resolve, reject);
       } catch (error: unknown) {

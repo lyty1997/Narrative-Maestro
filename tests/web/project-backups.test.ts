@@ -149,7 +149,7 @@ describe("#214 项目页面的过期备份检查", () => {
         expect(savedLocal()?.working?.content).toBe(keep);
         expect(screen.queryByRole("status")).toBeNull();
         return;
-      } else expect(await screen.findByRole("status")).toHaveTextContent("无法核实的副本已保留");
+      } else expect(await screen.findByRole("status")).toHaveTextContent("原有副本已保留");
       expect(localStorage.getItem(storageKey)).toBe(t.raw);
       expect(t.locks.held.size).toBe(0);
     }

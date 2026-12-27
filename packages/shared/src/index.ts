@@ -11,6 +11,13 @@
  * `packages/core` 只 import 这里的词表（枚举/标量/错误码），不 import wire DTO（F6/F7 分层）。
  */
 export * from "./api/common.ts";
+export * from "./cli.ts";
+export * from "./cli-connection.ts";
+export * from "./api/cli.ts";
+export * from "./api/cli-session.ts";
+export * from "./api/cli-commands.ts";
+export * from "./api/cli-history.ts";
+export * from "./api/cli-grant-commands.ts";
 export * from "./idempotency.ts";
 export * from "./api/postgres.ts";
 export * from "./api/errors.ts";
@@ -20,7 +27,11 @@ export * from "./api/auth.ts";
 export * from "./api/projects.ts";
 export * from "./api/director.ts";
 export * from "./api/chapters.ts";
+export * from "./api/draft-adoption.ts";
+export * from "./draft-ranges.ts";
+export * from "./api/chapter-workbench.ts";
 export * from "./api/rules.ts";
+export * from "./api/materials.ts";
 export * from "./api/review-basis.ts";
 export * from "./api/outlines.ts";
 export * from "./stack-safe-json.ts";

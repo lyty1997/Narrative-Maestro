@@ -13,7 +13,7 @@ import { createMiddleware } from "hono/factory";
 
 import { createUuidV7, UuidSchema } from "@narrative-maestro/shared";
 
-import { rootLogger } from "../lib/logger.ts";
+import { logPath, rootLogger } from "../lib/logger.ts";
 import type { AppEnv, RequestContext } from "../types.ts";
 
 // trace_id：前端经 X-Trace-Id 传入则复用（一次用户操作链路），否则后端兜底生成 UUIDv7。
@@ -32,7 +32,8 @@ export const requestContext = createMiddleware<AppEnv>(async (c, next) => {
   c.set("requestContext", ctx);
   c.set("logger", logger);
 
-  logger.info({ event: "api.request_started", method: c.req.method, path: c.req.path }, "request started");
+  const path = logPath(c.req.path);
+  logger.info({ event: "api.request_started", method: c.req.method, path }, "request started");
 
   await next();
 
@@ -40,7 +41,7 @@ export const requestContext = createMiddleware<AppEnv>(async (c, next) => {
     {
       event: "api.request_completed",
       method: c.req.method,
-      path: c.req.path,
+      path,
       status: c.res.status,
       duration_ms: Date.now() - ctx.startedAt.getTime()
     },

@@ -18,7 +18,7 @@ export interface ReviewRoute {
 }
 
 type ReviewBasis =
-  | { readonly kind: "legacy"; readonly message: "历史报告，审核基线不可验证" }
+  | { readonly kind: "legacy"; readonly message: "旧报告没有记录当时审核的版本。" }
   | {
       readonly kind: "recorded";
       readonly ruleId: string;
@@ -56,7 +56,7 @@ function reportBasis(report: ReviewReportSummary): ReviewBasis {
   } = report;
   // 共享 schema 拒绝部分缺失。历史报告不能借用此刻的规则去解释过去的审核。
   if (ruleId === undefined || revision === undefined || intentIds === undefined)
-    return Object.freeze({ kind: "legacy", message: "历史报告，审核基线不可验证" } as const);
+    return Object.freeze({ kind: "legacy", message: "旧报告没有记录当时审核的版本。" } as const);
   return Object.freeze({ kind: "recorded", ruleId, revision, intentIds: Object.freeze(intentIds) } as const);
 }
 

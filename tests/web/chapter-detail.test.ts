@@ -476,7 +476,7 @@ describe("Chapter detail cache", () => {
     const client = appClient();
     client.setQueryData(qk.chapter(CHAPTER, false), { ...chapter(), content_markdown: "正文" });
     mount(PROJECT, client);
-    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    expect(await screen.findByText("未能打开章节")).toBeVisible();
     expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
     expect(screen.queryByText("正文")).not.toBeInTheDocument();
   });
@@ -486,9 +486,9 @@ describe("Chapter detail cache", () => {
     client.setQueryData(qk.chapter(CHAPTER, false), chapter());
     vi.stubGlobal("fetch", () => Promise.resolve(success(chapter())));
     mount(PROJECT, client);
-    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    expect(await screen.findByText("未能打开章节")).toBeVisible();
     expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
   });
 
@@ -554,7 +554,7 @@ describe("Chapter detail cache", () => {
     await screen.findByRole("heading", { name: "流放诏书" });
     const queryKey = qk.chapterRoot(CHAPTER);
     await act(() => client.invalidateQueries({ queryKey }));
-    await screen.findByText("章节读取失败");
+    await screen.findByText("未能打开章节");
     expect(screen.getAllByRole("button", { name: /slot/u })).toHaveLength(5);
     await act(() => client.invalidateQueries({ queryKey, refetchType: "none" }));
     expect(screen.queryAllByRole("button", { name: /slot/u })).toHaveLength(0);
@@ -608,7 +608,7 @@ describe("Chapter detail cache", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
     });
-    expect(screen.getByText("章节读取失败")).toBeVisible();
+    expect(screen.getByText("未能打开章节")).toBeVisible();
   });
 
   it("活动 Query 被移除或会话退休后，不再发布原缓存中的槽位", async () => {
@@ -640,7 +640,7 @@ describe("Chapter detail cache", () => {
     const fetchMock = vi.fn().mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(newRead.promise);
     vi.stubGlobal("fetch", fetchMock);
     const { view, element } = mount();
-    expect(screen.getByText("正在读取章节")).toBeVisible();
+    expect(screen.getByText("正在加载章节")).toBeVisible();
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -682,7 +682,7 @@ describe("Chapter detail cache", () => {
       held.resolve(success(chapter({ title: "不应提交" })));
       await Promise.resolve();
     });
-    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    expect(await screen.findByText("未能打开章节")).toBeVisible();
     expect(client.getQueryData(qk.chapter(CHAPTER, false))).toBeUndefined();
     expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
   });
@@ -708,8 +708,8 @@ describe("Chapter detail cache", () => {
     });
     expect(screen.queryByRole("heading", { name: "已失效的旧状态" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
-    expect(await screen.findByText("章节读取失败")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByText("未能打开章节")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     expect(await screen.findByRole("heading", { name: "新章节状态" })).toBeVisible();
   });
 });
@@ -756,10 +756,10 @@ describe("Chapter detail 页面与槽位", () => {
           await refresh();
         });
       }
-      expect(await screen.findByText("章节读取失败")).toBeVisible();
+      expect(await screen.findByText("未能打开章节")).toBeVisible();
       expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
       expect(screen.queryAllByRole("button", { name: /slot/u })).toHaveLength(0);
-      fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
       expect(await screen.findByRole("heading", { name: "重新确认的章节" })).toBeVisible();
       expect(screen.getAllByRole("button", { name: /slot/u })).toHaveLength(5);
     }
@@ -786,7 +786,7 @@ describe("Chapter detail 页面与槽位", () => {
         expect(read).toHaveBeenCalledTimes(2);
       });
       expect(started).not.toHaveBeenCalled();
-      expect(screen.getByText("正在读取章节")).toBeVisible();
+      expect(screen.getByText("正在加载章节")).toBeVisible();
       await act(async () => {
         held.resolve(success(chapter({ revision: 2 })));
         await held.promise;
@@ -855,11 +855,11 @@ describe("Chapter detail 页面与槽位", () => {
           await refreshing;
         });
         if (outcome === "临时失败") {
-          await screen.findByText("章节读取失败");
+          await screen.findByText("未能打开章节");
           expect.soft(editor).toBeInTheDocument();
           expect.soft(editor).toHaveValue("未保存输入");
           expect.soft(unmount).not.toHaveBeenCalled();
-          fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+          fireEvent.click(screen.getByRole("button", { name: "刷新" }));
         }
         await waitFor(() => {
           expect(accepted).toHaveBeenLastCalledWith(outcome === "成功" ? 2 : 3);
@@ -916,7 +916,7 @@ describe("Chapter detail 页面与槽位", () => {
     expect(editor).toHaveFocus();
     const refreshing = client.refetchQueries({ queryKey: qk.chapter(CHAPTER, false) });
     try {
-      await screen.findByText("正在刷新章节信息，操作暂不可用。");
+      await screen.findByText("正在更新章节，请稍候。");
       expect.soft(editor).toHaveAttribute("inert");
       fireEvent.input(editor, { target: { value: "不应接纳" } });
       fireEvent.paste(editor);
@@ -985,7 +985,7 @@ describe("Chapter detail 页面与槽位", () => {
       act(() => {
         refreshing = client.refetchQueries({ queryKey: qk.chapter(CHAPTER, false), exact: true });
       });
-      await screen.findByText("正在刷新章节信息，操作暂不可用。");
+      await screen.findByText("正在更新章节，请稍候。");
       expect(button.closest("form")).toHaveAttribute("inert");
       fireEvent.pointerDown(button);
       fireEvent.keyDown(button, { key: "Enter" });
@@ -997,7 +997,7 @@ describe("Chapter detail 页面与槽位", () => {
         await refreshing;
       });
       await waitFor(() => {
-        expect(screen.queryByText("正在刷新章节信息，操作暂不可用。")).not.toBeInTheDocument();
+        expect(screen.queryByText("正在更新章节，请稍候。")).not.toBeInTheDocument();
       });
       fireEvent.click(button);
       expect(button.closest("form")).not.toHaveAttribute("inert");
@@ -1154,11 +1154,11 @@ describe("Chapter detail 页面与槽位", () => {
         held.resolve(failure("system.dependency_unavailable", 503));
         await refreshing;
       });
-      expect(await screen.findByText("章节读取失败")).toBeVisible();
+      expect(await screen.findByText("未能打开章节")).toBeVisible();
       expect(screen.getByRole("textbox", { name: "暂存草稿" })).toBe(editor);
       expect(editor).toHaveValue("重读失败也不能丢失");
       expect(editor.closest("section")).toHaveAttribute("inert");
-      fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
       expect(await screen.findByRole("heading", { name: "恢复后的章节" })).toBeVisible();
       expect(screen.getByRole("textbox", { name: "暂存草稿" })).toBe(editor);
       expect(editor).toHaveValue("重读失败也不能丢失");
@@ -1171,15 +1171,15 @@ describe("Chapter detail 页面与槽位", () => {
   });
 
   it.each([
-    ["BACKLOG", null, "待创作", "非生成态"],
+    ["BACKLOG", null, "待创作", "未在生成"],
     ["DRAFTING", "streaming", "生成草稿", "正在生成"],
     ["DRAFTING", "paused", "生成草稿", "生成已暂停"],
     ["DRAFTING", "done", "生成草稿", "生成完成"],
-    ["REVIEWING", null, "审核中", "非生成态"],
+    ["REVIEWING", null, "审核中", "未在生成"],
     ["REVIEWING", "done", "审核中", "生成完成"],
-    ["USER_REVIEW", null, "待作者审核", "非生成态"],
-    ["APPROVED", null, "已通过", "非生成态"],
-    ["BLOCKED", null, "已阻塞", "非生成态"]
+    ["USER_REVIEW", null, "待作者审核", "未在生成"],
+    ["APPROVED", null, "已通过", "未在生成"],
+    ["BLOCKED", null, "已暂停生成", "未在生成"]
   ] as const)("%s / %s 展示同一资源和所有显式槽位", async (status, draftSubstate, label, draftLabel) => {
     const resource = chapter({
       status,
@@ -1205,16 +1205,15 @@ describe("Chapter detail 页面与槽位", () => {
     const { publisher } = mount();
     expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
     expect(screen.getByText(label)).toBeVisible();
-    expect(screen.getByText(VOLUME)).not.toBeVisible();
+    expect(screen.queryByText(VOLUME)).toBeNull();
     expect(publisher.register).toHaveBeenLastCalledWith({
       generationStatus:
         draftSubstate === null ? (status === "BACKLOG" ? "尚未开始" : "未在生成") : draftLabel,
-      recentSaveStatus:
-        status === "DRAFTING" ? "有云端草稿" : status === "BACKLOG" ? "尚无正文" : "已有正式版"
+      recentSaveStatus: status === "DRAFTING" ? "有草稿" : status === "BACKLOG" ? "尚无正文" : "已有正式版"
     });
     fireEvent.click(screen.getByText("章节概况"));
     expect(screen.getByText(draftLabel)).toBeVisible();
-    expect(screen.getByText(VOLUME)).toBeVisible();
+    expect(screen.queryByText(VOLUME)).toBeNull();
     expect(screen.getAllByRole("button", { name: `slot ${PROJECT} ${CHAPTER}` })).toHaveLength(5);
     expect(reads).toEqual([`/api/v1/chapters/${CHAPTER}?include_content=false`]);
   });
@@ -1234,7 +1233,7 @@ describe("Chapter detail 页面与槽位", () => {
     const held = deferred<Response>();
     vi.stubGlobal("fetch", () => held.promise);
     mount();
-    expect(screen.getByText("正在读取章节")).toBeVisible();
+    expect(screen.getByText("正在加载章节")).toBeVisible();
     expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
     await act(async () => {
       held.resolve(success(chapter()));
@@ -1246,7 +1245,7 @@ describe("Chapter detail 页面与槽位", () => {
   it.each([
     ["auth.session_expired", 401, "登录状态已失效"],
     ["chapter.not_found", 404, "找不到该章节"],
-    ["system.dependency_unavailable", 503, "章节读取失败"]
+    ["system.dependency_unavailable", 503, "未能打开章节"]
   ] as const)("%s 关闭全部槽位", async (code, status, title) => {
     vi.stubGlobal("fetch", () => Promise.resolve(failure(code, status)));
     mount();
@@ -1268,11 +1267,11 @@ describe("Chapter detail 页面与槽位", () => {
     vi.stubGlobal("fetch", () => Promise.resolve(success(resource)));
     mount();
     await waitFor(() => {
-      expect(screen.queryByText("正在读取章节")).not.toBeInTheDocument();
+      expect(screen.queryByText("正在加载章节")).not.toBeInTheDocument();
     });
     expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
-    expect(screen.getByText(resource.project_id === OTHER ? "找不到该章节" : "章节读取失败")).toBeVisible();
+    expect(screen.getByText(resource.project_id === OTHER ? "找不到该章节" : "未能打开章节")).toBeVisible();
   });
 
   it("详情读取失败后可显式重试，但失败阶段不显示旧槽位", async () => {
@@ -1282,8 +1281,8 @@ describe("Chapter detail 页面与槽位", () => {
       .mockResolvedValueOnce(success(chapter()));
     vi.stubGlobal("fetch", fetchMock);
     mount();
-    expect(await screen.findByText("章节读取失败")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByText("未能打开章节")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
     expect(screen.getAllByRole("button", { name: `slot ${PROJECT} ${CHAPTER}` })).toHaveLength(5);
   });

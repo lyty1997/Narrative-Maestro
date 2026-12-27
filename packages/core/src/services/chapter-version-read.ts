@@ -7,7 +7,7 @@
 /**
  * 章节版本读链（A.11-P4 / §5）：listVersions / getVersion / diffVersions（#41 从 chapter-service.ts 抽出）。
  *
- * 三者同一形状：先在短租户事务里校验章节属租户（chapter.not_found）+ 取建仓路径/章节号（+ 版本行），
+ * 三者同一形状：先在短租户事务里校验章节属租户（chapter.not_found）+ 取建仓路径/文件定位（+ 版本行），
  * 再在 PG 事务**外**调 Gitea 组装正文/message/diff。PG 行是分页与版本存在性的权威，Gitea 只补正文与 commit message（D5）。
  */
 import type { ChapterId, Page, PageQuery, TenantContext } from "../context.ts";
@@ -15,10 +15,9 @@ import type { WithTenantTransaction } from "../db/transaction.ts";
 import type { ChapterVersionRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import { computeUnifiedDiff } from "./chapter-diff.ts";
-import type { GitContentStore } from "./git-content-store.ts";
+import type { GitContentStore, GitRequestOptions } from "./git-content-store.ts";
 import type { GitHistoryReader } from "./git-history-reader.ts";
 import {
-  buildChapterFilePath,
   callGitea,
   PUBLISH_BRANCH,
   requireOwningProject,
@@ -72,7 +71,12 @@ export interface ChapterVersionReadMethods {
   ): Promise<Page<ChapterVersionListItem>>;
   // 单版本正文：PG findByGitRef 取元数据 + Gitea getFile 取正文 + listCommits 取 message。
   // 版本未登记 / Gitea 取不到正文 → gitea.version_not_found；网络/5xx → gitea.unavailable。
-  getVersion(ctx: TenantContext, chapterId: ChapterId, sha: string): Promise<ChapterVersionContent>;
+  getVersion(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    sha: string,
+    options?: Readonly<GitRequestOptions>
+  ): Promise<ChapterVersionContent>;
   // 两版 diff：取两版正文在 TS 端算 unified（D11）；任一 sha 不存在 → gitea.version_not_found。
   diffVersions(
     ctx: TenantContext,
@@ -89,20 +93,20 @@ export function createChapterVersionReadMethods(
 ): ChapterVersionReadMethods {
   return {
     async listVersions(ctx, chapterId, query) {
-      // ① 短租户事务：校验章节属租户（not_found）+ 取建仓路径/章节号 + PG 版本分页（分页权威，§5.1-2）。
+      // ① 短租户事务：校验章节属租户（not_found）+ 取建仓路径/文件定位 + PG 版本分页（分页权威，§5.1-2）。
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, chapterId);
         // 项目软删 / 不存在 → 章节版本不可读（按 not_found 统一对外，见 requireOwningProject）。
         const project = await requireOwningProject(tx, chapter.projectId, chapterId);
         const page = await tx.chapterVersions.listVersions(chapterId, query);
-        return { page, gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
+        return { page, gitRepoPath: project.gitRepoPath, filePath: chapter.filePath };
       });
       // ② 空页不调 Gitea（无版本 → 无 message 可取，避免无谓的 gitea.unavailable 噪声）。
       if (read.page.items.length === 0) {
         return { items: [], nextCursor: read.page.nextCursor };
       }
       // ③ 事务外以页首 SHA 为历史锚点；同毫秒排序或孤儿可能让其他版本落在历史窗口外。
-      const filePath = buildChapterFilePath(read.chapterNumber);
+      const filePath = read.filePath;
       // items 非空（②已判），?. ?? 仅为 noUncheckedIndexedAccess 类型收窄；回退值实际不可达。
       const firstSha = read.page.items[0]?.gitRef ?? PUBLISH_BRANCH;
       const commits = await callGitea("listVersions commits", () =>
@@ -144,8 +148,9 @@ export function createChapterVersionReadMethods(
       return { items, nextCursor: read.page.nextCursor };
     },
 
-    async getVersion(ctx, chapterId, sha) {
-      // ① 短租户事务：校验章节 + 取版本行（未登记 → version_not_found）+ 建仓路径/章节号。
+    async getVersion(ctx, chapterId, sha, options) {
+      options?.executionSignal?.throwIfAborted();
+      // ① 短租户事务：校验章节 + 取版本行（未登记 → version_not_found）+ 建仓路径/文件定位。
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, chapterId);
         const version = await tx.chapterVersions.findByGitRef(chapterId, sha);
@@ -154,18 +159,22 @@ export function createChapterVersionReadMethods(
           throw new DomainError("gitea.version_not_found", { params: { chapter_id: chapterId, sha } });
         }
         const project = await requireOwningProject(tx, chapter.projectId, chapterId);
-        return { version, gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
+        return { version, gitRepoPath: project.gitRepoPath, filePath: chapter.filePath };
       });
       // ② 事务外并发取正文与 message，缩短版本读延迟。用 allSettled 等两路安全收口后显式裁决，保留串行时代
       // 的错误优先级：正文请求失败 > 正文 404(version_not_found) > message 请求失败；尤其正文 404 与 message
       // 失败同时发生时，不能被后者覆盖成 gitea.unavailable。
-      const filePath = buildChapterFilePath(read.chapterNumber);
+      const filePath = read.filePath;
+      options?.executionSignal?.throwIfAborted();
       const [fileResult, commitsResult] = await Promise.allSettled([
-        callGitea("getVersion getFile", () => deps.gitContentStore.getFile(read.gitRepoPath, filePath, sha)),
+        callGitea("getVersion getFile", () =>
+          deps.gitContentStore.getFile(read.gitRepoPath, filePath, sha, options)
+        ),
         callGitea("getVersion listCommits", () =>
-          deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 })
+          deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 }, options)
         )
       ]);
+      options?.executionSignal?.throwIfAborted();
       if (fileResult.status === "rejected") {
         const error: unknown = fileResult.reason;
         throw error;
@@ -185,14 +194,14 @@ export function createChapterVersionReadMethods(
     },
 
     async diffVersions(ctx, chapterId, baseSha, headSha) {
-      // ① 短租户事务：校验章节属租户 + 取建仓路径/章节号（diff 不要求 sha 已登记，按 Gitea 是否有正文判定）。
+      // ① 短租户事务：校验章节属租户 + 取建仓路径/文件定位（diff 不要求 sha 已登记，按 Gitea 是否有正文判定）。
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, chapterId);
         const project = await requireOwningProject(tx, chapter.projectId, chapterId);
-        return { gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
+        return { gitRepoPath: project.gitRepoPath, filePath: chapter.filePath };
       });
       // ② 事务外并行取两版正文。任一 null（404）→ version_not_found；任一抛错 → unavailable（Promise.all 短路）。
-      const filePath = buildChapterFilePath(read.chapterNumber);
+      const filePath = read.filePath;
       const [baseFile, headFile] = await callGitea("diffVersions getFile", () =>
         Promise.all([
           deps.gitContentStore.getFile(read.gitRepoPath, filePath, baseSha),

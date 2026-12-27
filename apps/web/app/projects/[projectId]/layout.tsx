@@ -11,6 +11,7 @@ import { ProjectBackups } from "../../../src/features/chapters/project-backups.t
 import { StageAdvanceWorkspace } from "../../../src/features/director/stage-advance-view.tsx";
 import { canonicalizeWorkspaceProjectId } from "../../../src/features/workspace/routes.ts";
 import { WorkspaceShell } from "../../../src/features/workspace/workspace-shell.tsx";
+import { showLocalCli } from "../../../src/server/local-cli.ts";
 
 export default async function ProjectWorkspaceLayout({
   children,
@@ -24,7 +25,7 @@ export default async function ProjectWorkspaceLayout({
   if (projectId === null) notFound();
   return (
     <StageAdvanceWorkspace projectId={projectId}>
-      <WorkspaceShell projectId={projectId}>
+      <WorkspaceShell projectId={projectId} localCli={showLocalCli()}>
         <ProjectBackups projectId={projectId} />
         {children}
       </WorkspaceShell>

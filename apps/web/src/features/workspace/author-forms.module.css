@@ -53,7 +53,8 @@
 }
 
 .forms fieldset details textarea {
-  font-family: monospace;
+  font: inherit;
+  line-height: 1.65;
 }
 
 .forms section[tabindex="-1"] {

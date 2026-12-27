@@ -13,7 +13,7 @@ import type { ChapterStatus, DraftSubstate } from "@narrative-maestro/shared";
 
 import type { ChapterId, Page, PageQuery, ProjectId, TenantId, VolumeId } from "../context.ts";
 import type { SaveDraftCommand } from "../domain/commands.ts";
-import type { ChapterRecord } from "../domain/records.ts";
+import type { ChapterRecord, SourceRange } from "../domain/records.ts";
 
 export type ChapterRecordPage = Page<ChapterRecord>;
 
@@ -40,7 +40,7 @@ export interface ChapterStatusTransition {
 }
 
 // 服务与仓储必须沿用同次作者意图和同一组预期值。
-export type DraftSaveInput = SaveDraftCommand;
+export type DraftSaveInput = SaveDraftCommand & { readonly draftSources?: readonly SourceRange[] | null };
 export interface DraftDiscardInput {
   chapterId: ChapterId;
   expectedDraftRevision: number;

@@ -31,13 +31,13 @@ export function OutlineDeleteAction({
   const failure = state.kind === "failed_closed" ? presentApiError(state.error) : null;
   if (state.kind === "ready" && !leaf) return null;
   return (
-    <section aria-label="删除大纲节点">
+    <section aria-label="删除大纲段落">
       {state.kind === "ready" ? (
         <>
           {state.error !== null ? <p role="alert">{presentApiError(state.error).message}</p> : null}
           {confirming && node !== null ? (
-            <div role="group" aria-label="确认删除叶子节点">
-              <p>确定删除“{node.title}”吗？此操作只删除该叶子节点。</p>
+            <div role="group" aria-label="确认删除段落">
+              <p>确定删除“{node.title}”吗？其他段落会保留。</p>
               <button
                 type="button"
                 disabled={disabled}
@@ -64,7 +64,7 @@ export function OutlineDeleteAction({
                 if (!disabled) setConfirming(true);
               }}
             >
-              删除节点
+              删除段落
             </button>
           )}
         </>
@@ -72,16 +72,16 @@ export function OutlineDeleteAction({
       {state.kind === "submitting" || state.kind === "reconciling" ? <p>正在确认删除结果…</p> : null}
       {state.kind === "settlement_pending" ? (
         <>
-          <p>删除结果尚未确认；继续确认会复用原操作身份。</p>
+          <p>还不能确定这段大纲是否已删除，请查看删除结果。</p>
           {state.current === null ? (
             <p role="alert">{presentApiError(state.readError).message}</p>
           ) : (
             <p>
-              权威树中仍存在“{state.current.title}”，revision {state.current.revision}。
+              大纲里还有“{state.current.title}”（第 {state.current.revision} 版）。
             </p>
           )}
           <button type="button" onClick={() => void controller.checkAgain()}>
-            重新读取
+            刷新
           </button>
           {state.current !== null ? (
             <button
@@ -91,15 +91,15 @@ export function OutlineDeleteAction({
                 if (!disabled) void controller.continueDelete();
               }}
             >
-              继续确认删除
+              查看删除结果
             </button>
           ) : null}
         </>
       ) : null}
       {state.kind === "has_children" ? (
         <>
-          <p role="alert">该节点已有子节点，请自底向上删除。</p>
-          {state.readError !== null ? <p role="alert">权威树刷新失败，请重新读取。</p> : null}
+          <p role="alert">这段大纲里还有其他段落，请先删除里面的段落。</p>
+          {state.readError !== null ? <p role="alert">大纲未能更新，请重新加载。</p> : null}
           <button
             type="button"
             onClick={() => {
@@ -111,21 +111,21 @@ export function OutlineDeleteAction({
           </button>
         </>
       ) : null}
-      {state.kind === "conflict" ? <p role="alert">节点已发生版本冲突，请先查看服务端版本。</p> : null}
+      {state.kind === "conflict" ? <p role="alert">这段大纲已在另一处修改，请先对比两个版本。</p> : null}
       {state.kind === "failed_closed" ? (
         <>
           <p role="alert">
             {failure?.errorCode === "outline.not_found"
               ? failure.message
-              : "删除结果无法安全确认，请重新查看节点。"}
+              : "还不能确认删除结果，请重新打开这段大纲。"}
           </p>
-          {state.readError != null ? <p role="alert">权威树刷新失败，请重新读取大纲。</p> : null}
+          {state.readError != null ? <p role="alert">暂时看不到更新后的大纲，请重新加载。</p> : null}
         </>
       ) : null}
       {state.kind === "succeeded" ? (
         <>
-          <p>{state.refreshError === null ? "节点已不在活动树中。" : "删除请求已确认。"}</p>
-          {state.refreshError !== null ? <p role="alert">删除已确认，但权威树刷新尚未完成。</p> : null}
+          <p>{state.refreshError === null ? "这段内容已从大纲中移除。" : "段落已删除。"}</p>
+          {state.refreshError !== null ? <p role="alert">段落已删除，正在更新大纲。</p> : null}
         </>
       ) : null}
     </section>

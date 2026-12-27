@@ -479,7 +479,7 @@ describe("Director turn controller", () => {
     expect(identities()).toEqual({ message: 1, key: 1 });
   });
 
-  it("GET 确认成功的通知中立即发送下一轮，不遗留上一轮 timer", async () => {
+  it("GET 只确认消息对，显式开启下一轮不遗留上一轮 timer", async () => {
     vi.useFakeTimers();
     const original = { client_message_id: id(1), content: "第一轮", response_mode: "sync" as const };
     const confirmed = pair(original);
@@ -497,7 +497,11 @@ describe("Director turn controller", () => {
     let next: Promise<void> | undefined;
     controller.subscribe(() => {
       const state = controller.getSnapshot();
-      if (!next && state.turn?.status === "succeeded" && !state.busy) next = controller.send("第二轮");
+      if (!next && state.turn?.status === "succeeded" && !state.busy) {
+        expect(state.turn.settlement).toBeNull();
+        expect(() => controller.send("第二轮")).toThrow(DirectorTurnControllerError);
+        next = controller.startNewTurn("第二轮");
+      }
     });
     await controller.send(original.content);
     await vi.advanceTimersByTimeAsync(0);
@@ -630,7 +634,7 @@ describe("Director turn controller", () => {
   });
 
   it("成功后的历史读取连续失败时，新 turn 不会抹掉已确认的上一对消息", async () => {
-    const { controller } = fixture({ readHistory: () => Promise.reject(new TypeError("历史读取失败")) });
+    const { controller } = fixture({ readHistory: () => Promise.reject(new TypeError("对话记录加载失败")) });
     await controller.send("第一条");
     const first = controller.getSnapshot().turn;
     expect(first?.view.kind).toBe("paired");

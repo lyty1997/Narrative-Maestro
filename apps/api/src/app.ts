@@ -9,37 +9,54 @@
  * 改工厂（而非模块级 app 单例）是为了注入依赖——生产用真 PG（server.ts），测试可注入真/假 service。
  */
 import { Hono } from "hono";
+import { CLI_GRANT_ACTIVITY_PATH } from "@narrative-maestro/shared";
 
 import type {
   AuthService,
   ChapterService,
+  CliService,
+  ValkeyClient,
   DirectorService,
   DirectorSideService,
   OutlineService,
   ProjectService,
   ReviewerService,
+  MaterialService,
   RuleService,
   WriterGenerationService
 } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
 import { authBoundary } from "./middleware/auth-boundary.ts";
+import { guardCliGrantKeys } from "./lib/idempotency.ts";
 import { csrfProtection } from "./middleware/csrf.ts";
 import { onError } from "./middleware/error-handler.ts";
 import { dynamicJsonBodyLimit } from "./middleware/json-body-limit.ts";
 import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
+import { createPreviewRoutes, previewRateLimit } from "./routes/cli-preview.ts";
+import { createCliRoutes } from "./routes/cli.ts";
+import {
+  createActivityRoutes,
+  createGrantRoutes,
+  createCatalogGrantRoutes,
+  createAuthorHistoryRoutes
+} from "./routes/cli-grants.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createOutlineRoutes } from "./routes/outlines.ts";
+import { createMaterialRoutes } from "./routes/materials.ts";
 import { createRuleRoutes } from "./routes/rules.ts";
 import type { AppEnv } from "./types.ts";
 
 export interface AppDeps {
+  readonly cliService?: CliService;
+  readonly valkeyClient?: Pick<ValkeyClient, "eval">;
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
+  readonly materialService: MaterialService;
   readonly ruleService: RuleService;
   readonly outlineService: OutlineService;
   readonly directorService: DirectorService;
@@ -55,13 +72,46 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 管线第一道（§4.1）：request-context（request_id / trace_id / 请求级 logger）。全路由适用。
   app.use("*", requestContext);
 
+  const cliEnabled = !deps.config.isProduction && deps.config.localCliEnabled;
+  if (cliEnabled && !deps.cliService) throw new Error("本机协作缺少授权服务");
+  if (cliEnabled && deps.cliService) app.route("/api/cli/v1", createCliRoutes(deps.cliService));
+
+  // 授权材料不可缓存，含认证、CSRF 和输入限制提前返回的失败。
+  for (const scopedPath of [
+    "/api/v1/projects/:projectId/director/messages",
+    ...(cliEnabled
+      ? [
+          CLI_GRANT_ACTIVITY_PATH,
+          "/api/v1/cli-pair-previews",
+          "/api/v1/cli-catalog-grants/*",
+          "/api/v1/projects/:projectId/cli-grants/*",
+          "/api/v1/projects/:projectId/cli-contributions/*"
+        ]
+      : [])
+  ]) {
+    app.use(scopedPath, async (c, next) => {
+      await next();
+      const { requestId, traceId } = c.get("requestContext");
+      c.res.headers.set("Cache-Control", "no-store");
+      c.res.headers.set("X-Request-Id", requestId);
+      c.res.headers.set("X-Trace-Id", traceId);
+    });
+  }
+
   // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
+  app.use("/api/auth/*", guardCliGrantKeys);
   app.use("/api/auth/*", dynamicJsonBodyLimit);
   app.route("/api/auth", createAuthLifecycleRoutes(deps));
 
-  // 草稿读取和三种可返回私稿冲突的写入统一禁止缓存。注册在认证之前以覆盖提前拒绝和 onError 响应。
-  for (const suffix of ["draft", "draft/discard", "publish"]) {
-    app.use(`/api/v1/chapters/:chapterId/${suffix}`, async (c, next) => {
+  // 在认证前登记，同时覆盖未登录、冲突和成功响应，防止同一浏览器换号后复用正文或目录。
+  for (const path of [
+    "/api/v1/projects/:projectId/director/writings/*",
+    "/api/v1/projects/:projectId/catalog",
+    "/api/v1/projects/:projectId/materials/*",
+    "/api/v1/chapters/:chapterId",
+    "/api/v1/chapters/:chapterId/*"
+  ]) {
+    app.use(path, async (c, next) => {
       await next();
       c.res.headers.set("Cache-Control", "no-store");
     });
@@ -71,13 +121,27 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 注册顺序即执行顺序：use 必须先于 route，否则中间件不覆盖后挂的路由。
   // 业务 DomainError → AppError 的翻译在全局 onError 里做（经 app.route 挂载的子 app handler 抛错直达根 onError）。
   app.use("/api/v1/*", authBoundary(deps.authService, deps.config));
+  if (cliEnabled) {
+    if (!deps.valkeyClient) throw new Error("本机协作缺少预览频控连接");
+    app.use("/api/v1/cli-pair-previews", previewRateLimit(deps.valkeyClient));
+  }
   app.use("/api/v1/*", csrfProtection(deps.config));
+  app.use("/api/v1/*", guardCliGrantKeys);
   app.use("/api/v1/*", dynamicJsonBodyLimit);
+  // 已经写入主会话的署名属于作者的历史。关掉外部协作只停用配对、授权和外部访问。
+  if (deps.cliService) app.route("/api/v1/projects", createAuthorHistoryRoutes(deps.cliService));
+  if (cliEnabled && deps.cliService) {
+    app.route("/api/v1/cli-pair-previews", createPreviewRoutes(deps.cliService));
+    app.route(CLI_GRANT_ACTIVITY_PATH, createActivityRoutes(deps.cliService, deps.config));
+    app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService, deps.config));
+    app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));
+  }
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
+  app.route("/api/v1/projects", createMaterialRoutes(deps.materialService));
   app.route("/api/v1/projects", createProjectRoutes(deps));
   app.route("/api/v1/outlines", createOutlineRoutes(deps));
-  app.route("/api/v1/chapters", createChapterRoutes(deps));
+  app.route("/api/v1/chapters", createChapterRoutes(deps, cliEnabled));
   app.route("/api/v1/rules", createRuleRoutes(deps));
 
   // healthz 保持裸 { ok, service }（基础设施健康检查，不走业务 envelope、不经 auth）。

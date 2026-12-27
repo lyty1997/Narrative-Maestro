@@ -58,7 +58,8 @@ export function outlinePatchBodyFromForm(
   form: OutlinePatchForm
 ): OutlinePatchRequest {
   const order = form.order_index.trim();
-  if (!/^\d+$/u.test(order)) throw new OutlinePatchInputError("排序值必须是非负整数。");
+  if (!/^\d+$/u.test(order) || Number(order) > 1_000_000)
+    throw new OutlinePatchInputError("排列顺序请填写 0 到 1000000 之间的整数。");
   const parsed = OutlinePatchRequestSchema.safeParse({
     revision: node.revision,
     ...(form.title === original.title ? {} : { title: form.title }),
@@ -66,9 +67,10 @@ export function outlinePatchBodyFromForm(
     ...(form.order_index === original.order_index ? {} : { order_index: Number(order) }),
     ...(form.metadata === original.metadata
       ? {}
-      : { metadata: parseFormJsonObject(form.metadata, "大纲元数据", OutlinePatchInputError) })
+      : { metadata: parseFormJsonObject(form.metadata, "段落补充说明", OutlinePatchInputError) })
   });
-  if (!parsed.success) throw new OutlinePatchInputError("大纲更新表单未通过校验。");
+  if (!parsed.success)
+    throw new OutlinePatchInputError("请检查标题和内容。标题最多 120 个字，正文最多 2 万个字。");
   const candidate = parsed.data;
   const body: OutlinePatchRequest = {
     revision: candidate.revision,

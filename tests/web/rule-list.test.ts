@@ -948,6 +948,22 @@ describe("Rule cursor list", () => {
     await expect(result).rejects.toBeInstanceOf(RuleListIdentityError);
   });
 
+  it("同号跨卷只筛章号可以有两份安排，指定了卷仍要唯一", () => {
+    const scope = { projectId: PROJECT, chapterNumber: 1, volumeId: null };
+    const entries = [rule(1), { ...rule(1, PROJECT, OTHER_VOLUME), id: rule(2).id }];
+    const page = { scope, items: entries, cursor: null, next_cursor: null };
+    expect(projectAuthoritativeRules({ pages: [page], pageParams: [null] }, scope)).toEqual(entries);
+    const one = { ...scope, volumeId: VOLUME };
+    expect(() =>
+      projectAuthoritativeRules(
+        {
+          pages: [{ ...page, scope: one, items: [rule(1), { ...rule(1), id: rule(2).id }] }],
+          pageParams: [null]
+        },
+        one
+      )
+    ).toThrow(RuleListProjectionError);
+  });
   it("投影保持后端顺序并拒绝重复、乱序、断链或跨筛选页", () => {
     const scope = { projectId: PROJECT, chapterNumber: null, volumeId: null };
     const first: RuleListPage = { scope, items: [rule(1), rule(2)], cursor: null, next_cursor: "next" };

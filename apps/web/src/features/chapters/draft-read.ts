@@ -28,7 +28,7 @@ const readDraftEndpoint = defineEndpoint({
 
 export class DraftReadMismatchError extends Error {
   override readonly name = "DraftReadMismatchError";
-  constructor(message = "工作稿与当前章节信息不一致，请重新读取。") {
+  constructor(message = "工作稿与当前章节信息不一致，请刷新。") {
     super(message);
   }
 }

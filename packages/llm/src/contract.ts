@@ -149,6 +149,7 @@ export interface MeteredLlmCallInput {
 }
 
 export interface MeteredLlmCallResult {
+  finishReason: LlmProviderFinishReason;
   callId: UUIDv7;
   usageEventId: UUIDv7;
   attemptNo: number;

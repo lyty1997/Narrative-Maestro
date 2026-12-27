@@ -12,14 +12,14 @@ import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import type { DecisionControls } from "./use-reviewer.ts";
 import styles from "./review.module.css";
 
-const choices = { APPROVED: "确认通过", REVISING: "修改章节", BLOCKED: "阻塞并修复上游" } satisfies Record<
+const choices = { APPROVED: "确认通过", REVISING: "修改章节", BLOCKED: "暂停自动生成" } satisfies Record<
   ReviewDecision,
   string
 >;
 const consequences = {
   APPROVED: "只通过上方的正式正文。",
-  REVISING: "章节将退回修改，下一步由作者发起重新生成。",
-  BLOCKED: "本章将暂停，暂不能编辑或重新生成。修改大纲或本章安排后，本章也不会自动恢复。"
+  REVISING: "章节将退回修改，你可以继续手写。",
+  BLOCKED: "本章将暂停自动生成，仍可手写。修改大纲或本章安排不会自动恢复生成。"
 } satisfies Record<ReviewDecision, string>;
 
 export function DecisionArea({
@@ -56,9 +56,7 @@ export function DecisionArea({
       {message ? <p role={alert ? "alert" : "status"}>{message}</p> : null}
       {action.kind === "none" ? null : action.kind === "choose" ? (
         <>
-          <p>
-            审核建议仅供参考。选「修改章节」会退回本章，下一步是整章重新生成。想亲手改字，请取消决定后到下方编辑正文。
-          </p>
+          <p>这次决定只针对送审的正式版。想继续写，可以选“修改章节”。</p>
           <div className={styles["actions"]} role="group" aria-label="选择本次决定">
             {action.decisions.map((value) => (
               <button
@@ -78,8 +76,8 @@ export function DecisionArea({
               {consequences[action.selected]}
               {action.hasDraft
                 ? action.selected === "APPROVED"
-                  ? "工作稿 B 将保留，不会发布或通过。"
-                  : "工作稿 B 将保留，但暂不可编辑。"
+                  ? "工作稿会保留，这次不会一起通过。"
+                  : "工作稿会保留，继续编辑时可以查看变化。"
                 : null}
             </p>
           ) : null}
@@ -112,7 +110,7 @@ export function DecisionArea({
           }}
         >
           {action.kind === "refresh"
-            ? "重新读取最新章节"
+            ? "查看最新章节"
             : action.kind === "continue"
               ? "继续确认"
               : state.kind === "busy"

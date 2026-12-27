@@ -14,6 +14,7 @@ import {
 } from "@narrative-maestro/shared";
 
 import type { IdempotencyKey } from "../../api/idempotency.ts";
+import { equalOperationJson, freezeOperationJson } from "../../api/operation-utils.ts";
 import {
   DirectorHistoryIntegrityError,
   DirectorMessageIndex,
@@ -113,7 +114,8 @@ function optimisticView(body: DirectorTurnIntent["body"]): Extract<TurnView, { k
 export function startDirectorTurn(event: Start): DirectorTurnState {
   if (!event.key.startsWith("director.message.create:"))
     throw new TypeError("Director 发送意图的幂等 key 作用域不符");
-  const body = Object.freeze(DirectorTurnBodySchema.parse(event.body));
+  const body = DirectorTurnBodySchema.parse(event.body);
+  freezeOperationJson(body);
   return Object.freeze({
     status: "optimistic",
     conflict: null,
@@ -168,7 +170,11 @@ function checkIncompleteResponse(state: OpenState, event: SyncEvent): DirectorTu
   const headerTask = DirectorMessageCreateResponseSchema.shape.task_id.safeParse(field("task_id")).data;
   const { client_message_id: id, content } = state.intent.body;
   if (
-    (user && (user.role !== "user" || user.id !== id || user.content !== content)) ||
+    (user &&
+      (user.role !== "user" ||
+        user.id !== id ||
+        user.content !== content ||
+        !equalOperationJson(user.workspace, state.intent.body.workspace))) ||
     (reply && (reply.role !== "director" || reply.reply_to_message_id !== id))
   )
     return conflict(state, event, "intent_mismatch", id);
@@ -239,7 +245,12 @@ function observe(state: OpenState, event: Observation): DirectorTurnState {
     return conflict(state, event, "intent_mismatch", body.client_message_id);
   if (history === state.history && settlement === state.settlement) return state;
   const user = history.messageById(body.client_message_id);
-  if (user && (user.role !== "user" || user.content !== body.content))
+  if (
+    user &&
+    (user.role !== "user" ||
+      user.content !== body.content ||
+      !equalOperationJson(user.workspace, body.workspace))
+  )
     return conflict(state, event, "intent_mismatch", user.id);
   const candidate = history.replyToUser(body.client_message_id) ?? null;
   let view = state.view;
@@ -273,8 +284,7 @@ function nextState(state: DirectorTurnState, event: DirectorTurnEvent): Director
       const body = DirectorTurnBodySchema.safeParse(event.body);
       return body.success &&
         state.intent.key === event.key &&
-        state.intent.body.client_message_id === body.data.client_message_id &&
-        state.intent.body.content === body.data.content
+        equalOperationJson(state.intent.body, body.data)
         ? state
         : conflict(state, event, "intent_mismatch");
     }

@@ -4,6 +4,7 @@
  * 文件摘要：以实际章节服务、Hono 和隔离 PostgreSQL 验证详情与草稿读写边界。
  */
 
+import { createUnexpectedMaterialService } from "../helpers/chapter-service.ts";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -329,6 +330,7 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
     });
     const authService = createAuthService({ withSystemTransaction, sessionTtlMs: config.session.ttlMs });
     const app = createApp({
+      materialService: createUnexpectedMaterialService(),
       authService,
       chapterService,
       projectService: {
@@ -341,6 +343,7 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
       ruleService: { createRule: unexpected, listRules: unexpected, patchRule: unexpected },
       outlineService: createUnexpectedOutlineService(),
       directorService: {
+        getWriting: unexpected,
         listMessages: unexpected,
         createMessage: unexpected,
         advanceStage: unexpected,
@@ -633,6 +636,7 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
         ...before,
         draftRevision: 3,
         draftContentTemp: null,
+        draftSources: null,
         draftSessionId: null,
         draftBaseChapterRevision: null,
         draftBaseGitRef: null,
@@ -697,6 +701,18 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
       await stale();
       expect(await row()).toEqual(newer);
       expect(await snapshots()).toEqual(frozen);
+      await withTenantTransaction(ctx, async (db) => {
+        const target = { projectId, materialId: chapterId, kind: "manuscript" as const };
+        const page = await db.materials.listHistory(target, { limit: 20 });
+        const kept = page.items.filter((item) => item.operation === "before_discard");
+        expect(kept).toHaveLength(1);
+        const snap = kept[0]?.snapshotId;
+        if (!snap) throw new Error("缺少准确丢弃前副本");
+        expect(await db.materials.readSnapshot(target, snap)).toMatchObject({
+          original: { content, draftSessionId: session, revision: 2 },
+          sourceRanges: before.draftSources
+        });
+      });
       const events = await withTenantTransaction(ctx, (db) =>
         db.eventStore.list({ entityRef: { kind: "chapter", id: chapterId }, limit: 10 })
       );
@@ -1066,8 +1082,13 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
     };
     await reject(other, 404, "chapter.not_found");
     expect(await row()).toEqual(before);
-    for (const status of ["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"]) {
-      const substate = status === "DRAFTING" ? "paused" : null;
+    // BACKLOG 仍带正式引用，或直写暂停缺证、尚未结束，不能丢弃。
+    for (const [status, substate] of [
+      ["BACKLOG", null],
+      ["DRAFTING", "paused"],
+      ["DRAFTING", "streaming"],
+      ["DRAFTING", "done"]
+    ] as const) {
       await client.system`UPDATE chapters SET status=${status}, draft_substate=${substate} WHERE id=${chapterId}`;
       const unchanged = await row();
       await reject(owner, 422, "chapter.edit_not_allowed");

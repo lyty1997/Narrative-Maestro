@@ -29,7 +29,7 @@ export function CopyText({
       await navigator.clipboard.writeText(text);
       if (attempt.current === current) setMessage(success);
     } catch {
-      if (attempt.current === current) setMessage("无法复制，请手动选择文字。");
+      if (attempt.current === current) setMessage("无法复制，请检查浏览器的剪贴板权限。");
     }
   }
   return (

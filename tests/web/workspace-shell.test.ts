@@ -185,7 +185,7 @@ describe("WorkspaceShellView", () => {
     expect(within(navigation).getByText("安排每章写什么")).toBeVisible();
     expect(screen.getByText(/AI 回复、起草和审核使用示例/u)).toBeVisible();
     expect(screen.queryByText(/项目上下文已锁定|当前模块 · RULES/u)).toBeNull();
-    expect(within(navigation).getByRole("link", { name: "创作规则" })).toHaveAttribute(
+    expect(within(navigation).getByRole("link", { name: "章节安排" })).toHaveAttribute(
       "aria-current",
       "page"
     );
@@ -211,7 +211,7 @@ describe("WorkspaceShellView", () => {
         children: createElement("section", {}, "规则业务插槽")
       })
     );
-    expect(screen.getByRole("link", { name: "创作规则" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "章节安排" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", { name: "展开工作台导航" })).toHaveAttribute("aria-expanded", "false");
   });
 
@@ -347,7 +347,7 @@ describe("WorkspaceProjectBoundary", () => {
     expect(loadingMain).not.toBeNull();
     expect(loadingShell.querySelector('[data-workspace-loading-slot="account-action"]')).not.toBeNull();
     expect(loadingShell.querySelectorAll("a, button")).toHaveLength(0);
-    expect(screen.getByText("正在打开项目工作台")).toBeVisible();
+    expect(screen.getByText("正在打开作品")).toBeVisible();
     expect(screen.queryByTestId("project-context")).not.toBeInTheDocument();
 
     view.rerender(
@@ -383,8 +383,8 @@ describe("WorkspaceProjectBoundary", () => {
         })
       })
     );
-    expect(screen.getByText("找不到该项目")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "返回项目列表" }));
+    expect(screen.getByText("找不到这本书")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "返回作品列表" }));
     expect(back).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("project-context")).not.toBeInTheDocument();
 
@@ -434,7 +434,7 @@ describe("WorkspaceProjectBoundary", () => {
         query: querySnapshot({ project: projectResource({ id: OTHER_PROJECT_ID }) })
       })
     );
-    expect(screen.getByText("项目工作台身份异常")).toBeVisible();
+    expect(screen.getByText("无法确认要打开的作品")).toBeVisible();
     expect(screen.queryByTestId("project-context")).not.toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "创作模块" })).not.toBeInTheDocument();
   });

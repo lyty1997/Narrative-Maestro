@@ -32,13 +32,13 @@ export function parseFormJsonObject(
   field: string,
   InputError: new (message: string) => Error
 ): Record<string, unknown> {
-  const invalid = () => new InputError(`${field}必须是有效的 JSON 对象。`);
+  const invalid = () => new InputError(`暂时无法读取${field}，请重新打开后再试。`);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text, (_key: string, value: unknown) => {
       // 嵌套的长编号在 JSON.parse 时就可能被舍入，不能再用它比较草稿或生成写入身份。
       if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value))
-        throw new InputError(`${field}中的数字超出安全整数范围，请将长编号写成字符串。`);
+        throw new InputError(`${field}中有一串过长的数字，无法原样保存。`);
       return value;
     });
   } catch (error: unknown) {

@@ -20,7 +20,10 @@ import type {
 import { DomainError } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
@@ -120,10 +123,12 @@ const DECIDED_CHAPTER: ChapterRecord = {
   projectId: IDS.project,
   volumeId: IDS.volume,
   chapterNumber: 1,
+  filePath: "chapters/v01/ch001.md",
   title: "旧宅钟声",
   status: "APPROVED",
   draftSubstate: null,
   gitRef: GIT_REF,
+  currentVersionId: null,
   storyArcId: null,
   summary: null,
   draftContentTemp: null,
@@ -164,12 +169,14 @@ function buildApp(
   chapterOverrides: Readonly<Partial<ChapterService>> = {}
 ) {
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     projectService,
     chapterService: { ...chapterService, ...chapterOverrides },
     ruleService,
     outlineService: createUnexpectedOutlineService(),
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

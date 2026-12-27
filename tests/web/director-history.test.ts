@@ -69,6 +69,27 @@ function history(...pages: DirectorHistoryPage[]): DirectorHistory {
 }
 
 describe("Director 权威消息索引", () => {
+  it("跨页重复的整组问答不可换署名，原件与声明都相同才可合并", () => {
+    const items = [{ ...reply, sequence: 2 }, user];
+    const origins = items.map(({ id }) => ({
+      id,
+      source: "external_cli" as const,
+      executor: "codex" as const
+    }));
+    const recent = { ...first, items, origins };
+    const earlier = { ...last, items, origins };
+    expect(history(recent, earlier).origin(reply.id)?.executor).toBe("codex");
+    for (const other of [
+      { source: "external_cli", executor: "antigravity" },
+      { source: "platform", executor: null }
+    ] as const) {
+      const changed = { ...earlier, origins: origins.map(({ id }) => ({ id, ...other })) };
+      expect(() => history(recent, changed)).toThrow(
+        expect.objectContaining({ reason: "conflicting_message", messageId: reply.id })
+      );
+    }
+  });
+
   it("跨页重叠只留一行，同 sequence 按 id 排序，旧快照保持 unresolved", () => {
     const partial = history(first);
     const full = history(first, last);

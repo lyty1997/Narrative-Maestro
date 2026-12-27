@@ -5,5 +5,6 @@
  */
 
 export interface TenantMemberReader {
+  billingTimezone(): Promise<string>;
   isCurrentTenantMember(userId: string): Promise<boolean>;
 }

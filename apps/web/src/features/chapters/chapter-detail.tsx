@@ -33,7 +33,7 @@ export interface ChapterDetailSlotProps {
   // 只允许原操作从新一轮读取恢复。保留的快照不能授权写入。
   readonly allowWriterRecovery?: boolean;
   readonly onWriterReceivingChange?: (receiving: boolean) => void;
-  // 仅保留当前编辑期在自动保存回读期间的本地输入，仍由 interactive 约束全部写命令。
+  // 保留当前编辑期在自动保存回读及在审轮询期间的本地输入，仍由 interactive 约束全部写命令。
   readonly onEditorInputChange?: (saving: boolean) => void;
 }
 
@@ -138,8 +138,8 @@ function ChapterReadFailure({
     return (
       <AppStateFrame
         eyebrow="章节详情"
-        title="章节读取失败"
-        description="章节数据格式不符合要求，暂时无法显示。请联系维护者。"
+        title="未能打开章节"
+        description="暂时无法显示这一章，请稍后再试。"
         tone="danger"
         role="alert"
         actions={[]}
@@ -149,7 +149,7 @@ function ChapterReadFailure({
     {
       kind: "action",
       id: "retry-chapter-detail",
-      label: "重新读取",
+      label: "刷新",
       intent: "primary",
       onSelect: () => {
         void refetch().catch(() => undefined);
@@ -160,18 +160,16 @@ function ChapterReadFailure({
     return (
       <AppStateFrame
         eyebrow="章节详情"
-        title={refreshTimedOut ? "章节信息刷新超时" : "章节读取失败"}
+        title={refreshTimedOut ? "章节信息刷新超时" : "未能打开章节"}
         description={
-          refreshTimedOut
-            ? "当前显示的是上次读取的版本。请重新读取后继续操作。"
-            : "章节信息接收中断，请重新读取。"
+          refreshTimedOut ? "当前显示的是上次打开的版本。刷新后即可继续。" : "加载章节时连接中断，请刷新。"
         }
         tone="warning"
         role="alert"
         actions={actions}
       />
     );
-  return <AppState model={{ kind: "error", title: "章节读取失败", error, actions }} />;
+  return <AppState model={{ kind: "error", title: "未能打开章节", error, actions }} />;
 }
 
 export function MissingChapter(): React.ReactElement {
@@ -180,7 +178,7 @@ export function MissingChapter(): React.ReactElement {
       model={{
         kind: "not_found",
         title: "找不到该章节",
-        description: "章节可能已删除，或不属于当前项目。",
+        description: "这一章可能已经删除，或在另一本书里。",
         actions: []
       }}
     />
@@ -197,11 +195,7 @@ function chapterActivity(chapter: Readonly<ChapterResource> | null) {
         : chapter.status === "BACKLOG"
           ? "尚未开始"
           : "未在生成",
-    recentSaveStatus: chapter.has_unpublished_draft
-      ? "有云端草稿"
-      : chapter.git_ref
-        ? "已有正式版"
-        : "尚无正文"
+    recentSaveStatus: chapter.has_unpublished_draft ? "有草稿" : chapter.git_ref ? "已有正式版" : "尚无正文"
   };
 }
 
@@ -222,8 +216,8 @@ function ProjectChapterDetail({
       <AppState
         model={{
           kind: "loading",
-          title: "正在读取章节",
-          description: "正在核对当前项目的章节信息。",
+          title: "正在加载章节",
+          description: "正在打开这一章。",
           skeletonRows: 3
         }}
       />
@@ -273,16 +267,16 @@ function ProjectChapterDetail({
         <h1 id="chapter-detail-title">{chapter.title}</h1>
         <p className={styles["badges"]}>
           <span data-tone={status.tone}>{status.label}</span>
-          {chapter.has_unpublished_draft ? <span data-tone="warning">有未发布草稿</span> : null}
+          {chapter.has_unpublished_draft ? <span data-tone="warning">有工作稿</span> : null}
         </p>
       </header>
       {query.retainedChapter !== null && query.fetchStatus !== "idle" ? (
         <p className={styles["refresh"]} role="status">
           {writerReceiving
-            ? "正在刷新章节信息，仍可停止接收。"
+            ? "正在更新章节，你仍可以关闭预览。"
             : editorInput && query.isFetching
               ? "正在核对草稿，仍可在本页输入。"
-              : "正在刷新章节信息，操作暂不可用。"}
+              : "正在更新章节，请稍候。"}
         </p>
       ) : null}
       <details className={styles["summary"]}>
@@ -295,23 +289,15 @@ function ProjectChapterDetail({
             <dd>{draft.label}</dd>
           </div>
           <div>
-            <dt>章节 ID</dt>
-            <dd>{chapter.id}</dd>
-          </div>
-          <div>
-            <dt>分卷 ID</dt>
-            <dd>{chapter.volume_id}</dd>
-          </div>
-          <div>
             <dt>章节版本</dt>
             <dd>{chapter.revision}</dd>
           </div>
           <div>
-            <dt>已发布版本</dt>
+            <dt>正式版</dt>
             <dd>{chapter.git_ref === null ? "暂无" : "已有"}</dd>
           </div>
           <div>
-            <dt>未发布草稿</dt>
+            <dt>工作稿</dt>
             <dd>{chapter.has_unpublished_draft ? "有" : "无"}</dd>
           </div>
           <div>
@@ -336,7 +322,7 @@ function ProjectChapterDetail({
       {chapter.status === "BLOCKED" && query.chapter ? (
         <aside className={styles["blocked"]} aria-label="本章已暂停">
           <p>
-            本章已暂停，暂不能编辑或重新生成。可以先检查故事大纲和本章安排。保存这些修改不会自动恢复本章。
+            本章已暂停自动生成。你可以继续写工作稿，也可以检查故事大纲和本章安排。保存修改不会自动恢复生成。
           </p>
           <Link href={workspaceModulePath(projectId, "outline")}>查看大纲</Link>
           <Link href={workspaceModulePath(projectId, "rules")}>查看本章安排</Link>

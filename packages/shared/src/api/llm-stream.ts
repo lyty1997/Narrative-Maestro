@@ -63,6 +63,7 @@ export const WRITER_ORCHESTRATION_STREAM_ERROR_CODES = [
   "writer.lease_lost",
   "chapter.revision_conflict",
   "chapter.git_ref_conflict",
+  "rule.not_found",
   "content_safety.generated_blocked",
   "gitea.unavailable",
   "system.dependency_unavailable",
@@ -153,6 +154,7 @@ const WriterErrorParamsSchema = z
       });
     }
   });
+const WriterAssignmentErrorParamsSchema = z.strictObject({ rule_id: UuidSchema });
 export const WriterErrorPayloadSchema = z
   .object({
     error_code: WriterStreamErrorCodeSchema,
@@ -163,6 +165,12 @@ export const WriterErrorPayloadSchema = z
   })
   .strict()
   .superRefine((payload, ctx) => {
+    if (
+      payload.error_code === "rule.not_found" &&
+      (payload.retryable || !WriterAssignmentErrorParamsSchema.safeParse(payload.params).success)
+    ) {
+      ctx.addIssue({ code: "custom", message: "安排归属冲突不可重试，且仅可返回请求的 rule_id" });
+    }
     const requiresTerms = payload.error_code === "content_safety.generated_blocked";
     const hasTerms = payload.blocked_terms !== undefined;
     const hasTruncated = payload.blocked_terms_truncated !== undefined;

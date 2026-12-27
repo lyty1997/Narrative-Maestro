@@ -58,13 +58,12 @@ import {
   SHA,
   OTHER,
   TASK,
-  VOLUME,
   writerRule,
   writerReviewed,
   writerReviewing
 } from "../helpers/writer-fixture.ts";
 import { latest, revision, BASE, versionBody, historyReply } from "../helpers/versions.ts";
-import { writerFailure, writerJson } from "../helpers/writer-stream.ts";
+import { planReply, writerFailure, writerJson } from "../helpers/writer-stream.ts";
 import { delayedRead } from "../helpers/browser-chapter-locks.ts";
 
 const cleanups: (() => void)[] = [];
@@ -80,7 +79,7 @@ const versions = qk.chapterVersions(CHAPTER);
 const metadata = qk.chapter(CHAPTER, false);
 const content = qk.chapter(CHAPTER, true);
 const selected = qk.chapterVersionContent(CHAPTER, BASE);
-const ruleKey = qk.rules(PROJECT, { volume_id: VOLUME, chapter_number: 4 });
+const ruleKey = qk.chapterRule(PROJECT, CHAPTER);
 const otherDraft = qk.chapterDraft(OTHER);
 const decision = "恢复渡口";
 const endpoint = api + "/revert";
@@ -202,6 +201,14 @@ describe("#216 冻结意图与刷新", () => {
     expect(f.posts[0]?.body.commit_message).toBe("[author] revert: " + "𠮷".repeat(143));
     expect(f.expectState("succeeded").result.current).toBe(forward.sha);
   });
+  it("回退按已确认的跨卷安排生成送审依据", async () => {
+    const f = fixture();
+    f.server.rule = () => planReply(writerRule({ volume_id: OTHER, chapter_number: 18 }), "confirmed");
+    const ready = await f.prepare();
+    await f.controller.confirm(ready, decision, true);
+    expect(f.expectState("succeeded").result.current).toBe(forward.sha);
+    expect(f.posts[0]?.body).toMatchObject({ review_rule_id: RULE, review_rule_revision: 7 });
+  });
   it.each(["USER_REVIEW", "APPROVED"] as const)(
     "从 %s 恢复新版本，失效不触碰已读目标，正文和草稿均重读",
     async (status) => {
@@ -218,9 +225,8 @@ describe("#216 冻结意图与刷新", () => {
       expect(ready.policy).toMatchObject({ canDisable: true, defaultSubmit: true, forced: false });
       expect(f.key).not.toHaveBeenCalled();
       expect(f.paths.filter((p) => p === info)).toHaveLength(2);
-      const rule = f.paths.find((p) => p.includes("/rules?"));
-      expect(rule).toContain("chapter_number=4");
-      expect(rule).toContain("volume_id=" + VOLUME);
+      const rule = f.paths.find((p) => p.endsWith("/plan"));
+      expect(rule).toBe("/api/v1/chapters/" + CHAPTER + "/plan");
       const target = f.client.getQueryData(selected);
       const begin = f.paths.length;
       await Promise.all([
@@ -720,7 +726,7 @@ describe("#216 读取真实现状，保留所有草稿字段", () => {
     "跨章草稿",
     "缺失草稿",
     "保存先行",
-    "重新读取"
+    "刷新"
   ] as const)("%s 时已知成功只补读，不重发回退", async (reason) => {
     const f = fixture();
     const ready = await f.prepare();
@@ -747,9 +753,9 @@ describe("#216 读取真实现状，保留所有草稿字段", () => {
       f.server.draft = () => writerJson({ ...draftSamples.known, chapter_id: OTHER });
     if (reason === "缺失草稿") f.server.draft = () => writerJson(draftSamples.absent);
     if (reason === "保存先行") f.state.draft = saved;
-    if (reason === "重新读取") f.server.draft = () => pending.promise;
+    if (reason === "刷新") f.server.draft = () => pending.promise;
     const confirm = f.controller.confirm(ready, decision, submit);
-    if (reason === "重新读取") {
+    if (reason === "刷新") {
       await vi.waitFor(() => {
         expect(f.paths).toContain(draft);
       });

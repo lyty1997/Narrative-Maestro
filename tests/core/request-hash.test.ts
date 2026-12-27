@@ -11,8 +11,61 @@
 import { describe, expect, it } from "vitest";
 
 import { computeRequestHash } from "@narrative-maestro/core";
+import { OPERATION_TYPES } from "@narrative-maestro/shared";
 
 describe("computeRequestHash（§7.1）", () => {
+  it("作者确认、留稿和采纳以目标、原件、依据和码点范围区分请求", () => {
+    const input = {
+      projectId: "p",
+      materialId: "m",
+      revision: 1,
+      chapterId: "c",
+      chapterRevision: 3,
+      draftRevision: 2,
+      gitRef: "x",
+      candidateId: "w",
+      action: "replace",
+      source: { start: 0, end: 2 },
+      target: { start: 1, end: 3 }
+    };
+    const operations = ["material.confirm", "material.version.create", "chapter.draft.adopt"] as const;
+    const hashes = operations.map((operation) => computeRequestHash(operation, input));
+    expect(new Set(hashes).size).toBe(operations.length);
+    for (const change of [
+      { projectId: "p2" },
+      { materialId: "m2" },
+      { revision: 2 },
+      { chapterId: "c2" },
+      { chapterRevision: 4 },
+      { draftRevision: 3 },
+      { gitRef: "y" },
+      { candidateId: "w2" },
+      { action: "insert" },
+      { source: { start: 1, end: 2 } },
+      { target: { start: 1, end: 4 } }
+    ]) {
+      for (const operation of operations) {
+        expect(computeRequestHash(operation, { ...input, ...change })).not.toBe(
+          computeRequestHash(operation, input)
+        );
+      }
+    }
+  });
+  it("本机协作的不同动作、授权、依据和原文各自影响摘要", () => {
+    const input = { grantId: "g", basisId: "b", kind: "draft", text: "线索\r\n " };
+    const commands = OPERATION_TYPES.filter((name) => name.startsWith("cli."));
+    expect(new Set(commands.map((name) => computeRequestHash(name, input))).size).toBe(commands.length);
+    const hash = computeRequestHash("cli.contribution.create", input);
+    for (const change of [
+      { grantId: "g2" },
+      { basisId: "b2" },
+      { kind: "discussion" },
+      { text: "线索\r\n" },
+      { text: "线索\n " }
+    ]) {
+      expect(computeRequestHash("cli.contribution.create", { ...input, ...change })).not.toBe(hash);
+    }
+  });
   it("同 operationType + 同输入 → 同 hash（确定性）", () => {
     const a = computeRequestHash("project.create", { title: "x", templateId: "xuanhuan" });
     const b = computeRequestHash("project.create", { title: "x", templateId: "xuanhuan" });

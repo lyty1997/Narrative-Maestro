@@ -9,11 +9,13 @@ import * as React from "react";
 import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
-import { editableStatus } from "../chapters/draft-basis.ts";
+import { offersVersionSave } from "./startup.ts";
+import { canReadDraft } from "../chapters/draft-basis.ts";
 import { useChapterWriting } from "../chapters/writing-context.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
+import { DraftProposals } from "./draft-proposals.tsx";
 import { DraftConflictPanel } from "./conflict-panel.tsx";
-import { canRequestDiscard } from "./discard.ts";
+import { canRequestDiscard, undoNotice } from "./discard.ts";
 import { DiscardDialog } from "./discard-dialog.tsx";
 import { DraftBanner, LocalPrivacy } from "./draft-banner.tsx";
 import { basisLabel } from "./draft-conflict.ts";
@@ -60,10 +62,11 @@ export function EditorPane({
   const first = React.useRef(true);
   const heading = React.useRef<HTMLHeadingElement>(null);
   const busy = !publish || !discard || !canRequestPublish(publish.state) || !canRequestDiscard(discard.state);
-  const current = slot.interactive && editableStatus(slot.chapter.status) && session.matches(view);
+  const current = slot.interactive && canReadDraft(slot.chapter) && session.matches(view);
   const free = current && !busy && !view.borrowed;
   const writable =
     free && (state.kind === "ready" || state.kind === "saving") && !state.conflict && !!state.edit;
+  const offerVersion = state.kind !== "stopped" && offersVersionSave(state.snapshot);
   const canPublish = writable && !pending && sync.canPublish(state.edit);
   const canDiscard = free && !pending && (state.kind === "ready" || state.kind === "conflict");
   const { asking, exit, dialog } = useEditorExit({
@@ -73,38 +76,45 @@ export function EditorPane({
     publish,
     discard,
     canPublish,
+    offerVersion,
     pending,
     canDiscard
   });
   const active = writable && !asking;
   const activeNow = React.useCallback(() => session.canWrite(view), [session, view]);
-  const savingInput =
-    state.kind === "saving" &&
+  // 轮询开始前就通知父层保留输入焦点，避免第一个刷新帧把正文置为 inert。
+  const reviewInput =
+    state.kind === "ready" &&
+    state.snapshot.status === "REVIEWING" &&
+    slot.chapter.status === "REVIEWING" &&
+    (current || session.observingReview(view));
+  const retainingInput =
+    (state.kind === "saving" || reviewInput) &&
     !busy &&
     !view.borrowed &&
     !asking &&
-    editableStatus(slot.chapter.status) &&
+    canReadDraft(slot.chapter) &&
     session.owns(view) &&
     !!state.edit &&
     sync.canInput(state.edit);
-  const inputAllowed = active || savingInput;
+  const inputAllowed = active || retainingInput;
   const canInput = React.useCallback(() => session.canInput(view), [session, view]);
   const { onEditorInputChange } = slot;
   React.useLayoutEffect(() => {
     session.block(!inputAllowed);
   }, [session, inputAllowed]);
   React.useLayoutEffect(() => {
-    if (!savingInput || !onEditorInputChange) return;
+    if (!retainingInput || !onEditorInputChange) return;
     onEditorInputChange(true);
     return () => {
       onEditorInputChange(false);
     };
-  }, [onEditorInputChange, savingInput]);
+  }, [onEditorInputChange, retainingInput]);
 
   React.useLayoutEffect(() => {
     if (busy || view.borrowed || asking || !slot.interactive || session.signal.aborted) return;
     if (state.kind === "stopped") {
-      finish(<p role="alert">编辑权已结束，请重新进入并核对最新稿件。</p>);
+      finish(<p role="alert">本页已停止编辑。请重新打开这一章，查看最新稿件。</p>);
       return;
     }
     const seen = state.conflict?.current ?? state.snapshot;
@@ -112,6 +122,7 @@ export function EditorPane({
     // 把本次保存读回的临时版本交还控制器。外部审批、回退或另一设备的进展须重新裁决。
     const changed =
       chapter.status !== seen.status ||
+      chapter.draft_substate !== seen.draftSubstate ||
       chapter.revision !== seen.baseline.chapter_revision ||
       chapter.draft_revision !== seen.baseline.draft_revision ||
       chapter.git_ref !== seen.baseline.base_git_ref;
@@ -121,7 +132,7 @@ export function EditorPane({
         finish(
           <p role="status">
             章节或草稿版本已更新。已保留工作稿，
-            {editableStatus(chapter.status) ? "重新编辑前请核对依据。" : "当前状态暂不能编辑。"}
+            {canReadDraft(chapter) ? "请先确认要保留哪一版。" : "这一章暂时无法编辑。"}
           </p>
         );
       return;
@@ -141,6 +152,8 @@ export function EditorPane({
   if (state.kind === "stopped") return null;
   const { edit, snapshot } = state;
   const visible = state.conflict?.current ?? snapshot;
+  const offerSave =
+    writable && (state.dirty || (!visible.draft.has_unpublished_draft && visible.published === null));
   const awaiting =
     publish?.state.kind === "unknown" ||
     publish?.state.kind === "read_failed" ||
@@ -152,15 +165,38 @@ export function EditorPane({
         编辑章节正文
       </h2>
       <div className={styles["actions"]} role="group" aria-label="工作稿操作">
+        {offerSave ? (
+          <button
+            type="button"
+            className={styles["primary"]}
+            disabled={state.kind !== "ready" || pending || asking}
+            onClick={() => {
+              if (state.edit && sync.getSnapshot() === state && activeNow() && !access.sidebarPending())
+                void sync.force(state.edit);
+            }}
+          >
+            保存工作稿
+          </button>
+        ) : null}
+        {offerVersion ? (
+          <button
+            type="button"
+            className={state.dirty ? undefined : styles["primary"]}
+            disabled={!canPublish}
+            onClick={() => {
+              if (publish && activeNow() && !access.sidebarPending()) void publish.controller.request(state);
+            }}
+          >
+            保存版本
+          </button>
+        ) : null}
         <button
           type="button"
-          className={styles["primary"]}
-          disabled={!canPublish}
-          onClick={() => {
-            if (publish && activeNow() && !access.sidebarPending()) void publish.controller.request(state);
-          }}
+          disabled={!slot.interactive || view.borrowed || (busy && !awaiting)}
+          className={!offerVersion && !offerSave ? styles["primary"] : undefined}
+          onClick={exit}
         >
-          保存版本
+          退出编辑
         </button>
         <button
           type="button"
@@ -172,18 +208,11 @@ export function EditorPane({
         >
           丢弃
         </button>
-        <button
-          type="button"
-          disabled={!slot.interactive || view.borrowed || (busy && !awaiting)}
-          onClick={exit}
-        >
-          退出编辑
-        </button>
       </div>
       {visible.draft.has_unpublished_draft ? (
         <DraftBanner updated={visible.draft.draft_updated_at}>
           <p>
-            云端草稿第 {visible.draft.draft_revision} 版{state.dirty ? "。本页还有未同步修改。" : null}
+            已保存的草稿 · 第 {visible.draft.draft_revision} 版{state.dirty ? "。本页还有未同步修改。" : null}
           </p>
         </DraftBanner>
       ) : null}
@@ -191,7 +220,7 @@ export function EditorPane({
         <summary>查看工作稿的版本信息</summary>
         <p>{basisLabel(visible.baseline)}</p>
       </details>
-      {view.borrowed ? <p role="status">本页正在核实审核决定或版本恢复，已暂停编辑。</p> : null}
+      {view.borrowed ? <p role="status">正在确认审核或恢复结果，编辑已暂停。</p> : null}
       {!busy ? <SyncStatus sync={sync} /> : null}
       {!current &&
       !busy &&
@@ -200,13 +229,14 @@ export function EditorPane({
       state.kind !== "saving" &&
       state.kind !== "unknown" &&
       state.kind !== "checking" ? (
-        <p role="alert">本页依据已变化，已暂停编辑。请保全最新正文后重新进入。</p>
+        <p role="alert">章节已有变化，编辑已暂停。请先复制最新正文，再重新打开本章。</p>
       ) : null}
       {publish ? <PublishDialog {...publish} /> : null}
       {discard ? <DiscardDialog {...discard} /> : null}
       {state.kind === "conflict" && !busy ? (
         <DraftConflictPanel
           sync={sync}
+          notice={undoNotice(discard.state, state.error)}
           compare={LocalComparison}
           readOnly={!current}
           {...(canDiscard
@@ -223,6 +253,16 @@ export function EditorPane({
         <div className={styles["workspace"]} data-sidebar={!!Sidebar && !state.conflict}>
           {edit && !state.conflict ? (
             <div className={styles["main"]}>
+              <DraftProposals
+                sync={sync}
+                state={state}
+                writable={active && !pending}
+                canWrite={() => activeNow() && !access.sidebarPending()}
+                restoreEmpty={() => {
+                  if (canDiscard && activeNow() && !access.sidebarPending())
+                    discard.controller.request(state, "undo");
+                }}
+              />
               {snapshot.published !== null ? (
                 <button
                   type="button"
@@ -236,8 +276,8 @@ export function EditorPane({
               ) : null}
               {compare && snapshot.published !== null ? (
                 <LocalComparison
-                  base={{ label: "正式版 A", markdown: snapshot.published }}
-                  head={{ label: "本页工作稿 B", markdown: edit.content }}
+                  base={{ label: "正式版", markdown: snapshot.published }}
+                  head={{ label: "本页工作稿", markdown: edit.content }}
                 />
               ) : null}
               <div

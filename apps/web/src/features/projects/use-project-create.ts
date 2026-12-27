@@ -139,7 +139,7 @@ function sameForm(left: ProjectCreateBody, right: ProjectCreateBody): boolean {
 function frozenBody(input: unknown): ProjectCreateBody {
   const result = ProjectCreateFormSchema.safeParse(input);
   if (!result.success) {
-    throw new ProjectCreateInputError("请填写 1–80 字项目标题，并选择有效模板与引导档位。");
+    throw new ProjectCreateInputError("请输入 1 到 80 个字的书名，选好故事模板和引导方式。");
   }
   return Object.freeze(result.data);
 }
@@ -347,7 +347,7 @@ export function useProjectCreate(
       const inputError =
         error instanceof ProjectCreateInputError
           ? error
-          : new ProjectCreateInputError("项目表单未通过客户端校验。");
+          : new ProjectCreateInputError("请检查书名和故事模板。");
       publish({
         kind: "editing",
         form: current.form,

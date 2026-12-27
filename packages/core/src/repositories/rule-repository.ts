@@ -40,9 +40,10 @@ export interface RuleRevisionPatch {
 }
 
 export interface RuleRepository {
+  // 所有读取均要求安排与其所属卷同时可见，包括历史查回、外部授权和显式选择。
   listRules(projectId: ProjectId, input: RuleListQuery): Promise<RuleRecordPage>;
   findRuleById(ruleId: RuleId): Promise<RuleRecord | null>;
-  // 任务起点复验后持有共享行锁至事务结束，避免 Rule PATCH 越过快照提交边界。
+  // 复验后持有安排和卷的共享行锁至事务结束，避免 PATCH 或撤卷越过快照提交边界。
   lockRuleForReviewBasis(ruleId: RuleId): Promise<RuleRecord | null>;
   insertRule(input: RuleInsert): Promise<RuleRecord>;
   // revision 不匹配、记录不可见/已软删、或传入字段与当前值无实际差异时均不更新并返回 null。
