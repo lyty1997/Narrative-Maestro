@@ -65,7 +65,8 @@ function command(run: Run): { file: string; args: string[]; input: string } {
         file.replaceAll("'", "''") +
         "' " +
         args.join(" ") +
-        "; if ($null -eq $LASTEXITCODE) { exit 125 }; exit $LASTEXITCODE"
+        // Windows PowerShell 不等待末尾的 GUI 子系统程序。逐行转交输出后才能核实真实退出码。
+        " | ForEach-Object { $_ }; if ($null -eq $LASTEXITCODE) { exit 125 }; exit $LASTEXITCODE"
     ],
     input: ""
   };

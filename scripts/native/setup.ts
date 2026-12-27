@@ -5,7 +5,7 @@
  */
 
 import { dirname, join } from "node:path";
-import { fstatSync } from "node:fs";
+import { constants, fstatSync } from "node:fs";
 import { visualInstall } from "./desktop-install.ts";
 import { cliExecutorLabel, createUuidV7, DEVICE_BYTES } from "@narrative-maestro/shared";
 import { previewCommandPath } from "./command-path.ts";
@@ -79,7 +79,9 @@ async function run(): Promise<void> {
   if (process.platform === "win32") {
     let scripted = false;
     try {
-      scripted = fstatSync(0).isFIFO() || fstatSync(0).isFile();
+      // Windows 上 Node 的 isFIFO() 对子进程管道返回 false，但 mode 仍保留管道类型。
+      const inputStat = fstatSync(0);
+      scripted = inputStat.isFile() || (inputStat.mode & constants.S_IFMT) === constants.S_IFIFO;
     } catch {
       /* Explorer 未提供标准输入。 */
     }
