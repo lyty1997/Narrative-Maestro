@@ -31,6 +31,7 @@ import type { Registration } from "./package.ts";
 
 export interface Session {
   readonly registration: Registration;
+  readonly shared?: boolean;
   readonly ssh?: SshConnection;
   readonly signal: AbortSignal;
   readonly session_id: string;
@@ -58,7 +59,13 @@ async function request<T>(
 ): Promise<T | FailureResult> {
   const { registration, session_id, signal, secret, ssh } = session;
   requireCurrent(registration);
-  const body = JSON.stringify({ v: 2, op, session_id, proof: secret.toString("base64url"), payload });
+  const body = JSON.stringify({
+    v: session.shared ? 3 : 2,
+    op,
+    session_id,
+    proof: secret.toString("base64url"),
+    payload
+  });
   if (
     Buffer.byteLength(body) > limit ||
     (op !== "submit" && Buffer.byteLength(JSON.stringify(payload)) > 32768)
@@ -83,12 +90,15 @@ export async function begin(session: Session, mode: "foreground" | "independent"
     .update("nm-pair-v2", "ascii")
     .update(session.secret)
     .digest("base64url");
-  const payload = CliBeginPayloadSchema.parse({
-    assistant: entry.assistant,
-    entry_id: entry.entry_id,
-    mode,
-    pair_code
-  });
+  if (session.shared && (mode !== "independent" || !session.ssh)) throw new Error("分次通道不符");
+  const payload = session.shared
+    ? { pair_code, mode }
+    : CliBeginPayloadSchema.parse({
+        assistant: entry.assistant,
+        entry_id: entry.entry_id,
+        mode,
+        pair_code
+      });
   const response = await request(
     session,
     "pair.begin",
@@ -185,6 +195,7 @@ export function actions(session: Session, pendingUntil: string) {
       const { binding } = result;
       if (
         binding.session_id !== session.session_id ||
+        !("assistant" in binding) ||
         binding.assistant !== assistant ||
         binding.mode !== "foreground"
       )

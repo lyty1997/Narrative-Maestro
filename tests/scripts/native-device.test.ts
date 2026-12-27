@@ -152,6 +152,16 @@ it("只发送原始双端摘要，同一连接先测试后确认，三次检查�
   expect(sent).toEqual([test, activate]);
   expect(checks).toBe(3);
 });
+it("重复 auth 只核验原主机，成功和身份变化均不重发激活", async () => {
+  const { match, good, sent, reply, channel, test } = checked();
+  await handshake(match, channel(reply(good)), () => undefined, "verify");
+  expect(sent).toEqual([test]);
+  sent.length = 0;
+  await expect(
+    handshake(match, channel(reply({ ...good, host_key: ephemeral() })), () => undefined, "verify")
+  ).rejects.toThrow("写作机身份变化");
+  expect(sent).toEqual([test]);
+});
 it("写作机身份或版本不合、夹带内容、本机中途变更均不发激活", async () => {
   const { match, good, sent, reply, channel, test } = checked();
   for (const value of [

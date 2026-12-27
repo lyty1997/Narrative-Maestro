@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { win } from "./process.ts";
-import { runtimeFor } from "./downloads.ts";
+import { runtimeFor } from "../native/downloads.ts";
 
 const remote = process.argv[2] === "--remote";
 const writer = process.argv[2] === "--writer";

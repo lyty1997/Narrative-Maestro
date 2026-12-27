@@ -9,6 +9,7 @@ import {
   mkdirSync,
   rmSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
   existsSync,
   readdirSync,
@@ -21,7 +22,7 @@ import { tmpdir } from "node:os";
 import { afterEach, it, expect } from "vitest";
 import { CliCommandSchema, createUuidV7 as uuid, type CliAssistant } from "@narrative-maestro/shared";
 import { changeSkill, skillPath, skillState, type SkillChange } from "../../scripts/native/skill-files.ts";
-import { chooseSkill } from "../../scripts/native/skill-choice.ts";
+import { chooseSkill, planSkills, skillView } from "../../scripts/native/skill-choice.ts";
 import { officialSkill } from "../../scripts/native/skill-template.ts";
 import {
   client,
@@ -43,7 +44,7 @@ afterEach(() => {
 });
 
 function temp(assistant: CliAssistant = "antigravity") {
-  const home = mkdtempSync(join(tmpdir(), "nm-官方 技能-"));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "nm-官方 技能-")));
   homes.push(home);
   const root = join(home, "工具 引号'```$&");
   const row: Registration = {
@@ -85,6 +86,31 @@ function apply(skill: SkillChange | false | undefined, commit?: () => void) {
   if (!skill) throw new Error("未制定变更");
   changeSkill(skill, stageFile, commit);
 }
+
+it("在同一已安装入口多选、后装和移除 Skill，保留修改过的副本与原目标", async () => {
+  const { home, root, row, file, shared } = temp("external_agent");
+  const current = { ...row, skill_sha256: undefined };
+  const job = plan(root, current.package, current, current.entry);
+  expect(await planSkills(job, true, () => Promise.resolve("123"), home)).toBe(true);
+  expect(job.skills).toHaveLength(3);
+  for (const piece of job.skills ?? []) apply(piece);
+  const next = job.next;
+  if (!next) throw Error();
+  expect(next.entry).toEqual(current.entry);
+  expect(skillState(home, skillView(next, "antigravity"))).toBe("owned");
+  expect(skillState(home, next)).toBe("owned");
+  const claude = skillPath(home, "claude_code");
+  expect(existsSync(claude)).toBe(true);
+  appendFileSync(claude, "用户内容");
+  const later = plan(root, next.package, next, next.entry);
+  expect(await planSkills(later, true, () => Promise.resolve("2"), home)).toBe(true);
+  for (const piece of later.skills ?? []) apply(piece);
+  expect(readFileSync(claude, "utf8")).toContain("用户内容");
+  expect(existsSync(file)).toBe(true);
+  expect(existsSync(shared)).toBe(true);
+  expect(existsSync(skillPath(home, "antigravity"))).toBe(false);
+  expect(later.next?.skill_copies).toBeUndefined();
+});
 it.each([
   ["antigravity", ".gemini/config/skills"],
   ["codex", ".agents/skills"],

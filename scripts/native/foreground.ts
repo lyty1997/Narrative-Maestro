@@ -11,8 +11,6 @@ import { terminal } from "../maestro/terminal.ts";
 import { EntryChanged } from "./files.ts";
 import { closeSsh, connectSsh, type SshConnection } from "./ssh.ts";
 import { begin, actions, CommandDeclined } from "./session.ts";
-import { foregroundChecks } from "./reminder-foreground.ts";
-import { recover } from "./reminder-launch.ts";
 import type { Registration } from "./package.ts";
 
 export async function foreground(registration: Registration, jsonl: boolean): Promise<number> {
@@ -26,7 +24,6 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     signal: controller.signal
   };
   let ssh: SshConnection | undefined;
-  let reminders: ReturnType<typeof foregroundChecks> | undefined;
   const state = { disconnected: false, writing: false };
   const stop = (): void => {
     controller.abort();
@@ -41,7 +38,6 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
   const write = async (value: unknown, label: string): Promise<void> =>
     print(jsonl ? JSON.stringify(value) : label);
   try {
-    await recover(registration, controller.signal);
     if (entry.target.kind === "ssh")
       ssh = connectSsh(registration, controller.signal, () => {
         state.disconnected = true;
@@ -50,12 +46,12 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     const session = { ...credentials, ...(ssh && { ssh }) };
     const pair = await begin(session);
     if ("error_code" in pair) {
-      await write(pair, "写作机未接受配对，请检查版本和入口。");
+      await write(pair, "写作机未接受作品分享申请，请检查版本和入口。");
       return 1;
     }
     await write(
       { pair_code: pair.pair_code },
-      "本次配对码：" +
+      "本次作品分享码：" +
         pair.pair_code +
         "\n" +
         cliExecutorLabel(entry.assistant) +
@@ -64,7 +60,6 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
         "用 director chat 提问，director reply 回答，submit 交稿，receipt 加操作号核对，exit 退出。"
     );
     const run = actions(session, pair.pending_until);
-    if (process.platform === "win32" && ssh) reminders = foregroundChecks(session);
     const result = await terminal({
       print,
       jsonl,
@@ -74,7 +69,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
       execute: async (command) => {
         state.writing =
           command.op === "submit" || command.op === "director.chat" || command.op === "director.reply";
-        const reply = reminders ? await reminders.run(() => run(command)) : await run(command);
+        const reply = await run(command);
         state.writing = false;
         return reply;
       },
@@ -122,10 +117,10 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     clearTimeout(end);
     const finished = ssh && closeSsh(ssh);
     stop();
-    const closed = await Promise.allSettled([finished, reminders?.close()]);
+    const closed = await Promise.allSettled([finished]);
     credentials.secret.fill(0);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    if (closed.some((result) => result.status === "rejected")) console.error("前台连接或提醒的退出未核实。");
+    if (closed.some((result) => result.status === "rejected")) console.error("前台连接的退出未核实。");
   }
 }

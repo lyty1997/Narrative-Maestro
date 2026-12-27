@@ -4,6 +4,7 @@
  * 文件摘要：Windows 本人确认只沿原委托查询、申请和确认，拒绝代签、变更目标和迟到响应。
  */
 
+import { sharedDevice } from "./shared-device.ts";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createUuidV7, type CliRenewActive, type CliBinding } from "@narrative-maestro/shared";
@@ -46,8 +47,9 @@ export function independentRenewal(ref: Delegation, signal: AbortSignal): Renewa
     signal.throwIfAborted();
     const secret = ref.restore();
     try {
-      const result = await single({ registration, session_id: id, secret, signal }, (channel) =>
-        send(renewalFrames(channel))
+      const result = await single(
+        { registration, shared: ref.shared, session_id: id, secret, signal },
+        (channel) => send(renewalFrames(channel))
       );
       ref.current(() => undefined);
       return result;
@@ -76,7 +78,11 @@ function renewal(row: Registration, id: string, mode: CliBinding["mode"], use: U
       if ("error_code" in status) return status.error_code === "cli.grant_invalid" ? "ended" : "unknown";
       if ("state" in status) return "pending";
       const { binding } = status;
-      return binding.session_id === id && binding.mode === mode && binding.assistant === row.entry.assistant
+      return binding.session_id === id &&
+        binding.mode === mode &&
+        ("sharing" in binding
+          ? mode === "independent" && sharedDevice(row)
+          : binding.assistant === row.entry.assistant && (mode === "foreground" || !sharedDevice(row)))
         ? status
         : "ended";
     } catch (e) {

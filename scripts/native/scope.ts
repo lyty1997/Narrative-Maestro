@@ -24,7 +24,9 @@ export function identity(status: Approved) {
           status.director_chat,
           status.history_message_ids
         ]
-      : [])
+      : "grant_id" in status
+        ? [status.grant_id]
+        : [])
   ]);
 }
 export function checkScope(active: Approved, result: Result): void {

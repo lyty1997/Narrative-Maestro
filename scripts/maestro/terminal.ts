@@ -87,7 +87,12 @@ export async function terminal({
     }
     const original = outstanding();
     if (human && !original) advance(human, command, result);
-    const label = "binding" in result ? "已授权 " + cliExecutorLabel(result.binding.assistant) + "。\n" : "";
+    const label =
+      "binding" in result
+        ? "已授权 " +
+          ("sharing" in result.binding ? "此设备上的所有助手" : cliExecutorLabel(result.binding.assistant)) +
+          "。\n"
+        : "";
     if (human && original && "error_code" in result) {
       const reason = uncertainWrite(result.error_code) ? "还无法确认提交结果。" : explain(result, command.op);
       await human.print(reason + "请勿重投。只核对原回执，输入 receipt " + original);

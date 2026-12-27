@@ -75,6 +75,14 @@ export class Index {
   remove(key: string): void {
     this.db.prepare("DELETE FROM checks WHERE name=?").run(key);
   }
+  // 用固定前缀和最后一个 UUID 取下一页，不把所有历史回执载入内存。
+  pending(owner: string, after: string): string[] {
+    const prefix = "pending/" + owner + "/";
+    return this.db
+      .prepare("SELECT name FROM checks WHERE name>? AND name<? ORDER BY name LIMIT 51")
+      .all(prefix + after, prefix + "g")
+      .map((row) => z.uuidv7().parse(z.string().parse(row["name"]).slice(prefix.length)));
+  }
   sessions(): string[] {
     return this.db
       .prepare("SELECT name FROM checks WHERE length(name)=36")

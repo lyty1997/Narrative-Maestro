@@ -4,30 +4,20 @@
  * 文件摘要：本机管理员可检查和准备 Linux 写作机，网页与远程助手均没有系统管理入口。
  */
 
-import { CLI_CONFIG, CLI_GATE, DEVICE_BYTES } from "@narrative-maestro/shared";
+import { CLI_CONFIG, DEVICE_BYTES } from "@narrative-maestro/shared";
 import { lines } from "../maestro/input.ts";
 import { inspect } from "../native/files.ts";
-import { emptySite, installation, deviceStatus, writerPending } from "./installation.ts";
+import { emptySite, installation, deviceStatus } from "./installation.ts";
 import { enrollment } from "../../packages/core/src/services/cli-device.ts";
 import { removeDevice } from "./remove.ts";
+import { servePairing } from "./pairing.ts";
 import { approve } from "./approve.ts";
 import { inspectSsh } from "./openssh.ts";
-import { prepare, preview } from "./prepare.ts";
-import { account } from "./restrictions.ts";
-import {
-  fragment,
-  insist,
-  manual,
-  needRoot,
-  runtime,
-  serviceRunning,
-  setupLock,
-  SetupStop,
-  terminal,
-  tmpfiles
-} from "./system.ts";
+import { prepare, preview, setupText } from "./prepare.ts";
+import { insist, manual, needRoot, serviceRunning, setupLock, SetupStop, terminal } from "./system.ts";
 
 declare const __MAESTRO_GATE__: string;
+const guide = setupText(process.env["TERM"]);
 const input = lines(process.stdin);
 const interrupted = new AbortController();
 const stop = (): void => {
@@ -47,6 +37,10 @@ async function ask(prompt: string): Promise<string> {
   return line.value.replace(/\r$/u, "");
 }
 function describe(): void {
+  if (guide.ascii) {
+    console.log("No SSH entry. Run sudo ./maestro-writer prepare on this computer.");
+    return;
+  }
   console.log("缺少专用入口。可在本机选择“准备连接”或运行 maestro-writer prepare。");
   console.log("仅为本工具新增专用账号、空的设备清单、固定登录程序和受限目录。");
   console.log("会检查并重载正在运行的 SSH 服务，不会启用服务或更改个人设置、防火墙和公网访问。");
@@ -59,8 +53,10 @@ async function run(args: string[]): Promise<number> {
   insist(
     args.length <= 1 &&
       action &&
-      ["1", "2", "3", "4", "5", "inspect", "prepare", "status", "approve", "remove"].includes(action),
-    "请选择 inspect、prepare、status、approve 或 remove。"
+      ["1", "2", "3", "4", "5", "inspect", "prepare", "status", "approve", "remove", "pairing"].includes(
+        action
+      ),
+    "请选择 inspect、prepare、status、pairing、approve 或 remove。"
   );
   const creating = action === "prepare" || action === "2";
   const removing = action === "remove" || action === "5";
@@ -73,29 +69,16 @@ async function run(args: string[]): Promise<number> {
   insist(!inspect(setupLock), "设置尚未结束，请管理员检查本机准备进度。");
   let site;
   if (emptySite()) {
-    describe();
     if (!creating) {
+      describe();
       inspectSsh("nobody", false);
       return 1;
     }
-    const name = await ask("请输入正在运行 Narrative Maestro 写作服务的普通 Linux 用户名。");
+    const name = await ask(guide.account);
     const plan = preview(name, __MAESTRO_GATE__);
-    console.log("准备连接 · 请管理员核对以下改动");
-    console.log("写作服务账号", plan.service.name, "现有 SSH 端口", plan.listener.port);
-    console.log(
-      "新增无管理权限的专用账号",
-      account,
-      "账号与组编号",
-      plan.accountNumber,
-      "固定登录程序",
-      CLI_GATE
-    );
-    console.log("新增受管 SSH 片段", fragment, "仅允许专用公钥和写作工具，禁止终端和转发。");
-    console.log("新增空登记", CLI_CONFIG, "和仅限写作服务与专用入口使用的目录", runtime);
-    console.log("重启时由系统按", tmpfiles, "恢复这个目录，不自动启动服务。");
-    console.log("检查通过后只重载现有 SSH 服务。尚未添加电脑或分享作品。");
-    if ((await ask("输入 PREPARE 确认准备连接，其他输入取消。")) !== "PREPARE") {
-      console.log("已取消，未写入。");
+    console.log(guide.changes(plan.service.name, plan.listener.port, plan.accountNumber));
+    if ((await ask(guide.confirm)) !== "PREPARE") {
+      console.log(guide.ascii ? "Cancelled. No changes." : "已取消，未写入。");
       return 0;
     }
     site = await prepare(plan, interrupted.signal);
@@ -105,34 +88,41 @@ async function run(args: string[]): Promise<number> {
     } catch (cause) {
       throw cause instanceof SetupStop ? cause : new SetupStop(manual);
     }
-    if (creating) console.log("已有专用入口，未改动现有配置。");
+    if (creating) console.log(guide.ascii ? "Existing entry. No changes." : "已有专用入口，未改动现有配置。");
   }
   const status = await deviceStatus(site);
-  if (!status) throw new SetupStop(writerPending);
+  if (!status) throw new SetupStop(guide.pending);
   for (const device of site.registry.devices) {
-    const label = enrollment(device)?.request.data.device_name ?? "管理员预设";
+    const label = enrollment(device)?.request.data.device_name ?? (guide.ascii ? "Admin" : "管理员预设");
     const id = device.deviceId.toLowerCase();
-    const state = status.disabled.includes(id)
-      ? "已禁用待清理"
-      : site.missing?.includes(id)
-        ? "公钥缺失，旧连接可能仍可用"
-        : status.pending.includes(id)
-          ? "待核对"
-          : "已连接";
+    let state = guide.ascii ? "Connected" : "已连接";
+    if (status.disabled.includes(id)) state = guide.ascii ? "Disabled, cleanup required" : "已禁用待清理";
+    else if (site.missing?.includes(id))
+      state = guide.ascii ? "Key missing, old connections may still work" : "公钥缺失，旧连接可能仍可用";
+    else if (status.pending.includes(id)) state = guide.ascii ? "Pending" : "待核对";
     console.log(label, id, state);
   }
-  for (const old of site.registry.removed ?? []) console.log(old.deviceId, "已移除");
+  for (const old of site.registry.removed ?? [])
+    console.log(old.deviceId, guide.ascii ? "Removed" : "已移除");
   if (removing) {
     await removeDevice(site, __MAESTRO_GATE__, ask, interrupted.signal);
     return 0;
   }
   if (status.disabled.length || site.missing?.length)
     throw new SetupStop("请使用 remove 和对应设备编号完成清理。");
+  if (action === "pairing") {
+    await servePairing(site, __MAESTRO_GATE__, interrupted.signal);
+    return 0;
+  }
   if (action === "approve" || action === "4") {
     await approve(site, __MAESTRO_GATE__, ask, interrupted.signal);
     return 0;
   }
-  console.log("写作机已就绪。请在另一台电脑选择“连接另一台电脑”。添加电脑不会分享作品。");
+  console.log(
+    guide.ascii
+      ? "[OK] Writing service ready. Pairing does not share books."
+      : "写作机已就绪。请在另一台电脑选择“连接另一台电脑”。添加电脑不会分享作品。"
+  );
   return 0;
 }
 process.umask(0o077);

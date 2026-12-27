@@ -215,7 +215,7 @@ export function explain(
   if (result.error_code === "director.message_id_conflict") return "这条消息已使用，请先核对原问题。";
   if (result.error_code === "project.invalid_transition") return "只有在灵感或大纲阶段才能发起这段讨论。";
   if (result.error_code === "cli.grant_invalid")
-    return "尚未配对或授权已失效。请在作品网页核对配对码和授权范围。";
+    return "尚未获得授权或授权已失效。请在作品网页核对作品分享码和授权范围。";
   if (result.error_code === "cli.basis_changed") return "章节或所选材料已更新，请在作品页重新选择并授权。";
   if (result.error_code === "cli.scope_denied")
     return "当前许可未包含此操作。需要读稿或交稿时，请在书内另行授权。";

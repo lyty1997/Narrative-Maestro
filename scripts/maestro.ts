@@ -40,7 +40,7 @@ async function main(): Promise<number> {
       jsonl
         ? JSON.stringify({ pair_code: pairCode })
         : [
-            `本次配对码：${pairCode}`,
+            `本次作品分享码：${pairCode}`,
             "在作品列表点「允许查找书名」，或打开一本书，点「外部助手」。仅在本人网页粘贴该码，再勾选「使用旧版本机前台」。",
             "查看授权  status    结束连接  exit",
             "查找作品  project list ｜ project search 书名 ｜ project show 作品编号",

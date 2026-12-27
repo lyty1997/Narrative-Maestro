@@ -4,7 +4,9 @@
  * 文件摘要：预览后独占更新登记，新目录通过自检才切换，清理时按清单保留用户改动。
  */
 
-import { clearRetired } from "./delegation.ts";
+import { transaction } from "./cache.ts";
+import { clearRetired, migrationState } from "./delegation.ts";
+import type { CommitHosts } from "./mcp-hosts.ts";
 import { versionInUse } from "./version-use.ts";
 import { changeSkill, type SkillChange } from "./skill-files.ts";
 import { execFileSync } from "node:child_process";
@@ -48,9 +50,43 @@ import {
 } from "./files.ts";
 
 interface Plan {
+  reviewedOperations?: readonly string[];
+  skills?: readonly SkillChange[];
+  hosts?: CommitHosts;
   root: string;
   prior: Registration | undefined;
   next: Registration | undefined;
+}
+
+export function migrationPreview(row: Registration) {
+  verifyFiles(dirname(row.path), row.package);
+  return transaction(row, (local) => migrationState(row, local), false) ?? { sessions: 0, operations: [] };
+}
+
+export class UnresolvedOperations extends Error {}
+
+// 旧进程在同一索引事务内核对登记再保留操作号。切换和最后一次检查不可留出插入窗口。
+// 登记文件替换是提交点，之后索引只读事务关闭失败也不能删除新程序或回滚宿主配置。
+export function commitUpgrade(job: Plan, publish: () => void): void {
+  const { prior, next } = job;
+  if (!prior || !next || prior.path === next.path) {
+    publish();
+    return;
+  }
+  verifyFiles(dirname(prior.path), prior.package);
+  const state = { published: false };
+  try {
+    transaction(prior, (local) => {
+      const reviewed = new Set(job.reviewedOperations);
+      if (migrationState(prior, local).operations.some((id) => !reviewed.has(id)))
+        throw new UnresolvedOperations();
+      publish();
+      state.published = true;
+    });
+  } catch (cause) {
+    if (!state.published) throw cause;
+    console.error("程序已切换，原操作索引关闭未核实。请在原网页核对回执，勿重投。");
+  }
 }
 
 export function plan(
@@ -83,6 +119,9 @@ export function plan(
     prior.entry.assistant === next.entry.assistant
   )
     next.skill_sha256 = prior.skill_sha256;
+  if (next && prior?.skill_copies && prior.path === next.path && prior.entry.entry_id === next.entry.entry_id)
+    next.skill_copies = prior.skill_copies;
+  if (next && prior?.mcp_hosts) next.mcp_hosts = prior.mcp_hosts;
   return { root, prior, next };
 }
 
@@ -176,7 +215,10 @@ function replaceRegistration(job: Plan, next: Registration): void {
       closeSync(file);
     }
     if (!sameFile(initial, inspect(temp)) || !unchanged(job)) throw new Error("预览后的登记已变化");
-    renameSync(temp, join(job.root, receipt));
+    commitUpgrade(job, () => {
+      if (!sameFile(initial, inspect(temp)) || !unchanged(job)) throw new Error("登记已变化");
+      renameSync(temp, join(job.root, receipt));
+    });
   } catch (cause) {
     if (sameFile(initial, inspect(temp))) unlinkSync(temp);
     throw cause;
@@ -195,8 +237,21 @@ function register(job: Plan, skill?: SkillChange): void {
     if (job.next) replaceRegistration(job, skill?.next ?? job.next);
     else unlinkSync(join(job.root, receipt));
   };
-  if (skill) changeSkill(skill, stageFile, commit);
-  else commit();
+  const publish = () => {
+    // 每一层只在内层全部发布后清理备份。后一项或登记失败时反向恢复全部原件。
+    const changes = job.skills ?? (skill ? [skill] : []);
+    const publishAt = (i: number): void => {
+      const piece = changes[i];
+      if (piece)
+        changeSkill(piece, stageFile, () => {
+          publishAt(i + 1);
+        });
+      else commit();
+    };
+    publishAt(0);
+  };
+  if (job.hosts) job.hosts(stageFile, publish);
+  else publish();
 }
 
 function install(job: Plan, next: Registration, source: string, skill?: SkillChange): void {
@@ -246,7 +301,7 @@ export function apply(job: Plan, source: string, skill?: SkillChange): void {
     if (prior && prior.path !== next?.path) {
       // 最早带有提醒的包还没有占用文件，无法排除后台仍需要同版的本机组件。
       const files = prior.package.files;
-      if (Object.hasOwn(files, windowsReminder) && (!Object.hasOwn(files, windowsUse) || versionInUse(prior)))
+      if (Object.hasOwn(files, windowsUse) ? versionInUse(prior) : Object.hasOwn(files, windowsReminder))
         console.error("无法确认原程序已退出，已保留旧版本目录。请在协作和提醒都结束后核对。");
       else removeVersion(prior);
     }

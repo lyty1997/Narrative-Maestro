@@ -7,6 +7,7 @@
 import { z } from "zod";
 import {
   CliCommandSchema,
+  CliSharedCommandSchema,
   CliGrantEndPayloadSchema,
   CliKindSchema,
   cliExecutorMatches,
@@ -52,15 +53,30 @@ export function parseAction(
   raw: string,
   op: string,
   kind: string | undefined,
-  assistant: CliAssistant
+  assistant: CliAssistant,
+  shared = false,
+  select?: (scope: string) => string
 ): Invocation {
   const row = commandObject(raw);
   if (row?.["op"] !== op) throw new InvalidInput();
   if (op === "pair.begin") return begin.parse(row);
   if (op === "remote.list") return list.parse(row);
-  const { session_id, ...fields } = row;
-  const command = op === "auth.logout" ? end.parse(fields) : CliCommandSchema.parse(fields);
+  const { session_id, scope, ...fields } = row;
+  let selected = session_id;
+  if (scope !== undefined) {
+    if (!shared || !select || session_id !== undefined || (scope !== "catalog" && scope !== "project"))
+      throw new InvalidInput();
+    if (scope === "project") {
+      selected = select(z.uuid().toLowerCase().parse(fields["project_id"]));
+      delete fields["project_id"];
+    } else selected = select("catalog");
+  }
+  const command =
+    op === "auth.logout"
+      ? end.parse(fields)
+      : (shared ? CliSharedCommandSchema : CliCommandSchema).parse(fields);
   if (command.op === "exit" || (command.op === "submit" && command.kind !== kind)) throw new InvalidInput();
+  if (shared) return { session_id: reference.parse(selected), command };
   const checked =
     command.op === "submit" && command.executor === undefined ? { ...command, executor: assistant } : command;
   if (
@@ -76,7 +92,9 @@ export async function invocation(
   jsonl: boolean,
   assistant: CliAssistant,
   input: Readable,
-  tty: boolean
+  tty: boolean,
+  shared = false,
+  select?: (scope: string) => string
 ): Promise<Invocation> {
   if (args.some((word) => !/^[a-z_]+$/u.test(word))) throw new InvalidInput();
   const kind = args[0] === "submit" && args.length === 2 ? CliKindSchema.safeParse(args[1]).data : undefined;
@@ -102,7 +120,7 @@ export async function invocation(
     });
   }
   try {
-    return parseAction(line, op, kind, assistant);
+    return parseAction(line, op, kind, assistant, shared, select);
   } catch {
     throw new InvalidInput();
   }

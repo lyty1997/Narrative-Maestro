@@ -89,7 +89,13 @@ async function loseNetwork(): Promise<void> {
 async function confirm(f: CliFixture, a: CliAuthor, pair_code: string, session: string, prompt = question) {
   const preview = await f.web(a, previewPath, { pair_code }, undefined, originHeaders);
   const p = z.object({ data: CliPreviewSchema }).parse(preview.body).data;
-  check(p.session_id === session && p.assistant === "antigravity" && p.device_name === deviceName, "预览");
+  check(
+    p.session_id === session &&
+      "assistant" in p &&
+      p.assistant === "antigravity" &&
+      p.device_name === deviceName,
+    "预览"
+  );
   const issued = await f.web(
     a,
     a.grants,

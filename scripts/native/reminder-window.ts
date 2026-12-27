@@ -43,7 +43,8 @@ export function displayFrame(slot: number, rev: number, view?: Notice): string {
   if (view?.kind === "review") {
     const { current } = view;
     content = [
-      "助手    " + cliExecutorLabel(current.binding.assistant),
+      "范围    " +
+        ("sharing" in current.binding ? "此设备上的所有助手" : cliExecutorLabel(current.binding.assistant)),
       "设备    " + label(current.binding.device_name),
       current.scope === "catalog" ? "书目    仅限已分享的书名" : "单书    " + label(current.title),
       "仍受原登录期限限制，继续需本人验证。"

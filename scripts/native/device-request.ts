@@ -4,6 +4,7 @@
  * 文件摘要：由安装入口生成专用 SSH 身份和公开申请，导入答复时重新核对原公钥、助手和入口。
  */
 
+import { assistants, sharedEntries } from "../../packages/core/src/pairing/endpoint.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -69,7 +70,12 @@ function publicPart(folder: string): string {
   return SshPublicKeySchema.parse(value.split(" ").slice(0, 2).join(" "));
 }
 
-export function newRequest(row: Registration, name: string, hello: boolean): Transfer<DeviceRequest> {
+export function newRequest(
+  row: Registration,
+  name: string,
+  hello: boolean,
+  shared = false
+): Transfer<DeviceRequest> {
   const device_name = MachineNameSchema.parse(name);
   requireCurrent(row);
   keygenProgram();
@@ -87,7 +93,12 @@ export function newRequest(row: Registration, name: string, hello: boolean): Tra
         request_id,
         device_name,
         ssh_public_key,
-        entries: [{ entry_id, assistant }],
+        entries: shared
+          ? assistants.map((kind) => ({
+              assistant: kind,
+              entry_id: kind === assistant ? entry_id : createUuidV7()
+            }))
+          : [{ entry_id, assistant }],
         ...(hello && { hello_public_key: bindHello(request_id) })
       })
     );
@@ -105,16 +116,16 @@ export function newRequest(row: Registration, name: string, hello: boolean): Tra
     throw e;
   }
 }
+export function matchesEntry(row: Registration, request: DeviceRequest): boolean {
+  return (
+    (request.entries.length === 1 || sharedEntries(request)) &&
+    request.entries.some((e) => e.entry_id === row.entry.entry_id && e.assistant === row.entry.assistant)
+  );
+}
 export function storedRequest(row: Registration, folder: string): Transfer<DeviceRequest> {
   requireCurrent(row);
   const data = deviceRequest(checkedBytes(join(privateDirectory(folder), "request.json"), DEVICE_BYTES));
-  const [binding] = data.data.entries;
-  if (
-    data.data.entries.length !== 1 ||
-    binding?.entry_id !== row.entry.entry_id ||
-    binding.assistant !== row.entry.assistant ||
-    publicPart(folder) !== data.data.ssh_public_key
-  )
+  if (!matchesEntry(row, data.data) || publicPart(folder) !== data.data.ssh_public_key)
     throw new Error("与原入口不符");
   return data;
 }

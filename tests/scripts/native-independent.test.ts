@@ -7,21 +7,32 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, openSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  openSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { CliHistorySchema, createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { invocation, InvalidInput, parseAction } from "../../scripts/native/invocation.ts";
-import { Delegation, clearRetired, LostSession } from "../../scripts/native/delegation.ts";
-import { reserve, refused, confirm } from "../../scripts/native/journal.ts";
+import { Delegation, clearRetired, LostSession, selectBook } from "../../scripts/native/delegation.ts";
+import { dispatch } from "../../scripts/native/mcp.ts";
+import { reserve, refused, confirm, pendingPage } from "../../scripts/native/journal.ts";
 import { vaultEnvironment, vaultStage, verifiedStore } from "../../scripts/native/windows-vault.ts";
 import { VaultUnavailable, type Vault } from "../../scripts/native/vault.ts";
 import { EntryChanged } from "../../scripts/native/files.ts";
 import { targets } from "../../scripts/native/targets.ts";
 import { business } from "../../scripts/native/independent.ts";
 import { explain } from "../../scripts/maestro/display.ts";
+import * as independent from "../../scripts/native/independent.ts";
 import * as launch from "../../scripts/native/reminder-launch.ts";
 import * as transport from "../../scripts/native/session.ts";
 import { knownHost } from "../../scripts/native/ssh.ts";
@@ -108,7 +119,8 @@ afterEach(() => {
 });
 
 function isolated(entry_id = uuid()) {
-  const root = mkdtempSync(join(tmpdir(), "nm-sessions-"));
+  // 登记和委托归属都使用安装器选定的长路径，不能直接拼接 TEMP 别名。
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "nm-sessions-")));
   roots.push(root);
   const path = installPath(root, "1.0.0");
   mkdirSync(dirname(path));
@@ -277,6 +289,36 @@ it.each(["project.list", "project.search", "director.history"] as const)(
   }
 );
 
+it("v3 不补默认助手，允许逐条自报。作用域解析只选择当前配置，编号和选书互斥", () => {
+  const session_id = uuid(),
+    project_id = uuid();
+  const payload = { op: "submit", kind: "discussion", basis_id: uuid(), operation_id: uuid(), text: "意见" };
+  const read = (fields: object) =>
+    parseAction(
+      JSON.stringify({ ...payload, ...fields }),
+      "submit",
+      "discussion",
+      "antigravity",
+      true,
+      (id) => {
+        expect(id).toBe(project_id);
+        return session_id;
+      }
+    );
+  expect(read({ session_id })).toStrictEqual({ session_id, command: payload });
+  expect(read({ scope: "project", project_id, executor: "codex" })).toMatchObject({
+    session_id,
+    command: { executor: "codex" }
+  });
+  for (const extra of [
+    { tenant_id: uuid() },
+    { scope: "project", project_id },
+    { executor: "unknown" },
+    { user_id: uuid() },
+    { device_id: uuid() }
+  ])
+    expect(() => read({ session_id, ...extra })).toThrow();
+});
 it("单次帧保留原文，规范化公开编号，拒绝多帧、覆盖字段、错署名与夹带凭据", async () => {
   const run = (cmd: string, data: string | Buffer, jsonl = true) =>
     invocation(cmd.split(" "), jsonl, "antigravity", Readable.from([Buffer.from(data)]), false);
@@ -343,6 +385,64 @@ it("单次帧保留原文，规范化公开编号，拒绝多帧、覆盖字段�
   });
 });
 
+it("v3 仅列在线确认的同名书，失效的原授权和第三本书均不可读", async () => {
+  const { entry_id, answer, request } = sampleDevice(undefined, true);
+  const { root, row, create, choose } = isolated(entry_id);
+  const { device_id, writer_name: name, host, port, host_key, account } = answer.data;
+  const target = { kind: "ssh" as const, name, host, port, host_key, account, device_id };
+  const current = { ...row, entry: { ...row.entry, target } };
+  const dir = join(root, "devices", device_id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "request.json"), request.raw);
+  choose(current);
+  const a = uuid(),
+    b = uuid();
+  const confirmed = new Map<string, Parameters<Delegation["check"]>[0]>();
+  for (const project_id of [a, b]) {
+    const ref = create(current);
+    const active: Parameters<Delegation["check"]>[0] = {
+      state: "active",
+      scope: "project",
+      project_id,
+      title: "虚构同名书",
+      grant_id: uuid(),
+      chapter_id: uuid(),
+      basis_id: uuid(),
+      created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 600000).toISOString(),
+      materials: [],
+      allow: ["draft"],
+      binding: { sharing: "device", session_id: ref.id, device_name: name, mode: "independent" }
+    };
+    ref.check(active);
+    confirmed.set(ref.id, active);
+    expect(selectBook(current, project_id)).toBe(ref.id);
+  }
+  expect(selectBook(current, a)).not.toBe(selectBook(current, b));
+  const call = dispatch(current);
+  const signal = new AbortController().signal;
+  const denied = { error_code: "cli.grant_invalid" } as const;
+  const online = vi.spyOn(independent, "resume").mockImplementation((_row, { session_id, command }) => {
+    expect(command.op).toBe("status");
+    return Promise.resolve(confirmed.get(session_id) ?? denied);
+  });
+  const first = { project_id: a, title: "虚构同名书" },
+    second = { project_id: b, title: "虚构同名书" };
+  const listed = await call("project_list", {}, signal);
+  expect([
+    { items: [first, second], next_cursor: null },
+    { items: [second, first], next_cursor: null }
+  ]).toContainEqual(listed);
+  expect(online).toHaveBeenCalledTimes(2);
+  await expect(call("project_show", { project_id: a }, signal)).resolves.toEqual(first);
+  confirmed.delete(selectBook(current, a));
+  await expect(call("project_list", {}, signal)).resolves.toEqual({ items: [second], next_cursor: null });
+  await expect(call("project_show", { project_id: a }, signal)).resolves.toEqual(denied);
+  online.mockClear();
+  await expect(call("context", { project_id: uuid() }, signal)).resolves.toEqual(denied);
+  expect(online).not.toHaveBeenCalled();
+});
+
 it("列举仅含已核对的当前入口目标，不返回连接材料", () => {
   const other = sampleDevice();
   const { entry_id, answer } = other;
@@ -370,7 +470,7 @@ it("列举仅含已核对的当前入口目标，不返回连接材料", () => {
   expect(() => targets(row)).toThrow();
 });
 
-it("同一委托只有原号查回能越过未知提交，另一委托不可代查或重投", () => {
+it("同一委托按意图隔离未明写入，跨进程可独立查回，另一委托不可代查或重投", () => {
   const { create, root } = isolated();
   const a = create(),
     b = create();
@@ -385,17 +485,45 @@ it("同一委托只有原号查回能越过未知提交，另一委托不可代�
   const receipt = { op: "receipt", operation_id: op.operation_id } as const;
   const busy = { error_code: "request.idempotency_in_progress" };
   expect(reserve(a, op)).toEqual(op);
-  expect(reserve(a, op)).toEqual(busy);
+  expect(reserve(a, op)).toEqual(receipt);
+  expect(reserve(a, { ...op, text: "改写" })).toEqual({ error_code: "request.idempotency_conflict" });
+  const next = { ...op, operation_id: uuid(), text: "独立备选" };
+  const other = new Delegation(a.registration, a.id);
+  expect(reserve(other, next)).toEqual(next);
+  expect(reserve(other, { op: "context" })).toEqual({ op: "context" });
+  expect(pendingPage(other).pending_operations.sort()).toEqual([op.operation_id, next.operation_id].sort());
+  expect(pendingPage(b).pending_operations).toEqual([]);
+  refused(other, next, { error_code: "cli.scope_denied" });
+  expect(pendingPage(a).pending_operations).toEqual([op.operation_id]);
   expect(reserve(a, { ...op, operation_id: uuid() })).toEqual(busy);
   expect(reserve(a, receipt)).toEqual(receipt);
   expect(reserve(b, receipt)).toEqual({ error_code: "cli.resource_not_found" });
   expect(reserve(b, op)).toEqual({ error_code: "cli.resource_not_found" });
   refused(a, op, { error_code: "system.dependency_unavailable" });
-  expect(reserve(a, op)).toEqual(busy);
+  expect(reserve(a, op)).toEqual(receipt);
   refused(a, op, { error_code: "cli.scope_denied" });
   expect(reserve(a, op)).toEqual(op);
   const index = readFileSync(join(root, ".maestro-sessions", "checks"));
   expect(index.includes(op.text) || index.includes(Buffer.alloc(32, 42))).toBe(false);
+});
+
+it("未明操作分页只在当前委托内延续，旧版单槽缺原记录时禁止猜测", () => {
+  const { create } = isolated();
+  const a = create();
+  const basis_id = uuid();
+  for (let i = 0; i < 51; i++) {
+    const op = { op: "submit", operation_id: uuid(), basis_id, kind: "discussion", text: String(i) } as const;
+    expect(reserve(a, op)).toEqual(op);
+  }
+  const page = pendingPage(a);
+  expect(page.pending_operations).toHaveLength(50);
+  const end = pendingPage(a, page.next_cursor ?? "");
+  expect(end.next_cursor).toBeNull();
+  expect(new Set([...page.pending_operations, ...end.pending_operations]).size).toBe(51);
+  a.current((local, row) => {
+    local.put(a.id, { ...row, outstanding: uuid() });
+  });
+  expect(() => pendingPage(a)).toThrow("核对旧操作");
 });
 
 it("旧进程清理不能删除新入口的有效凭据", () => {
@@ -461,7 +589,7 @@ it("批量清理首项存储故障时，切回原机也不能继承其余授权"
   expect(slots.size).toBe(0);
 });
 
-it("分次协作可经本人网页活动跨过前台的时长限制，必须按服务端最新截止复核", () => {
+it("分次协作按服务端最新截止复核，不能重放旧状态", () => {
   const { row, create, vault } = isolated();
   const ref = create();
   const binding = {
@@ -519,6 +647,12 @@ it("同一提交的默认主助手和显式同名主助手共用原回执，异�
   });
   expect(request({ executor: "antigravity" })).toEqual({ op: "receipt", operation_id: item.operation_id });
   expect(request({ text: item.text + " " })).toEqual({ error_code: "request.idempotency_conflict" });
+  const lost = uuid();
+  expect(request({ operation_id: lost, text: "第二稿" })).toMatchObject({ op: "submit" });
+  const reopened = new Delegation(ref.registration, ref.id);
+  const query = { op: "receipt", operation_id: item.operation_id } as const;
+  expect(reserve(reopened, query)).toEqual(query);
+  expect(pendingPage(reopened).pending_operations).toEqual([lost]);
 });
 
 it("Windows 只运行随版本包固定的存储依赖，文件改写或出现额外配置都不能继续", () => {
@@ -549,7 +683,7 @@ it("Windows 只运行随版本包固定的存储依赖，文件改写或出现�
   expect(vaultStage(null)).toBe("系统存储进程中断");
 });
 
-it.each(["退出", "到期", "网页延长"])("独立提醒交接期间发生%s，不交付已失效的状态", async (reason) => {
+it.each(["退出", "到期", "网页延长"])("独立核验后发生%s，不交付旧状态或唤起提醒", async (reason) => {
   const { row, create } = isolated();
   const ref = create(),
     signal = new AbortController().signal;
@@ -571,10 +705,13 @@ it.each(["退出", "到期", "网页延长"])("独立提醒交接期间发生%s�
     .mockResolvedValueOnce(active)
     .mockResolvedValue(reason === "网页延长" ? later : invalid);
   const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-  const handoff = vi.spyOn(launch, "follow").mockImplementation(() => {
+  const handoff = vi.spyOn(launch, "follow").mockResolvedValue(undefined);
+  // 第一次在线核验结束到实际交付之间，独立进程可能撤权或跨过原截止。
+  const check = ref.check.bind(ref);
+  vi.spyOn(ref, "check").mockImplementationOnce((status) => {
+    check(status);
     if (reason === "退出") ref.forget();
     else clock.mockReturnValue(now + 2500);
-    return Promise.resolve();
   });
   try {
     const result = business(
@@ -585,7 +722,7 @@ it.each(["退出", "到期", "网页延长"])("独立提醒交接期间发生%s�
     if (reason === "退出") await expect(result).rejects.toBeInstanceOf(LostSession);
     else await expect(result).resolves.toEqual(reason === "网页延长" ? later : invalid);
     expect(read).toHaveBeenCalledTimes(reason === "退出" ? 1 : 2);
-    expect(handoff).toHaveBeenCalledTimes(1);
+    expect(handoff).not.toHaveBeenCalled();
   } finally {
     handoff.mockRestore();
     read.mockRestore();

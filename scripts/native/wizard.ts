@@ -7,6 +7,7 @@
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hostname } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   cliExecutorLabel,
@@ -31,7 +32,8 @@ const activated = z.strictObject({ data: DeviceActivatedSchema, meta });
 export async function handshake(
   match: Match,
   channel: SshConnection,
-  stillCurrent: () => void
+  stillCurrent: () => void,
+  mode: "activate" | "verify" = "activate"
 ): Promise<void> {
   const { request, answer, target } = match;
   const frame = (op: "device.test" | "device.activate") =>
@@ -51,11 +53,35 @@ export async function handshake(
   const verified = reply(await channel.exchange(frame("device.test")), tested);
   if (verified.data.host_key !== target.host_key) throw new Error("写作机身份变化");
   stillCurrent();
+  if (mode === "verify") return;
   reply(await channel.exchange(frame("device.activate")), activated);
   stillCurrent();
 }
 
-async function activate(row: Registration, match: Match, signal: AbortSignal): Promise<void> {
+// 重复 auth 仅查已保存的原目标。即使主机名相同，也不得信任不同设备或替换后的答复。
+export async function verifyConnection(row: Registration, signal: AbortSignal): Promise<void> {
+  requireCurrent(row);
+  const { target } = row.entry;
+  if (target?.kind !== "ssh") throw new Error("没有可核验的跨机登记");
+  const folder = privateDirectory(join(dirname(dirname(row.path)), "devices", target.device_id));
+  const match = matchAnswer(row, checkedBytes(join(folder, "answer.json"), DEVICE_BYTES));
+  if (!match.installed || !isDeepStrictEqual(match.target, target)) throw new Error("写作机登记不符");
+  const channel = testConnection(folder, target, signal);
+  try {
+    await handshake(
+      match,
+      channel,
+      () => {
+        requireCurrent(row);
+      },
+      "verify"
+    );
+  } finally {
+    await channel.close();
+  }
+}
+
+export async function activate(row: Registration, match: Match, signal: AbortSignal): Promise<void> {
   const { target, folder, destination, installed, request } = match;
   const pin = join(folder, "known_hosts");
   const value = knownHost(target);
@@ -138,21 +164,14 @@ export async function addComputer(row: Registration, ask: Ask, signal: AbortSign
       if (choice === "1") {
         const name = (await ask("请输入助手电脑显示名，按回车使用本机名称。")) || hostname();
         console.log("本机将创建一份仅供此入口使用的 SSH 凭据，私钥留在本机。");
-        const decision = await ask(
-          process.platform === "win32"
-            ? "输入 CREATE 生成申请。需要同时绑定本人验证公钥，请输入 HELLO，并本人完成 Windows Hello。"
-            : "输入 CREATE 生成申请，其他输入取消。"
-        );
-        const hello = decision === "HELLO" && process.platform === "win32";
-        if (decision !== "CREATE" && !hello) {
+        const decision = await ask("输入 CREATE 生成申请，其他输入取消。");
+        if (decision !== "CREATE") {
           console.log("已取消。");
           return 0;
         }
-        issue = hello
-          ? "未完成 Windows Hello 绑定，请检查系统支持和本人验证。选择 CREATE 可不绑定本人验证，到期请回原网页操作。"
-          : "未创建连接申请。请核对显示名、目录权限和系统 OpenSSH。";
+        issue = "未能生成申请，请核对本机设置。";
         signal.throwIfAborted();
-        request = newRequest(row, name, hello);
+        request = newRequest(row, name, false);
       } else {
         issue = "无法核对这份待完成的申请。请核实原助手和本机凭据。";
         const id = z.uuid().parse(await ask("请输入生成申请时显示的申请编号。"));

@@ -7,7 +7,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { download, runtimeFor, unpack } from "../native-check/downloads.ts";
+import { download, runtimeFor, unpack } from "../native/downloads.ts";
 import { clean, system, win } from "../native-check/process.ts";
 import { fileHash } from "../native/files.ts";
 import { sshProgram } from "../native/ssh.ts";

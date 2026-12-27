@@ -9,40 +9,47 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { CliAssistantSchema, SshTargetSchema } from "@narrative-maestro/shared";
 
-export const client = process.platform === "win32" ? "narrative-maestro.exe" : "narrative-maestro";
-export const setup = process.platform === "win32" ? "maestro-setup.exe" : "maestro-setup";
 export const receipt = "narrative-maestro.json";
 export const notice = "NOTICE.txt";
 export const windowsStore = "maestro-vault.exe";
 export const windowsReminder = "maestro-reminder.exe";
 export const windowsUse = "maestro-use.lock";
-export const files =
-  process.platform === "win32"
-    ? [client, notice, windowsStore, windowsReminder, windowsUse]
-    : [client, notice];
+export const windowsDesktop = "maestro-desktop.exe";
 export const digest = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 const sha = z.string().regex(/^[a-f0-9]{64}$/u);
 export const versionNumber = z.string().regex(/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/u);
-export const manifest = z
-  .strictObject({
-    version: versionNumber,
-    platform: z.enum(["win32", "linux"]),
-    arch: z.literal("x64"),
-    protocol: z.literal(2),
-    files: z.union([
-      z.strictObject({ [client]: sha, [notice]: sha }),
-      z
-        .strictObject({
-          [client]: sha,
-          [notice]: sha,
-          [windowsStore]: sha,
-          [windowsReminder]: sha.optional(),
-          [windowsUse]: z.literal(digest("")).optional()
-        })
-        .refine((row) => process.platform === "win32" && (!row[windowsUse] || !!row[windowsReminder]))
-    ])
-  })
-  .refine((row) => row.platform === process.platform && row.arch === process.arch);
+// 只有构建器可选目标。安装器和运行时始终使用下方按本机绑定的清单。
+export function packageFor(platform: NodeJS.Platform) {
+  const win = platform === "win32";
+  const client = win ? "narrative-maestro.exe" : "narrative-maestro";
+  const setup = win ? "maestro-setup.exe" : "maestro-setup";
+  const files = win
+    ? [client, notice, windowsStore, windowsReminder, windowsUse, windowsDesktop]
+    : [client, notice];
+  const manifest = z
+    .strictObject({
+      version: versionNumber,
+      platform: z.enum(["win32", "linux"]),
+      arch: z.literal("x64"),
+      protocol: z.literal(2),
+      files: z.union([
+        z.strictObject({ [client]: sha, [notice]: sha }),
+        z
+          .strictObject({
+            [client]: sha,
+            [notice]: sha,
+            [windowsStore]: sha,
+            [windowsReminder]: sha.optional(),
+            [windowsUse]: z.literal(digest("")).optional(),
+            [windowsDesktop]: sha.optional()
+          })
+          .refine(() => win)
+      ])
+    })
+    .refine((row) => row.platform === platform && row.arch === process.arch);
+  return { client, setup, files, manifest };
+}
+export const { client, setup, files, manifest } = packageFor(process.platform);
 export type Manifest = z.infer<typeof manifest>;
 // 兼容没有凭据组件或提醒窗口的旧包。升级、校验和卸载只处理该版登记的固定文件。
 export function releaseFiles(release: Manifest) {
@@ -65,7 +72,12 @@ const registration = z.strictObject({
   package: manifest,
   entry,
   // 仅在作者勾选并成功安装时记录。旧登记没有归属凭据，不据此认领用户目录中的同名文件。
-  skill_sha256: sha.optional()
+  skill_sha256: sha.optional(),
+  skill_copies: z.partialRecord(assistant, sha).optional(),
+  mcp_hosts: z
+    .array(z.enum(["antigravity", "codex"]))
+    .max(2)
+    .optional()
 });
 export type Registration = z.infer<typeof registration>;
 // 版本或 Skill 可升级。目录、入口、设备或目标变更时绝不接管历史委托。
@@ -90,7 +102,9 @@ export function decode(text: string, root: string): Registration {
 
 // 补装 Skill 不改变已核实的程序、助手和写作机，也不打断正在使用的授权。
 export function sameClient(a: Registration, b: Registration): boolean {
-  return encode({ ...a, skill_sha256: undefined }) === encode({ ...b, skill_sha256: undefined });
+  const identity = (row: Registration) =>
+    encode({ ...row, skill_sha256: undefined, skill_copies: undefined, mcp_hosts: undefined });
+  return identity(a) === identity(b);
 }
 
 export function compareVersion(a: string, b: string): number {

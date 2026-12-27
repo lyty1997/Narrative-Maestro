@@ -10,11 +10,39 @@ import { createUuidV7, type SshRegistry } from "@narrative-maestro/shared";
 import { sshFingerprint } from "../../scripts/remote/authenticated-key.ts";
 import { keysMatch } from "../../scripts/remote/installation.ts";
 import { chooseNumber } from "../../scripts/remote/system.ts";
+import { setupText } from "../../scripts/remote/prepare.ts";
 import { freshListener, standardLayout, validRestrictions } from "../../scripts/remote/openssh.ts";
 import { authorizedKey, matchWriter, sessionRestrictions } from "../../scripts/remote/restrictions.ts";
 
 const include = "# main\nInclude /etc/ssh/sshd_config.d/*.conf\nUsePAM yes\nAcceptEnv LANG LC_*\n";
 const name = "00-narrative-maestro.conf";
+it("Linux 虚拟控制台的准备、等待与登记提示可用 ASCII 阅读且保留审核信息", () => {
+  const guide = setupText("linux");
+  const lines = [
+    guide.account,
+    guide.changes("nm-lab-writer", 22, 988),
+    guide.confirm,
+    guide.pending,
+    guide.pairing
+  ].join("\n");
+  expect(lines).toMatch(/^[ -~\n]+$/u);
+  for (const token of [
+    "nm-lab-writer",
+    "22",
+    "988",
+    "nm-writer",
+    name,
+    "transport.json",
+    "maestro-gate",
+    "PREPARE",
+    "Ctrl+C"
+  ]) {
+    expect(lines).toContain(token);
+  }
+  expect(guide.pending).toContain("[WAIT]");
+  expect(guide.pending).not.toContain("service ready");
+  expect(setupText("xterm-256color").confirm).toContain("确认");
+});
 const cloud = ["50-cloud-init.conf", "PasswordAuthentication no"] as const;
 
 it("只接受标准加载来源，忽略注释和空白，拒绝前置片段、改写或条件覆盖", () => {
