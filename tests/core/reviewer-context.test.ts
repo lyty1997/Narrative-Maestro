@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { fogHarbor, harbor } from "../helpers/fog-harbor.ts";
 
 import {
   ContextSourceContractError,
@@ -168,6 +169,46 @@ function orchestrator(value: Readonly<ReviewerTextualContextSources>) {
 }
 
 describe("ContextOrchestrator Reviewer textual", () => {
+  it("120 章文本审核可同时定位交接和否认，拒绝把新版前情冒充冻结的旧版", async () => {
+    const book = fogHarbor(IDS.project, IDS.volume);
+    const current = book.at(-1);
+    const prior = book.slice(-4, -1).reverse();
+    const evidence = prior[2];
+    if (!current || !evidence) throw Error("fixture");
+    const chapter = {
+      ...CHAPTER,
+      chapterNumber: 120,
+      title: current.title,
+      filePath: "chapters/v01/ch120.md"
+    };
+    const value = sources({
+      chapter,
+      currentChapter: { ...current, chapterId: chapter.id, gitRef: GIT_REF },
+      recentChapters: prior
+    });
+    const frozen = request({
+      reviewerRecentChapterRefs: prior.map(({ chapterId, gitRef }) => ({ chapterId, gitRef }))
+    });
+    const assembled = await orchestrator(value).assemble(CTX, frozen);
+    const snapshot = assembled.metadata.sourceSnapshot;
+    if (snapshot.kind !== "reviewer_textual") throw Error("snapshot");
+    expect(snapshot.evidenceParagraphRanges[evidence.chapterId]).toEqual([[1, 25]]);
+    expect(snapshot.evidenceParagraphRanges[chapter.id]).toEqual([[1, 25]]);
+    const prompt = assembled.messages.map((m) => m.content).join("\n");
+    for (const text of [harbor.handover, harbor.knowledge, harbor.time, harbor.contradiction]) {
+      expect(prompt).toContain("[P13] " + text);
+    }
+    expect(prompt).not.toContain(harbor.secret);
+    const edited = {
+      ...evidence,
+      gitRef: "e".repeat(40),
+      content: evidence.content.replace(harbor.handover, harbor.correction)
+    };
+    const updated = { ...value, recentChapters: [...prior.slice(0, 2), edited] };
+    await expect(orchestrator(updated).assemble(CTX, frozen)).rejects.toBeInstanceOf(
+      ContextSourceContractError
+    );
+  });
   it("只装配 textual 基线，以原生段落编号冻结当前章与最近三章证据范围", async () => {
     const assembled = await orchestrator(sources()).assemble(CTX, request());
 
