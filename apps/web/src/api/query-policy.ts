@@ -15,7 +15,7 @@ import {
 } from "@tanstack/react-query";
 
 import { cancelQueryBatch } from "./queued-query-requests.ts";
-import { isChapterRuleKey } from "./query-keys.ts";
+import { isChapterRuleKey, isRuleLinkKey } from "./query-keys.ts";
 import { ApiPreResponseNetworkError } from "./transport-errors.ts";
 
 export const QUERY_STALE_TIME_MS = {
@@ -89,6 +89,7 @@ export function staleTimeForQueryKey(queryKey: QueryKey): number {
         "qk.rulesRoot(projectId) 只允许 prefix invalidation"
       );
     }
+    if (isRuleLinkKey(queryKey)) return 0;
     if (queryKey.length === 4 || isChapterRuleKey(queryKey)) return QUERY_STALE_TIME_MS.ruleList;
   }
   if (queryKey[0] === "chapters" && queryKey[1] === "detail") {

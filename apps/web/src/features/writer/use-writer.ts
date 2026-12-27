@@ -9,6 +9,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { presentApiError } from "../../api/errors.ts";
 import { qk } from "../../api/query-keys.ts";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
+import { canReadDraft } from "../chapters/draft-basis.ts";
 import {
   ChapterReadBehindError,
   hasConflictingChapterBody,
@@ -159,14 +160,19 @@ export function useWriterEntry(
     };
   const source = { projectId, chapterId, chapter, interactive: true, plan: rules.plan };
   const action = deriveWriterAction(source);
-  if (action.kind !== "ready")
+  if (action.kind !== "ready") {
+    const lead =
+      canReadDraft(chapter) && chapter.status !== "DRAFTING"
+        ? "可以先自己写。想请助手生成正文时，再到"
+        : "想请助手生成正文时，请先到";
     return {
       kind: "missing",
       message:
         action.kind === "unavailable" && action.reason === "empty_outline"
-          ? `可以先自己写。想请助手生成正文时，再到“章节安排”补充第 ${chapter.chapter_number} 章写什么。`
-          : `可以先自己写。想请助手生成正文时，再到“章节安排”用几句话安排第 ${chapter.chapter_number} 章写什么。`
+          ? `${lead}“章节安排”补充第 ${chapter.chapter_number} 章写什么。`
+          : `${lead}“章节安排”用几句话安排第 ${chapter.chapter_number} 章写什么。`
     };
+  }
   return {
     kind: "action",
     label: action.label,

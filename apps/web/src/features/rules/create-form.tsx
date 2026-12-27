@@ -9,7 +9,7 @@ import * as React from "react";
 import { VolumePicker, volumeLabel, type VolumeList } from "../chapters/volume-picker.tsx";
 import { PlanFields } from "./plan-fields.tsx";
 import { useFormHistory } from "../workspace/use-edit-history.tsx";
-import { sourceEdit, textareaText } from "../workspace/textarea.ts";
+import { sourceField } from "../workspace/textarea.ts";
 
 import { presentApiError } from "../../api/errors.ts";
 import {
@@ -84,10 +84,9 @@ export function RuleCreateFormView({
           placeholder="例如，售票员遇见年轻时的自己。结尾让她发现两张同号车票。"
           id={`${id}-outline`}
           name="detailed_outline"
-          value={textareaText(form.detailed_outline)}
-          onChange={(event) => {
-            update({ detailed_outline: sourceEdit(form.detailed_outline, event.currentTarget.value) });
-          }}
+          {...sourceField(form.detailed_outline, (detailed_outline) => {
+            update({ detailed_outline });
+          })}
         />
         <details>
           <summary>更多设置（可选）</summary>

@@ -45,11 +45,37 @@ export function cliMutation(
     (!previous.context.idempotencyKey.startsWith(scope + ":") || previous.assertActive !== owner.check)
   )
     throw new Error("操作身份不属于当前授权窗口");
+  return bindMutation(owner, scope, previous?.context);
+}
+
+// 视图重建后只复用同次登录的操作身份。旧请求的 signal 和回调随视图一起释放。
+export interface QuestionIdentity {
+  readonly epochId: string;
+  readonly traceId: string;
+  readonly idempotencyKey: CliMutation["context"]["idempotencyKey"];
+}
+export function questionMutation(
+  owner: ReturnType<typeof beginCliLifetime>,
+  previous?: QuestionIdentity
+): CliMutation {
+  owner.check();
+  if (
+    previous &&
+    (previous.epochId !== owner.epochId || !previous.idempotencyKey.startsWith("cli.director.chat:"))
+  )
+    throw new Error("原问题不属于本次登录");
+  return bindMutation(owner, "cli.director.chat", previous);
+}
+function bindMutation(
+  owner: CliLifetime,
+  scope: BrowserGeneratedOperationType,
+  previous?: CliMutation["context"]
+): CliMutation {
   return {
     context: {
-      traceId: previous?.context.traceId ?? createUuidV7(),
+      traceId: previous?.traceId ?? createUuidV7(),
       signal: AbortSignal.any([owner.signal, AbortSignal.timeout(30000)]),
-      idempotencyKey: previous?.context.idempotencyKey ?? createIdempotencyKey(scope)
+      idempotencyKey: previous?.idempotencyKey ?? createIdempotencyKey(scope)
     },
     assertActive: owner.check
   };

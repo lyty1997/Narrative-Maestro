@@ -9,7 +9,7 @@ import * as React from "react";
 import { planSummary } from "./plan-text.ts";
 import { PlanFields } from "./plan-fields.tsx";
 import { useFormHistory } from "../workspace/use-edit-history.tsx";
-import { sourceEdit, textareaText } from "../workspace/textarea.ts";
+import { sourceField } from "../workspace/textarea.ts";
 import { AuthorIntentListSchema, type RulePatchRequest } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import type { RulePatchController } from "./patch-controller.ts";
@@ -77,16 +77,13 @@ export function RulePatchFormView({
         <textarea
           placeholder="例如，售票员遇见年轻时的自己。结尾让她发现两张同号车票。"
           id={`${id}-outline`}
-          value={textareaText(form.detailed_outline)}
-          onChange={(event) => {
-            update({
-              detailed_outline: sourceEdit(
-                form.detailed_outline,
-                event.currentTarget.value,
-                base.detailed_outline
-              )
-            });
-          }}
+          {...sourceField(
+            form.detailed_outline,
+            (detailed_outline) => {
+              update({ detailed_outline });
+            },
+            base.detailed_outline
+          )}
         />
         <details>
           <summary>更多设置（可选）</summary>

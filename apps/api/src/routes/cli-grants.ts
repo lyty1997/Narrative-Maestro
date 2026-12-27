@@ -161,7 +161,7 @@ export function createCatalogGrantRoutes(service: CliService, config: AppConfig)
   return routes;
 }
 
-export function createGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
+export function createAuthorHistoryRoutes(service: Pick<CliService, "history">): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   // 仅显式请求来源时使用问答分页。默认 GET 继续由既有的 Director 路由按原协议响应。
   routes.get("/:projectId/director/messages", async (c, next) => {
@@ -176,6 +176,11 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
     );
     return okPage(c, webHistory(page), toPageMeta(page.nextCursor, query.limit, cursor));
   });
+  return routes;
+}
+
+export function createGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
   routes.get("/:projectId/cli-contributions", async (c) => {
     strictQuery(c, ["cursor", "limit", "chapter_id", "operation_id"]);
     const projectId = resourceId(c.req.param("projectId"));

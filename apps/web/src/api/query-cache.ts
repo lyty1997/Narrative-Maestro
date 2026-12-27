@@ -15,7 +15,7 @@ import {
 } from "@tanstack/react-query";
 
 import { waitForOperation } from "./operation-utils.ts";
-import { chapterReadPrefixes, isChapterRuleKey, qk } from "./query-keys.ts";
+import { chapterReadPrefixes, isChapterRuleKey, isRuleLinkKey, qk } from "./query-keys.ts";
 import { queryInvalidationGeneration } from "./query-policy.ts";
 import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
@@ -264,7 +264,7 @@ export async function invalidateChapterPlans(client: QueryClient, projectId: str
   // 关联同时改变新原章和原先按位置匹配的章。不能只撤下本次选择的目标章。
   const filters: QueryFilters = {
     queryKey: qk.rulesRoot(projectId),
-    predicate: (query) => isChapterRuleKey(query.queryKey)
+    predicate: (query) => isChapterRuleKey(query.queryKey) || isRuleLinkKey(query.queryKey)
   };
   await client.cancelQueries(filters);
   // 共享视图的刷新由各自查询呈现。不能用它的成败推翻已确认的关联，或让其阻塞确认页。

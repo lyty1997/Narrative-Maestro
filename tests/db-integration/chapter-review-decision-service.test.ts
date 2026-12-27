@@ -5,6 +5,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { observe } from "./cli-lock-wait.ts";
 
 import {
   buildSystemDb,
@@ -328,6 +329,32 @@ async function readIdempotency(ctx: TenantContext, key: string) {
 }
 
 describe("ChapterService 用户审核决策真 PG 纵切", () => {
+  it("确认安排持有作品锁时，审核决定等待作品且不占用章节", async () => {
+    const seed = await seedDecision();
+    const approve = () =>
+      service.createReviewDecision(
+        seed.ctx,
+        requestContext(),
+        decisionCommand(seed, "APPROVED"),
+        commandContext()
+      );
+    let pending: ReturnType<typeof approve> | undefined;
+    try {
+      await client.system.begin(async (tx) => {
+        await tx`select id from projects where id=${seed.projectId} for update`;
+        pending = approve();
+        await observe(tx);
+        // 与确认安排相同的第二把锁。跳过已锁行以直接检出反向持锁，不等死锁检测器挑选牺牲者。
+        expect(
+          await tx`select id from chapters where id=${seed.chapterId} for update skip locked`
+        ).toHaveLength(1);
+      });
+    } finally {
+      await pending;
+    }
+    expect((await readEvidence(seed)).chapter?.status).toBe("APPROVED");
+  });
+
   it("#507 真实旧接口在两窗审批中只为准确版本保存一次完整决定", async () => {
     const seed = await seedDecision();
     const { ctx, chapterId, projectId, report } = seed;

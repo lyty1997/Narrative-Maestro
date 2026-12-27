@@ -26,12 +26,14 @@ import {
 import { z } from "zod";
 import { writerStatus } from "../../apps/api/src/cli/management.ts";
 import { listenCliTransport } from "../../apps/api/src/cli/transport.ts";
+import type { GitContentStore } from "@narrative-maestro/core";
 import { openCliFixture, revokeSingle, type CliFixture } from "./cli-fixture.ts";
 import { device, entry, local, grantKey, catalogKey, trusted } from "./cli-session-fixture.ts";
 
 let f: CliFixture;
+const getFile = vi.fn<GitContentStore["getFile"]>();
 beforeAll(async () => {
-  f = await openCliFixture();
+  f = await openCliFixture({ getFile });
 });
 afterAll(async () => {
   await f.close();
@@ -615,6 +617,53 @@ linux("离线移除后新登记取得不同编号，原委托不得转移，单�
     ).toHaveProperty("data");
   } finally {
     await close();
+  }
+});
+
+linux.each(["断开", "停服"])("Unix 套接字%s立即中止取材并等待文件读取收尾", async (mode) => {
+  const { open, close, p, server } = await testSite();
+  const gitRef = "a".repeat(40);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  getFile.mockReset().mockImplementation(async () => {
+    await gate;
+    return { content: "模拟稿", lastCommitSha: gitRef, blobSha: "b".repeat(40) };
+  });
+  let closing: Promise<void> | undefined;
+  try {
+    const a = await f.author(),
+      c = open();
+    await f.admin`UPDATE chapters SET git_ref=${gitRef} WHERE id=${a.chapter}`;
+    expect(await c.send(p.begin)).toHaveProperty("data");
+    const materials = [{ kind: "chapter", id: a.chapter, revision: 1 }];
+    expect((await f.web(a, a.grants, { ...p.grant, materials }, grantKey())).status).toBe(201);
+    const bytes = c.receivedBytes();
+    // 本端主动销毁 socket 时没有可供 readline 消费的结束帧。直接核对收到的字节数。
+    c.socket.write(JSON.stringify(p.frame("context")) + "\n");
+    await vi.waitFor(() => {
+      expect(getFile).toHaveBeenCalledTimes(1);
+    });
+    if (mode === "断开") c.socket.destroy();
+    let finished = false;
+    if (mode === "停服")
+      closing = server.close().then(() => {
+        finished = true;
+      });
+    await vi.waitFor(() => {
+      expect(getFile.mock.calls[0]?.[3]?.executionSignal?.aborted).toBe(true);
+    });
+    expect(finished).toBe(false);
+    release();
+    await c.closed;
+    expect(c.receivedBytes()).toBe(bytes);
+    await closing;
+  } finally {
+    release();
+    await close();
+    await closing;
+    getFile.mockReset();
   }
 });
 

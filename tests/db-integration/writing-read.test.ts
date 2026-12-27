@@ -6,7 +6,8 @@
 
 import { idOf } from "./material-book.ts";
 import { registerBookVersion, writingBook } from "./writing-fixture.ts";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { executeWriting } from "@narrative-maestro/core";
 import { createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { LlmProviderError } from "@narrative-maestro/llm";
 import { candidate, proposalFixture, queuedBook } from "./writer-proposal-fixture.ts";
@@ -77,6 +78,118 @@ it.each([false, true])(
       previous: first ? [{ id: first.id, decisionId: first.decision }] : []
     });
     expect(f.inputs.at(-1)?.includes("前情线索1")).toBe(approved);
+  }
+);
+
+it("候选读取当前正式稿时停机，不再请求三份前情或调用模型", async () => {
+  const b = await queuedBook(f, async (book) => {
+    const approve = await earlierChapters(book, 3);
+    for (const position of [1, 2, 3]) await approve(position);
+    const v = await registerBookVersion(f, book, "门开了。");
+    return book.input("continue", "接着写", 1, { chapter_revision: v.revision, base_git_ref: v.ref });
+  });
+  const runtime = f.runtime(),
+    stop = new AbortController();
+  const service = runtime.sources.chapterService;
+  const readVersion = service.getVersion.bind(service);
+  let signal: AbortSignal | undefined;
+  const reads = vi.spyOn(service, "getVersion").mockImplementation(async (ctx, id, ref, options) => {
+    const file = await readVersion(ctx, id, ref);
+    if (id === b.chapter) {
+      signal = options?.executionSignal;
+      stop.abort();
+    }
+    return file;
+  });
+  await executeWriting(runtime, b.job, stop.signal);
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(signal?.aborted).toBe(true);
+  expect(f.calls).toHaveLength(0);
+  expect(await b.attempts()).toHaveLength(0);
+});
+
+it("一份前情失败后取消其余读取，等待延迟读取退出后才释放候选租约", async () => {
+  const b = await queuedBook(f, async (book) => {
+    const approve = await earlierChapters(book, 2);
+    await approve(1);
+    await approve(2);
+    return book.input("continue", "接着写");
+  });
+  const runtime = f.runtime(),
+    delayed = createBarrier();
+  const release = vi.spyOn(runtime.leases, "release");
+  const failed = new Error("前情不可读");
+  let cancelled = false;
+  const service = runtime.sources.chapterService;
+  const readVersion = service.getVersion.bind(service);
+  vi.spyOn(service, "getVersion").mockImplementation(async (ctx, id, ref, options) => {
+    if (ref.endsWith("1")) {
+      await delayed.entered;
+      throw failed;
+    }
+    options?.executionSignal?.addEventListener(
+      "abort",
+      () => {
+        cancelled = true;
+      },
+      { once: true }
+    );
+    await delayed.wait();
+    return readVersion(ctx, id, ref);
+  });
+  const result = executeWriting(runtime, b.job).catch((error: unknown) => error);
+  try {
+    await vi.waitUntil(() => cancelled || release.mock.calls.length > 0);
+    expect(release).not.toHaveBeenCalled();
+    expect(cancelled).toBe(true);
+  } finally {
+    delayed.release();
+    await result;
+  }
+  expect(await result).toBe(failed);
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(f.calls).toHaveLength(0);
+});
+
+it.each(["book", "chapter", "selection"] as const)(
+  "%s 范围从主会话到 Writer 一致，倒序批准、逆序取回不改变前情顺序",
+  async (scope) => {
+    const b = await queuedBook(f, async (book) => {
+      const approve = await earlierChapters(book, 2);
+      await approve(2);
+      await approve(1);
+      expect((await book.edit("甲乙丙")).status).toBe(200);
+      return book.input("continue", "接着写", 2, {
+        scope,
+        ...(scope === "selection" && { selection: { start: 1, end: 2 } })
+      });
+    });
+    const runtime = f.runtime();
+    const service = runtime.sources.chapterService;
+    const get = service.getVersion.bind(service);
+    const first = createBarrier();
+    const finished: string[] = [];
+    vi.spyOn(service, "getVersion").mockImplementation(async (ctx, id, ref, options) => {
+      const value = await get(ctx, id, ref, options);
+      if (ref.endsWith("1")) await first.wait();
+      finished.push(ref.slice(-1));
+      if (ref.endsWith("2")) first.release();
+      return value;
+    });
+    const task = executeWriting(runtime, b.job);
+    try {
+      if (scope === "book") await vi.waitUntil(() => finished.includes("2"), { timeout: 5000 });
+    } finally {
+      first.release();
+      await task;
+    }
+    expect(finished).toEqual(scope === "book" ? ["2", "1"] : []);
+    expect(f.calls).toHaveLength(1);
+    for (const text of [f.inputs[0], JSON.stringify(f.calls[0]?.messages)]) {
+      expect(text?.match(/前情线索\d+/gu) ?? []).toEqual(scope === "book" ? ["前情线索1", "前情线索2"] : []);
+      expect(text).toContain("乙");
+      expect(text?.includes("甲乙丙")).toBe(scope !== "selection");
+    }
   }
 );
 

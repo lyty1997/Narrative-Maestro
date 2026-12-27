@@ -234,7 +234,8 @@ export function IntentSidebar(access: EditorSidebarProps): React.ReactElement {
           <p role="status">正在核对本章安排…</p>
         ) : !current && !read.error && binding && !binding.failed && !binding.session ? (
           <p className={styles["muted"]}>
-            可以直接写正文。想记录伏笔或人物变化时，再到“章节安排”添加本章安排。
+            {access.inputAllowed ? "可以直接写正文。" : "这章还没有安排。"}
+            想记录伏笔或人物变化时，可以到“章节安排”添加本章安排。
           </p>
         ) : !current ? (
           <p role="alert">

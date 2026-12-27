@@ -8,7 +8,7 @@
 
 import * as React from "react";
 import type { RuleResource } from "@narrative-maestro/shared";
-import { textareaText } from "../workspace/textarea.ts";
+import { sourceField } from "../workspace/textarea.ts";
 import type { RulePatchForm } from "./patch-draft.ts";
 import { planText } from "./plan-text.ts";
 
@@ -30,11 +30,14 @@ export function PlanFields({
           <label htmlFor={id + "-note"}>想怎么讲？</label>
           <textarea
             id={id + "-note"}
-            value={textareaText(note.value)}
             placeholder="例如，只写林晚看得见的事。"
-            onChange={(event) => {
-              update({ writing_constraints: note.replace(event.currentTarget.value) });
-            }}
+            {...sourceField(
+              note.value,
+              (text) => {
+                update({ writing_constraints: note.replace(text) });
+              },
+              note.origin
+            )}
           />
         </>
       ) : null}
@@ -43,11 +46,14 @@ export function PlanFields({
           <label htmlFor={id + "-ending"}>结尾想留下什么？</label>
           <textarea
             id={id + "-ending"}
-            value={textareaText(ending.value)}
             placeholder="例如，信封里只有一张车票，先不揭晓寄信人。"
-            onChange={(event) => {
-              update({ hook_design: ending.replace(event.currentTarget.value) });
-            }}
+            {...sourceField(
+              ending.value,
+              (text) => {
+                update({ hook_design: ending.replace(text) });
+              },
+              ending.origin
+            )}
           />
         </>
       ) : null}

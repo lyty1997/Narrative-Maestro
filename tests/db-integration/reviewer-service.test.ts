@@ -5,6 +5,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { observe } from "./cli-lock-wait.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync } from "node:fs";
@@ -844,6 +845,43 @@ function reviewHttpApp(
 }
 
 describe("ReviewerService textual 真 PG 纵切", () => {
+  it("自动审核写回在作品锁放行后才更新章节并登记报告", async () => {
+    const seed = await seedReviewer();
+    const ready = reviewBarrier(),
+      release = reviewBarrier();
+    const harness = createHarness({
+      afterCall: () => {
+        ready.resolve();
+        return release.promise;
+      }
+    });
+    const run = harness.service.review(
+      seed.ctx,
+      requestContext(),
+      command(seed),
+      commandContext(seed.autoReviewRequestId)
+    );
+    try {
+      await Promise.race([ready.promise, run]);
+      await client.system.begin(async (tx) => {
+        await tx`select id from projects where id=${seed.projectId} for update`;
+        release.resolve();
+        await observe(tx);
+        expect(
+          await tx`select id from chapters where id=${seed.chapterId} for update skip locked`
+        ).toHaveLength(1);
+      });
+      await expect(run).resolves.toMatchObject({ replayed: false });
+      expect(
+        (await createDecisionService().getChapterDetail(seed.ctx, seed.chapterId)).latestReview?.id
+      ).toBe(harness.reportId);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([run]);
+      await harness.service.close();
+    }
+  });
+
   it.each(["pending", "report", "failure"] as const)(
     "两条各自有效的大小写物理流出现时拒绝派发，已结算请求仍可重放：%s",
     async (initial) => {

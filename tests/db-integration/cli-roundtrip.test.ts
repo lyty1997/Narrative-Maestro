@@ -104,7 +104,8 @@ describe("#406 同一授权下交稿、查回与版本变更", () => {
       const basis_id = g.basis_id;
       const context = CliContextSchema.parse(await send({ op: "context" }));
       expect(context.basis_id).toBe(basis_id);
-      expect(getFile).toHaveBeenCalledWith(a.project, "chapters/v01/ch001.md", ref);
+      expect(getFile.mock.calls.at(-1)?.slice(0, 3)).toEqual([a.project, "chapters/v01/ch001.md", ref]);
+      expect(getFile.mock.calls.at(-1)?.[3]?.executionSignal).toBeInstanceOf(AbortSignal);
       expect(
         context.materials.length === 2 &&
           context.materials[0]?.text === manuscript &&
@@ -146,8 +147,12 @@ describe("#406 同一授权下交稿、查回与版本变更", () => {
       const changed = await state(a);
       expect(changed.chapter).not.toBe(base.chapter);
       expect(changed.official).toBe(base.official);
-      expect(await send({ op: "context" })).toEqual({ error_code: "cli.basis_changed" });
+      // 丢失回执后，即使书稿已变也只允许查原号。核实后再让服务端判断材料是否仍可读。
+      const waiting = { error_code: "request.idempotency_in_progress" };
+      expect(await send({ op: "context" })).toEqual(waiting);
+      expect(await send({ ...submit, operation_id: createUuidV7() })).toEqual(waiting);
       const receipt = CliContributionReceiptSchema.parse(await send(check));
+      expect(await send({ op: "context" })).toEqual({ error_code: "cli.basis_changed" });
       expect(receipt).toMatchObject({
         operation_id,
         basis_id,

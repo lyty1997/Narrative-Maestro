@@ -100,7 +100,12 @@ export class PgMaterialHistory implements MaterialHistoryRepository {
               chapterRevision === null
                 ? isNull(snapshots.chapterRevision)
                 : eq(snapshots.chapterRevision, chapterRevision),
-              eq(snapshots.original, original),
+              // 历史 PATCH 可能保留大写 UUID。只折叠该字段的大小写，不改写不可变原件。
+              original.kind === "manuscript" && original.draftSessionId !== null
+                ? sql`jsonb_set(${snapshots.original}, '{draftSessionId}',
+                    to_jsonb(lower(${snapshots.original}->>'draftSessionId'))) =
+                    ${JSON.stringify({ ...original, draftSessionId: original.draftSessionId.toLowerCase() })}::jsonb`
+                : eq(snapshots.original, original),
               eq(snapshots.sourceRanges, sourceRanges)
             )
           )

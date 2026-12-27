@@ -10,7 +10,7 @@ import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
 import { offersVersionSave } from "./startup.ts";
-import { canOpenDraft } from "../chapters/draft-basis.ts";
+import { canReadDraft } from "../chapters/draft-basis.ts";
 import { useChapterWriting } from "../chapters/writing-context.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
 import { DraftProposals } from "./draft-proposals.tsx";
@@ -62,7 +62,7 @@ export function EditorPane({
   const first = React.useRef(true);
   const heading = React.useRef<HTMLHeadingElement>(null);
   const busy = !publish || !discard || !canRequestPublish(publish.state) || !canRequestDiscard(discard.state);
-  const current = slot.interactive && canOpenDraft(slot.chapter) && session.matches(view);
+  const current = slot.interactive && canReadDraft(slot.chapter) && session.matches(view);
   const free = current && !busy && !view.borrowed;
   const writable =
     free && (state.kind === "ready" || state.kind === "saving") && !state.conflict && !!state.edit;
@@ -93,7 +93,7 @@ export function EditorPane({
     !busy &&
     !view.borrowed &&
     !asking &&
-    canOpenDraft(slot.chapter) &&
+    canReadDraft(slot.chapter) &&
     session.owns(view) &&
     !!state.edit &&
     sync.canInput(state.edit);
@@ -132,7 +132,7 @@ export function EditorPane({
         finish(
           <p role="status">
             章节或草稿版本已更新。已保留工作稿，
-            {canOpenDraft(chapter) ? "请先确认要保留哪一版。" : "这一章暂时无法编辑。"}
+            {canReadDraft(chapter) ? "请先确认要保留哪一版。" : "这一章暂时无法编辑。"}
           </p>
         );
       return;

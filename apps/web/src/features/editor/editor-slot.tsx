@@ -11,7 +11,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { LeaveContext } from "../../ui/leave-guard.tsx";
 import { useAuthSession } from "../auth/provider.tsx";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
-import { canOpenDraft } from "../chapters/draft-basis.ts";
+import { canReadDraft } from "../chapters/draft-basis.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
 import { useAvailableChapterBody } from "../chapters/use-chapter-detail.ts";
 import { useChapterWriting } from "../chapters/writing-context.tsx";
@@ -26,6 +26,7 @@ import { MarkdownEditor } from "./markdown-editor.tsx";
 import styles from "./editor.module.css";
 
 type Reading = Extract<EditorView, { kind: "reading" }>;
+const pausedNotice = "尚未确认整章生成是否已安全结束，暂时只能阅读。";
 
 function ReadOnly({
   view,
@@ -47,7 +48,8 @@ function ReadOnly({
   const reasons: Record<Reading["reason"], string> = {
     busy: "本章已在另一页打开。那边退出编辑后，你就可以在这里继续写。",
     unavailable: "浏览器无法确认有没有其他页面在编辑本章，暂时只能阅读。",
-    compare: "草稿只在这台设备上对比。",
+    compare: chapter.status === "DRAFTING" ? pausedNotice : "草稿只在这台设备上对比。",
+    ineligible: chapter.status === "DRAFTING" ? pausedNotice : "未能确认本章可新建工作稿，暂时只能阅读。",
     text: "已保留完整原文。不能编辑、保存版本或重新送审。",
     corrupt: "读不到这台设备上的草稿，原有副本已保留。",
     unpublished: "当前没有可编辑的正式正文或草稿。"
@@ -108,7 +110,8 @@ export function EditorSlot({
   const [notice, inform] = React.useState<React.ReactNode>(null);
   const entry = React.useRef<HTMLButtonElement>(null);
   const restore = React.useRef(false);
-  const eligible = canOpenDraft(chapter);
+  const eligible = canReadDraft(chapter);
+  const paused = eligible && chapter.status === "DRAFTING";
   const { session, view } = opened ?? {};
   const body = useAvailableChapterBody(access.route);
   const content = eligible && interactive ? body : undefined;
@@ -200,6 +203,47 @@ export function EditorSlot({
   }, [access, client, guard]);
 
   if (!session || !view) {
+    if (paused) {
+      const actions = (
+        <div className={styles["actions"]}>
+          <button
+            type="button"
+            ref={entry}
+            className={styles["primary"]}
+            disabled={!interactive}
+            onClick={() => {
+              start("edit");
+            }}
+          >
+            核实后手写
+          </button>
+          {chapter.has_unpublished_draft || chapter.git_ref !== null ? (
+            <button
+              type="button"
+              disabled={!interactive}
+              onClick={() => {
+                start("compare");
+              }}
+            >
+              查看只读原文
+            </button>
+          ) : null}
+        </div>
+      );
+      return (
+        <div className={styles["entry"]}>
+          {notice}
+          <p role="status">生成已暂停。手写前将核实整章生成是否已安全结束。</p>
+          {chapter.has_unpublished_draft ? (
+            <DraftBanner updated={chapter.draft_updated_at} readOnly>
+              {actions}
+            </DraftBanner>
+          ) : (
+            actions
+          )}
+        </div>
+      );
+    }
     if (!eligible && !notice) return null;
     return (
       <div className={styles["entry"]}>
@@ -208,12 +252,9 @@ export function EditorSlot({
           <>
             <h2>作者编辑</h2>
             {chapter.status === "BACKLOG" && !chapter.has_unpublished_draft ? (
-              <p>直接动笔即可，停笔后自动保存工作稿。</p>
+              <p>核实本章可以开写后，停笔时会自动保存工作稿。</p>
             ) : null}
             {chapter.status === "REVIEWING" ? <p>可以继续改稿。检查只针对送去的那一版。</p> : null}
-            {chapter.status === "DRAFTING" ? (
-              <p>整章生成已暂停。你可以先自己写，保存时会核对上次生成的结果。</p>
-            ) : null}
             {issue ? (
               <p role="status">{issue}正文暂时只读。你可以查看上次登录时留在这台设备上的草稿。</p>
             ) : null}
@@ -264,13 +305,7 @@ export function EditorSlot({
                     start(issue ? "compare" : "edit");
                   }}
                 >
-                  {issue
-                    ? "查看只读原文"
-                    : chapter.status === "BACKLOG"
-                      ? "开始写作"
-                      : chapter.status === "DRAFTING"
-                        ? "改为手写"
-                        : "编辑章节正文"}
+                  {issue ? "查看只读原文" : chapter.status === "BACKLOG" ? "开始写作" : "编辑章节正文"}
                 </button>
                 {issue ? inspect : null}
               </div>
@@ -322,7 +357,7 @@ export function EditorSlot({
       ) : null}
       {view.kind === "reading" ? <ReadOnly session={session} view={view} Sidebar={Sidebar} /> : null}
       <div className={styles["actions"]}>
-        {view.kind === "reading" && view.reason === "compare" && issue ? inspect : null}
+        {view.kind === "reading" && view.reason === "compare" && issue && !paused ? inspect : null}
         {view.kind === "reading" && (view.reason === "busy" || view.reason === "unavailable") ? (
           session.intent === "inspect" ? (
             inspect

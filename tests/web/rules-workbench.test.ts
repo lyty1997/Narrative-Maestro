@@ -681,6 +681,42 @@ describe("Rules 工作台", () => {
     }
   );
 
+  it("细纲、要求和旧结尾选中首个重复行删除，撤销重做后提交剩余行的原始换行", async () => {
+    const before = "甲\r\n甲\n乙",
+      after = "甲\n乙";
+    const api = backend([
+      {
+        ...rule(1),
+        detailed_outline: before,
+        writing_constraints: { author_note: before },
+        hook_design: { ending_hook: before }
+      }
+    ]);
+    vi.stubGlobal("fetch", api.fetchMock);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    const edit = within(await screen.findByRole("form", { name: "编辑章节安排" }));
+    for (const label of ["本章细纲", "想怎么讲？", "结尾想留下什么？"]) {
+      const field = edit.getByLabelText<HTMLTextAreaElement>(label);
+      field.setSelectionRange(0, 2);
+      fireEvent(field, new InputEvent("beforeinput", { bubbles: true, inputType: "deleteByCut" }));
+      fireEvent.input(field, {
+        target: { value: after, selectionStart: 0, selectionEnd: 0 },
+        inputType: "deleteByCut"
+      });
+    }
+    for (const name of ["撤销", "重做", "保存"]) fireEvent.click(edit.getByRole("button", { name }));
+    await waitFor(() => {
+      expect(api.writes).toHaveLength(1);
+    });
+    expect(api.writes[0]?.body).toEqual({
+      revision: 1,
+      detailed_outline: after,
+      writing_constraints: { author_note: after },
+      hook_design: { ending_hook: after }
+    });
+  });
+
   it.each(["ending", "ending_hook"])("浏览器局部修改细纲、要求和 %s 时保留未编辑的混合换行", async (key) => {
     const before = "头🔑  \r\n中间\r尾\n  ";
     const initial = {

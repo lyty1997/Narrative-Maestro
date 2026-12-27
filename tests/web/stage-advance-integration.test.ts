@@ -130,9 +130,15 @@ function server(
       });
     }
     if (path.includes("/director/messages?")) {
+      const messages = options.messages ?? [reply, user];
       return Promise.resolve(
         Response.json({
-          data: options.messages ?? [reply, user],
+          data: path.includes("include_source=true")
+            ? {
+                conversation_revision: messages[0]?.sequence ?? 0,
+                messages: messages.map((row) => ({ ...row, source: "platform", executor: null }))
+              }
+            : messages,
           meta,
           page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
         })

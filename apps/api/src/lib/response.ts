@@ -59,9 +59,19 @@ export function okPage(
   page: Readonly<PageMeta>,
   extra?: { readonly active_grant_id: string | null }
 ): Response {
+  const body = pageBody(c, data, page, extra);
+  return c.body(body, 200, { "content-type": "application/json" });
+}
+
+export function pageBody(
+  c: Context<AppEnv>,
+  data: unknown,
+  page: Readonly<PageMeta>,
+  extra?: { readonly active_grant_id: string | null }
+): string {
   const body = stringifyJsonWithFallback({ data, page, meta: { ...extra, ...buildMeta(c) } });
   if (body === undefined) throw new TypeError("列表响应无法序列化");
-  return c.body(body, 200, { "content-type": "application/json" });
+  return body;
 }
 
 // 动态 status 的成功响应：幂等重放命中时，status 是运行期从幂等表读出的 number（非字面量），

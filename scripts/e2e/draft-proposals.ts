@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   ChapterResourceSchema,
   ChapterWorkbenchSchema,
+  DirectorMessageCreateRequestSchema,
   DirectorMessageCreateResponseSchema,
   DraftAdoptionReceiptSchema,
   DraftAdoptionRequestSchema,
@@ -127,7 +128,22 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
   const text = "远处的船靠了岸。  \n门🔑后，雨停了。\n";
   await save(text);
   await button(page, "和 Director 商量").click();
-  assert.equal(await ask("只讨论"), undefined);
+  const panel = editor.getByRole("region", { name: "写作建议" });
+  await panel.getByText(/整章正文和关联安排/u).waitFor();
+  assert.equal(await button(page, "参考本书").getAttribute("aria-pressed"), "true");
+  await button(page, "只看选段").click();
+  await selectText(panel.getByRole("textbox", { name: "选择改写范围" }), 0, 3);
+  await capture(shots, "selection-discussion", panel);
+  const discussion = await submit(page, button(page, "只讨论"), base + "/director/messages");
+  const { workspace } = DirectorMessageCreateRequestSchema.parse(discussion.request().postDataJSON());
+  assert.equal(workspace?.scope, "selection");
+  assert.deepEqual(workspace.selection, { start: 0, end: 3 });
+  assert.equal(
+    DirectorMessageCreateResponseSchema.parse(await data(discussion)).assistant_message.proposal,
+    undefined
+  );
+  await button(page, "参考本章").click();
+  await panel.getByText(/只参考整章正文和关联安排/u).waitFor();
   await editor.getByText(/主角做了什么选择/u).waitFor();
   console.log("丢失已提交的委托回执，只按原委托核对，原消息和建议各一份");
   const inputField = editor.getByRole("textbox", { name: /想和 Director 商量/u });

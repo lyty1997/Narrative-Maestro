@@ -46,6 +46,7 @@ export const ChapterWorkbenchSchema = z
     git_ref: GitRefSchema.nullable(),
     current_version_id: UuidSchema.nullable(),
     draft: DraftResourceSchema,
+    draft_editable: z.boolean().optional(),
     last_adoption: LastAdoptionSchema.nullable().optional(),
     approval: Approval.nullable(),
     pending_reason: z.enum(["no_version", "version_unverified", "not_approved", "invalidated"]).nullable(),

@@ -7,6 +7,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { closeSync, openSync } from "node:fs";
 import { createServer, get, type IncomingMessage, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { Readable } from "node:stream";
@@ -85,6 +86,7 @@ const cliService: NonNullable<AppDeps["cliService"]> = {
   },
   status: () => Promise.reject(new DomainError("cli.grant_invalid")),
   context: () => Promise.reject(new DomainError("cli.grant_invalid")),
+  closeContextReads: () => Promise.resolve(),
   submit: () => Promise.reject(new Error("意外交稿")),
   receipt: () => Promise.reject(new Error("意外核对回执")),
   contributions: () => Promise.reject(new Error("意外读取历史")),
@@ -314,7 +316,7 @@ describe("#410 本机协作", () => {
       })
     );
     const input =
-      "status\ndirector chat 谁在桥上？\ndirector reply\n他走近了。\n/取消\ndirector reply\n守桥人\n等着来客。  \n/交回\ndirector chat 后来呢？\nexit\n";
+      "status\ndirector chat 谁在桥上？\ndirector reply\n他走近了。\n/取消\ndirector reply\n守桥人\n等着来客。  \n/交回\ndirector chat 后来呢？\ndirector chat 再发一次？\nexit\n";
     const r = await cli(server, input, {}, false);
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
@@ -329,7 +331,9 @@ describe("#410 本机协作", () => {
     expect(writes[2]).toMatchObject({ content: "后来呢？", expected_revision: 6, basis_id });
     expect(r.out).toContain("已保存到 Director 对话");
     expect(r.out).toContain("还无法确认提交结果");
-    expect(r.out).toMatch(/对话编号 [0-9a-f-]{36}/u);
+    const numbers = Array.from(r.out.matchAll(/^对话编号 ([0-9a-f-]{36})$/gmu), (match) => match[1]);
+    expect(numbers).toHaveLength(3);
+    expect(r.out).toContain("receipt " + String(numbers[2]));
     expect(r.out).not.toMatch(/不应出现在终端|仅供阅读|operation_id|turn_id|basis_id|守桥人/u);
   });
   it("#512 中文查书只发送书名和作品号，控制字符与伪造的附加字段不能进入终端", async () => {
@@ -466,13 +470,16 @@ describe("#410 本机协作", () => {
       })
     );
     const input = { basis_id, kind: "discussion", text: "保留空行\r\n\n尾空格  " };
-    await withTerminal(origin, async ({ send }) => {
-      for (const { send: executor } of cases) {
+    for (const { send: executor } of cases) {
+      await withTerminal(origin, async ({ send }) => {
         expect(await send({ op: "submit", operation_id: createUuidV7(), ...input, executor })).toEqual({
           error_code: "system.dependency_unavailable"
         });
-      }
-    });
+        expect(await send({ op: "submit", operation_id: createUuidV7(), ...input, executor })).toEqual({
+          error_code: "request.idempotency_in_progress"
+        });
+      });
+    }
     expect(calls).toStrictEqual(cases.map(({ send }) => (send ? { ...input, executor: send } : input)));
   }, 30000);
   it("#414 丢失提交响应时只发一个 POST，查回两次都能定位首条记录", async () => {
@@ -689,6 +696,91 @@ describe("#410 本机协作", () => {
     await app.request("/api/cli/v1/path-marker");
     expect(JSON.stringify(info.mock.calls)).not.toContain("path-marker");
   });
+
+  it.runIf(process.platform === "linux")(
+    "配对首帧写入失败时停止读取并返回 1",
+    async () => {
+      const full = openSync("/dev/full", "w");
+      try {
+        const child = spawn(
+          process.execPath,
+          ["--experimental-strip-types", "scripts/maestro.ts", "--api", "http://127.0.0.1:3002", "--jsonl"],
+          {
+            stdio: ["pipe", full, "pipe"],
+            env: { NODE_ENV: "test", NODE_NO_WARNINGS: "1" },
+            timeout: 6000,
+            killSignal: "SIGKILL"
+          }
+        );
+        let errors = "";
+        if (!child.stderr) throw new Error("没有创建诊断管道");
+        child.stderr.setEncoding("utf8").on("data", (data: string) => {
+          errors += data;
+        });
+        expect(await once(child, "close")).toEqual([1, null]);
+        expect(errors).toBe("");
+      } finally {
+        closeSync(full);
+      }
+    },
+    10000
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "首帧成功后读端关闭，交稿成功但回执无法写出时只提交一次并返回 1",
+    async () => {
+      const operation_id = createUuidV7(),
+        basis_id = createUuidV7();
+      let calls = 0;
+      const origin = await start(
+        createServer((req, res) => {
+          req.resume().on("end", () => {
+            calls++;
+            res.writeHead(201, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                data: {
+                  operation_id,
+                  basis_id,
+                  contribution_id: createUuidV7(),
+                  project_id: createUuidV7(),
+                  chapter_id: createUuidV7(),
+                  created_at: new Date().toISOString(),
+                  kind: "draft",
+                  source: "external_cli"
+                },
+                meta: { request_id: createUuidV7(), trace_id: createUuidV7() }
+              })
+            );
+          });
+        })
+      );
+      const child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "scripts/maestro.ts", "--api", origin, "--jsonl"],
+        { env: { NODE_ENV: "test", NODE_NO_WARNINGS: "1" }, timeout: 8000, killSignal: "SIGKILL" }
+      );
+      const closed = once(child, "close");
+      let errors = "";
+      child.stderr.setEncoding("utf8").on("data", (data: string) => {
+        errors += data;
+      });
+      try {
+        await once(child.stdout, "data", { signal: AbortSignal.timeout(5000) });
+        child.stdout.destroy();
+        child.stdin.write(
+          JSON.stringify({ op: "submit", operation_id, basis_id, kind: "draft", text: "测试稿" }) + "\n"
+        );
+        expect(await closed).toEqual([1, null]);
+        expect(calls).toBe(1);
+        expect(errors).toBe("");
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+        await closed;
+      }
+    },
+    12000
+  );
 
   it.skipIf(process.platform === "win32")(
     "输出管道无人读取时 SIGTERM 仍能结束前台",

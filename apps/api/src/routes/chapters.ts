@@ -157,7 +157,8 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>, cliEnabled
     const current = await deps.chapterService.getWorkbench(
       c.get("tenantContext"),
       chapterId,
-      includeField(c, "include_adoptions")
+      includeField(c, "include_adoptions"),
+      includeField(c, "include_draft_eligibility")
     );
     return ok(c, chapterWorkbenchToResource(current));
   });

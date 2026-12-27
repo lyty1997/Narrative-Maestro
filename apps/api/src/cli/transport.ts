@@ -85,11 +85,16 @@ async function accept(
   source: Source,
   devices: DeviceConnections
 ): Promise<void> {
+  const connection = new AbortController();
   const gone = (): boolean => socket.destroyed;
   const drop = (): void => {
+    connection.abort();
     socket.destroy();
   };
   socket.once("error", drop);
+  // 帧处理期间 for-await 正等业务返回。对端退出、设备断开和服务关闭必须能独立取消在途取材。
+  socket.once("end", drop);
+  socket.once("close", drop);
   const lifetime = setTimeout(drop, CLI_LIFETIME_MS);
   let timer = setTimeout(drop, CLI_REQUEST_MS);
   let buffer = Buffer.alloc(50);
@@ -137,7 +142,7 @@ async function accept(
           const fingerprint = SshFingerprintSchema.parse(frame.toString("utf8"));
           if (!devices.identify(socket, fingerprint, source.registry())) return;
           buffer = Buffer.alloc(CLI_FRAME_BYTES + 1);
-          send = writingConnection(service, () => {
+          send = writingConnection(service, connection.signal, () => {
             const registry = source.registry();
             return registry.transportUid === uid
               ? registry.devices.find((device) => device.fingerprint === fingerprint)

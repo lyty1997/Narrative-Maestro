@@ -34,14 +34,15 @@ import { jsonValuesEqual } from "./json-semantics.ts";
 import { planCopy } from "./material-snapshot.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
-// 章节侧栏与确认关联遵守同一锁序。目录共享锁一直持有到 PATCH 结算，避免确认插入两次读取之间。
+// 两个入口都先锁目录，避免更新后追加事件时才经外键等待作品。目录锁固定关联，
+// 侧栏再锁原章。规则只读不取共享锁，等关联大纲按序锁完后由带版本条件的 UPDATE 取得写锁。
 async function ruleForPatch(tx: TenantDb, command: PatchRuleCommand): Promise<RuleRecord | null> {
   const current = await tx.rules.findRuleById(command.ruleId);
-  if (!current || command.chapterId === undefined) return current;
-  if ((await tx.materials.lockCatalog(current.projectId, "share")) === null) return null;
+  if (!current || (await tx.materials.lockCatalog(current.projectId, "share")) === null) return null;
+  if (command.chapterId === undefined) return tx.rules.findRuleById(command.ruleId);
   const chapter = await tx.chapters.lockChapterForDraftWrite(command.chapterId);
   if (chapter?.projectId !== current.projectId) return null;
-  return selectChapterRule(tx, chapter, command.ruleId, true);
+  return selectChapterRule(tx, chapter, command.ruleId);
 }
 
 export interface RuleService {

@@ -7868,3 +7868,72 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 - 第二轮跨模块复查覆盖同名书、跨卷关联、断线查回与重新开书。旧授权脚本仍在等改名前的按钮和保存提示，更新定位后，继续核对草稿回读、重放不续期、上报失败仍可保存及空闲收回。Chrome 在 1440 和 390 两种宽度通过手写、章节、创作流程、配对、书目、授权、历史和交稿等 9 组验收。
 - 整合版通过 `pnpm verify`（4,564 项，未启用真实模型，跳过 1 项）、`pnpm test:integration`（336 项）和生产构建。真实 Valkey 通过 20 项。PostgreSQL 16.13 与 Gitea 隔离回归通过 998 项，跳过两个子进程入口、专用集群连接上限测试和独立原生包测试。最后一项使用本次 Linux 包单独运行通过。回读确认 17 轮临时库、角色和测试组织均已回收。
 - Linux 原生客户端通过隔离安装、配对、跨进程交稿、升级和卸载测试。交接时保留 Windows 本人续期与双机实测的验收边界，见[实机步骤与记录表](../cross-cutting/cli-acceptance.md)。
+
+### 2026-12-22 | 交稿、安排并发、历史和编辑入口的八项回归
+
+| 路径 | 原反例与首轮审查 | 第二轮审查与交接 |
+|---|---|---|
+| [交稿](../../tests/integration/cli-session.test.ts) | 500 和部分 503 后能发出第二个操作号。原生和仓库前台统一在派发前记录原号，写入遇到 5xx、处理中或回执损坏只允许查原号 | Linux 安装包实测 500、503 均只发一次写入。另验错号、查无记录、原回执错签和授权失效。丢回执再换稿时，查回后才读材料，数据库仍只有原件 |
+| [普通安排与确认关联](../../tests/db-integration/chapter-plan-link.test.ts) | 普通 PATCH 写规则后追加事件，经外键等作品，与正在确认关联的事务形成 PostgreSQL 死锁。改为先锁作品 | 让先行事务持有更新锁，等数据库报告另一事务阻塞再继续。最终只推进一次版本，迟到确认得到规则版本冲突 |
+| [侧栏与安排页](../../packages/core/src/services/rule-service.ts) | 侧栏先锁规则再等大纲，安排页反序。两处均先固定归属，按节点编号锁大纲，最后由带版本条件的更新锁规则 | 助手混选材料时按编号也能先锁规则，实跑复现第三个死锁。统一大纲在先，回传顺序不变。复查侧栏与助手取材的竞争，另验发布、回退分别与侧栏保存的两种先后顺序 |
+| [Director 历史](../../tests/db-integration/cli-history.test.ts) | 100 组合法问答单帧 4,383,945 字节。按完整封套和转义后的 UTF-8 字节从最新问答向前计数，游标取本页最早问题 | 原生回环客户端分两页逐字查回全部问答。另以 99 组恰好占 4 MiB，只改变 limit 的位数，多一字节时恰好少最旧一对。拒绝空页继续和游标原地重复 |
+| [暂停章节](../../tests/web/editor-slot.test.ts) | 仅凭暂停就能打开空稿或已存稿，服务端遇到已准备输出会拒写。[工作台按需核对资格](../backend/api/m1-api-contract.md#102-通用读写与身份)与保存共用判据。缺证只读，交回编辑锁，不试写。主动选只读不取锁 | 已安全结束可手写，重开须重新核实。复核启动、冲突、生成面板和只读侧栏，移除仍建议直接写正文的提示。数据库对照原任务事件、旧版在册、读取结果和真实保存结果。未请求资格的响应保持原形 |
+| [建章选安排](../../tests/web/chapter-create.test.ts) | 章号相同但已归属别章的安排仍能选。与关联页共用逐页归属读取，未核实、读取失败、已占用均禁选 | 核对第二页才有关联、选中后另一窗口抢先关联、请求失败后刷新。浏览器确认第 1 章的安排已归属第 18 章，仍可不选安排创建第 1 章 |
+| [重复行换行](../../apps/web/src/features/workspace/textarea.ts) | 从 `甲\r\n甲\n乙` 删除首行误保留 CRLF。以浏览器输入前选区映射原文字节，删除首行和次行分别保留 LF 和 CRLF | 插入同文行再删原行，表面回到原文也要保留新行的 LF。复核撤销重做、旧结尾键和 Markdown 源码。浏览器实际删除大纲和细纲首行并核对保存响应 |
+| [SSH 关闭](../../tests/scripts/ssh-lifecycle.test.ts) | 主动关闭时退出 255 与正常退出无法区分。等子进程关闭后单独报告异常退出和超时强制回收 | 受控时钟核实只强制回收一次且无遗留计时器。真实本机子进程返回完整内容后以 255 退出，原回执保留。未做双机 SSH 或 Windows 实测 |
+
+锁序对照 [PostgreSQL 行锁及死锁说明](https://www.postgresql.org/docs/current/explicit-locking.html)，字节计数与回收分别对照 [Node.js Buffer](https://nodejs.org/api/buffer.html) 和 [子进程 close 事件](https://nodejs.org/api/child_process.html#event-close)。选区和输入事件参考 [MDN beforeinput](https://developer.mozilla.org/en-US/docs/Web/API/Element/beforeinput_event)。
+
+- 跨模块复查用 Chrome 在 1440 和 390 两种宽度完成无模型手写流程，核对已保存原文、撤销重做、跨章重开、已占用安排和只读界面。暂停状态与资格否决由浏览器受控模拟，工作稿仍由服务读取。临时库已回收，隔离 API 退出时无残留派生进程。另枚举 9,882 组混合行尾、重复文字和非 BMP 字符的选区修改，核对未编辑的两端和文本框显示值。
+- `pnpm verify` 通过 4,591 项，跳过 1 项真实模型测试。其中含本机回环的集成测试单独执行也通过 340 项。API 构建和独立 Web 副本的 Next.js 生产构建通过。
+- PostgreSQL 与 Gitea 测试经 `scripts/test-db-runner.ts` 隔离执行，用 Node 按配置读取本地环境文件。一次复跑收到终止信号，回收后按文件分三批重新验证。77 个文件逐一对齐，无遗漏或重复，357、248 和 399 项共 1,004 项通过，各批次正常退出并回收资源。跳过 2 个审核子进程专用入口、1 个专用集群连接上限测试和 1 个需指定安装包的独立客户端测试。最后一项用本次 Linux 包另跑通过。
+- Linux 原生包通过隔离安装、升级、卸载及独立交稿测试。SSH 用本机子进程管道和受控时钟核实，双机与 Windows 验收边界不变。
+
+### 2026-12-22 | 审核与安排锁序、撤销留稿、候选写作和协作历史的八项回归
+
+| 路径 | 旧反例与首轮复查 | 第二轮复查与交接 |
+|---|---|---|
+| [审核决定](../../tests/db-integration/chapter-review-decision-service.test.ts) | 事务持有作品更新锁时，审核决定已锁住章节，插入事件又等作品外键。统一先锁作品再锁章。 | 用 PostgreSQL 的 `pg_blocking_pids` 确认等待，用 `FOR UPDATE SKIP LOCKED` 核实第二把锁可取。审核决定、[自动审核写回](../../tests/db-integration/reviewer-service.test.ts)和 [Writer 失败暂停](../../tests/db-integration/writer-generation-service.test.ts)均从取到 0 行变为 1 行，放行后核对各自终态。 |
+| [撤销采纳](../../tests/db-integration/draft-adoption.test.ts) | 从非空稿局部采纳，撤销后继续写，旧实现找不到被替换的完整稿。锁内按作者、本章、采纳结果版本及原件全文核对，先留稿再恢复。 | 普通手改不额外留稿。注入留稿后异常，正文、采纳记录和历史一起回滚，重试成功。沿用原 PATCH，手工逐字改回同一份原稿也保全被换下的稿。 |
+| [停机](../../tests/helpers/dev_manager_probe.py) | 挂起 HTTP 后向真实服务入口发终止信号，原先等到超时才关写作协调器。现在排空请求前已取消，容器关闭时等待退出。 | [行锁竞争](../../tests/db-integration/writing-execution.test.ts)另复现停机后才认领，任务从排队变为第 1 代运行中。取得短租约和写入认领结果前复核停机，保留原队列给下一进程。 |
+| [选段取材的起草](../../tests/web/draft-proposals.test.ts) | 显式起草和自动判定起草都把取材段当替换目标，整章对比后仍返回 409。前后端按实际动作判断，只有改写绑定原选段。 | 两类起草经对比后整章采纳返回 201，未对比仍拒绝。续写只插入章末，改写限制原选段，保留表情和换行。 |
+| [取材范围](../../tests/web/chapter-director.test.ts) | “只讨论”、起草和接写从选段面板发出整章请求。四个动作都读当前选区，空选区不发送。 | 明确切换后显示整章和关联安排，需再次操作才会发送。浏览器选中前三个字后点“只讨论”，核对实际请求为选段及对应边界。 |
+| [取消取材](../../tests/db-integration/writing-read.test.ts) | 读取当前正式稿时取消，原先仍请求三份前情。执行信号贯穿 Director、Writer、章节版本及 Gitea，两路文件与提交历史都接收取消。 | 取消后读取次数从 4 次降至 1 次。单份前情失败时取消其它请求，等延迟读取结束才释放租约，保留最初错误且无模型调用。[版本读取](../../tests/integration/chapter-version-read.test.ts)核对两路均退出。 |
+| [分次中文命令](../../tests/scripts/native-independent.test.ts) | 书目有无下一页输出相同，问答要求提供未显示的游标。列书、搜索和历史都显示相应命令及原游标。 | 从实际输出提取游标，通过单行标准输入交给同一命令，核对委托编号与搜索词。末页无提示，前台模式仍使用原翻页操作。 |
+| [旧回答署名](../../tests/db-integration/cli-history.test.ts) | 关闭协作后作者拿不到历史来源，旧回答显示成 Director。作者只读来源独立于新授权开关，未登录、跨作者、外部读取和授权入口继续受限。 | [真实页面与查询缓存](../../tests/web/director-chat-integration.test.ts)复现发送核对先于首读时仍丢署名。主会话两条入口明确使用带来源的分页，章节会话仍按原协议读取。 |
+
+跨模块用本地 Chrome 在 1440 和 390 两种宽度核对。选段讨论后再整章接写、重登撤销并继续采纳，逐一读回第 5、3、2 版原稿，确认第 3 版仍是“门钟后”。双窗口迟到的采纳返回 409。外部协作开启时分别核对 58 组问答、五种署名、翻页、撤权及更换助手。关闭开关后同一位作者的署名由实库接口和 React 视图分别验证。
+
+锁序对照 [PostgreSQL 行锁与死锁](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-DEADLOCKS)，取消和等待对照 [Node.js AbortSignal.any](https://nodejs.org/api/globals.html#static-method-abortsignalanysignals) 与 [Promise.allSettled](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allSettled)。数据库与浏览器运行器用 Node 按数据读取本地配置，模型使用模拟响应。
+
+- PostgreSQL 与 Gitea 全套通过 1,012 项，跳过 4 项。补入留稿失败和等锁停机反例并修复认领后，复跑相关 8 个文件通过 230 项，跳过 2 个审核子进程入口。两轮有重叠，专用数据库和浏览器临时库均已回收。
+- 独立运行 `pnpm test:integration` 通过 341 项，含 CLI 回环会话。真实 Valkey 的章节与写作租约测试通过 8 项。阶段切换夹具更新后 21 项通过，包含未答消息、结果未知和显式推进。
+- 一次全量运行收到终止信号。最终 `VITEST_MAX_WORKERS=6 pnpm verify` 正常退出，4,605 项通过，跳过 1 项需真实密钥的 DeepSeek 测试。数据库套件另两个条件项为专用集群连接上限和独立原生构建包验收，本次未启用。未在真实跨机环境验收。
+
+### 2026-12-27 | 章节取材、工作稿历史、外部提问和独立命令取消
+
+首轮核对复现了五项偏差。无选段委托固定读本章，大写会话在 PATCH 和数据库回读后生成不同原件，外部输入和重试身份随视图销毁，旧问题误报待答，独立命令在满管道上收到 SIGTERM 后仍需强制回收。
+
+- 本章委托默认参考本书，可显式改用本章或选段。选段丢失时阻止发送。倒序批准并逆序取回前文，核对 Director 与 Writer 实际收到的材料范围和阅读顺序。
+- 工作稿在生成原件时统一会话 UUID 写法。旧快照只对会话字段作大小写等价比较，保留原始记录。交错处理大纲、章节安排和工作稿，覆盖主动留稿、丢弃和跨日保存。
+- 外部提问与站内草稿共用登录会话内存，按作品、原授权保存输入，发送前记录请求身份。重挂载时只在本人选择核对后使用新请求信号重放原操作。只有会话版本匹配才显示等待。
+- 独立命令复用前台输出管道，取消或写失败后不再补写。Linux 子进程覆盖正常输出和错误输出被堵住时的 SIGINT、SIGTERM。
+
+二轮交叉检查补入旧版混合大小写、不同会话与正文冲突、发送中切页交接、迟到回执、主动清空和版本错位。Firefox 使用合成数据核对 375 和 940 像素视口。全量门禁通过 4,616 项，跳过真实模型测试 1 项。追加用例后定向复跑 9 个文件通过 180 项，计数有重叠。独立 PostgreSQL 库及 Valkey 回归 4 个文件共 79 项通过。未验证 Windows 原生管道或实机跨机链路。
+
+核对依据包括 [PostgreSQL UUID 输入与输出](https://www.postgresql.org/docs/current/datatype-uuid.html)、[React 组件状态的保留与重置](https://react.dev/learn/preserving-and-resetting-state) 和 [Node.js 信号事件](https://nodejs.org/api/process.html#process_signal_events)。
+
+### 2026-12-27 | Writer 改绑重领、取材取消、前台输出和续期提醒
+
+四项故障都发生在异步操作交接时。首轮按原操作身份核实，二轮调换故障与其他业务的先后顺序，检查调用方看到的结果、持久化证据和资源回收。
+
+| 路径 | 首轮反例与处理 | 二轮组合核对 |
+| --- | --- | --- |
+| [Writer 同键恢复](../../tests/db-integration/writer-generation-service.test.ts) | 原安排改给别章或原章另选安排后，四组恢复都提前返回 404。先核对任务起点、原章、Git 和用量，持锁复核归属。冲突按原键重放失败，暂停原章，已核实的 SHA 只入失败审计。 | 在 Git 核验前和核验中确认关联，交叉覆盖正在生成和已经暂停。其他任务的提交返回 409。写 Git 前临时失败、暂停、再改绑时曾因重复记录失败导致手改返回 422。保留原暂停依据，仅有新核实的提交才补记 SHA，手改恢复为 200。 |
+| [多章取材](../../tests/db-integration/cli-context.test.ts) | 回环 HTTP、会话帧和 [Unix 套接字](../../tests/db-integration/cli-transport.test.ts) 断开后，文件读取收不到取消。连接、请求期限和服务关闭共同约束一次取材，取消在途 Git，停止后续读取和复核，关闭时等待在途任务结束。 | 混合大纲、安排、工作稿和正式版，顺序、逆序及正文放最后逐项比对。另验读到第二章才超时、撤权与 Git 失败交错、同授权重读、重复关闭。真实开发进程的停机夹具同时等待写作与取材取消。 |
+| [前台交付](../../tests/integration/cli-transport.test.ts) | 首帧写入 `/dev/full`、交稿后读端退出都曾返回 0。共享输出器保留写入失败原因，失败返回 1，不补写、不重投。 | [原生入口](../../tests/scripts/native-independent.test.ts) 复核满设备、堵塞管道和主动退出，核对进程状态及诊断输出。 |
+| [续期提醒](../../tests/scripts/native-reminder-index.test.ts) | 失联跨过旧截止后再次核实授权，70 秒内仍无复核。回收结束的任务和定时器，按在线核实的截止重新调度。 | 旧截止前 500 毫秒也能复现。补测截止当时、之后 2 秒、重复查询、待确认和失败，核对按截止去重、复用原连接和退出后定时器归零。 |
+
+实现前对照 [PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS) 和 [Node.js 可写流](https://nodejs.org/docs/latest-v22.x/api/stream.html#writablewritechunk-encoding-callback)。隔离实库采用模拟 Git 与模型，Windows 提醒采用受控时钟及模拟连接，未操作真实跨机环境。
+
+Linux、Node 22.22.0 下，首轮全量检查发现开发进程夹具缺少取材关闭方法。补齐并增加排空前取消断言后，单独复跑和最终 `VITEST_MAX_WORKERS=6 pnpm verify` 均通过。全量通过 4,623 项，跳过真实 DeepSeek 测试 1 项。另用独立 PostgreSQL 与 Valkey 运行 24 个不同文件，Writer 与手改 180 项、取材与连接 49 项、授权与材料交叉回归 98 项共 327 项通过。三组均已回收测试专属资源。

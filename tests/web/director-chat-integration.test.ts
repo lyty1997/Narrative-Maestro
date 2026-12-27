@@ -12,7 +12,10 @@ import { userEvent } from "@testing-library/user-event";
 import { createElement, Fragment, StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import {
+  disposeDefaultAuthEpochCoordinator,
+  getDefaultAuthEpochCoordinator
+} from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
@@ -20,8 +23,13 @@ import type { DirectorHistoryPage } from "../../apps/web/src/features/director/a
 import { InspirationChat } from "../../apps/web/src/features/director/director-chat.tsx";
 import { DirectorHistory } from "../../apps/web/src/features/director/history.ts";
 import type { DirectorTurnSnapshot } from "../../apps/web/src/features/director/turn-controller.ts";
+import { createDirectorTurnPorts } from "../../apps/web/src/features/director/turn-ports.ts";
 import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
-import { ProjectResourceSchema, type DirectorMessageResource } from "@narrative-maestro/shared";
+import {
+  CliDirectorChatSchema,
+  ProjectResourceSchema,
+  type DirectorMessageResource
+} from "@narrative-maestro/shared";
 
 function id(n: number): string {
   return `018f0000-0000-7000-8000-${String(n).padStart(12, "0")}`;
@@ -50,7 +58,14 @@ function pathOf(input: RequestInfo | URL): string {
   return input instanceof URL ? input.href : input.url;
 }
 
-function app(currentClient: QueryClient = client, currentProject = project) {
+function sourced(rows: readonly DirectorMessageResource[], revision = rows[0]?.sequence ?? 0) {
+  return {
+    conversation_revision: revision,
+    messages: rows.map((row) => ({ ...row, source: "platform", executor: null }))
+  };
+}
+
+function app(currentClient: QueryClient = client, currentProject = project, localCli = false) {
   return createElement(
     StrictMode,
     null,
@@ -59,7 +74,7 @@ function app(currentClient: QueryClient = client, currentProject = project) {
       { client: currentClient },
       createElement(WorkspaceProjectProvider, {
         project: currentProject,
-        children: createElement(InspirationChat, {})
+        children: createElement(InspirationChat, { localCli })
       })
     )
   );
@@ -71,6 +86,244 @@ afterEach(async () => {
   await disposeDefaultAuthEpochCoordinator();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+});
+
+async function externalChat(expected?: number, revision = 2, firstReceipt?: Promise<void>) {
+  Object.defineProperty(window.navigator, "locks", {
+    configurable: true,
+    value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+  });
+  await getDefaultAuthEpochCoordinator().start();
+  const state = {
+    grant: id(20),
+    writes: [] as { path: string; body: string; key: string | null; trace: string | null }[]
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = pathOf(input);
+    if (path === "/api/auth/csrf") return Response.json({ data: { csrf_token: "csrf-token" }, meta });
+    if (init?.method === "POST" && typeof init.body === "string") {
+      const headers = new Headers(init.headers);
+      const key = headers.get("Idempotency-Key");
+      state.writes.push({ path, body: init.body, key, trace: headers.get("X-Trace-Id") });
+      if (state.writes.length === 1) {
+        if (!firstReceipt) throw new Error("回执丢失");
+        await firstReceipt;
+      }
+      const { expected_revision, ...body } = CliDirectorChatSchema.parse(JSON.parse(init.body));
+      return Response.json({
+        data: {
+          ...body,
+          operation: "cli.director.chat",
+          operation_id: key?.split(":")[1],
+          project_id: project.id,
+          source: "external_cli",
+          conversation_revision: expected_revision,
+          turn_id: id(25),
+          created_at: project.created_at
+        },
+        meta
+      });
+    }
+    const page = { cursor: null, next_cursor: null, has_more: false, limit: 50 };
+    if (!path.includes("cli-grants")) return Response.json({ data: sourced([], revision), meta, page });
+    return Response.json({
+      data: [
+        {
+          scope: "project",
+          project_id: project.id,
+          grant_id: state.grant,
+          basis_id: id(21),
+          title: project.title,
+          director_chat: true,
+          chapter_id: null,
+          materials: [],
+          allow: [],
+          state: "active",
+          created_at: project.created_at,
+          expires_at: new Date(Date.now() + 3600000).toISOString(),
+          binding: { assistant: "codex", device_name: "测试电脑", mode: "foreground", session_id: id(22) },
+          pending_turn:
+            expected === undefined
+              ? undefined
+              : {
+                  expected_revision: expected,
+                  turn_id: id(23),
+                  content: "原问题",
+                  client_message_id: id(24),
+                  basis_id: id(21)
+                }
+        }
+      ],
+      meta: { ...meta, active_grant_id: state.grant },
+      page: { ...page, limit: 20 }
+    });
+  });
+  return state;
+}
+
+it("外部提问跨视图保留原文和原操作，隔离其他作品、登录与交接后的授权", async () => {
+  const state = await externalChat();
+  const user = userEvent.setup();
+  const open = () => render(app(client, project, true));
+  const area = () => screen.getByLabelText("问外部助手");
+  const view = open();
+  await screen.findByRole("option", { name: /测试电脑/u });
+  await user.selectOptions(screen.getByLabelText("提问对象"), state.grant);
+  await user.type(area(), " 还没确定 ");
+  view.unmount();
+  const other = render(app(client, { ...project, id: id(51) }, true));
+  expect(screen.queryByLabelText("问外部助手")).toBeNull();
+  other.unmount();
+  const next = open();
+  expect(area()).toHaveValue(" 还没确定 ");
+  const send = screen.getByRole("button", { name: "交给外部助手" });
+  await waitFor(() => expect(send).toBeEnabled());
+  await user.click(send);
+  await screen.findByText(/还不确定问题是否送达/u);
+  next.unmount();
+  const fresh = createAppQueryClient("browser");
+  const login = render(app(fresh, project, true));
+  expect(screen.queryByLabelText("问外部助手")).toBeNull();
+  login.unmount();
+  fresh.clear();
+  const retry = open();
+  const check = screen.getByRole("button", { name: "核对原问题" });
+  await waitFor(() => expect(check).toBeEnabled());
+  expect(state.writes).toHaveLength(1);
+  await user.click(check);
+  await waitFor(() => expect(area()).toHaveValue(""));
+  expect(state.writes).toHaveLength(2);
+  expect(state.writes[1]).toEqual(state.writes[0]);
+  await user.type(area(), "原授权草稿");
+  retry.unmount();
+  state.grant = id(26);
+  open();
+  await screen.findByRole("option", { name: /测试电脑/u });
+  expect(area()).toHaveValue("原授权草稿");
+  expect(screen.getByRole("button", { name: "交给外部助手" })).toBeDisabled();
+  await user.selectOptions(screen.getByLabelText("提问对象"), state.grant);
+  expect(area()).toHaveValue("");
+  expect(state.writes).toHaveLength(2);
+});
+
+it("发送时切页并交接，旧回执不能清空原稿或把问题转给接手者", async () => {
+  let release!: () => void;
+  const firstReceipt = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const state = await externalChat(undefined, 2, firstReceipt);
+  const user = userEvent.setup();
+  const open = () => render(app(client, project, true));
+  const area = () => screen.getByLabelText("问外部助手");
+  const target = () => screen.getByLabelText("提问对象");
+  const old = state.grant;
+  const first = open();
+  try {
+    await screen.findByRole("option", { name: /测试电脑/u });
+    await user.selectOptions(target(), old);
+    await user.type(area(), "原始问题");
+    await user.click(screen.getByRole("button", { name: "交给外部助手" }));
+    await waitFor(() => {
+      expect(state.writes).toHaveLength(1);
+    });
+    first.unmount();
+    state.grant = id(28);
+    open();
+    await screen.findByRole("option", { name: /测试电脑/u });
+    expect(screen.getByRole("button", { name: "核对原问题" })).toBeDisabled();
+    expect(target()).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "停止核对，保留原文" }));
+    await user.type(area(), "已修改");
+    await user.selectOptions(target(), state.grant);
+    expect(area()).toHaveValue("");
+    await user.type(area(), "只给接手者");
+  } finally {
+    await act(async () => {
+      release();
+      await firstReceipt;
+    });
+  }
+  expect(area()).toHaveValue("只给接手者");
+  await user.selectOptions(target(), old);
+  expect(area()).toHaveValue("原始问题已修改");
+  await user.clear(area());
+  cleanup();
+  open();
+  expect(area()).toHaveValue("");
+  expect(state.writes).toHaveLength(1);
+});
+
+it.each([1, 2, 3])("会话版本 2 只对可回复的外部问题显示等候，问题版本 %i", async (expected) => {
+  const state = await externalChat(expected);
+  render(app(client, project, true));
+  await screen.findByRole("option", { name: /测试电脑/u });
+  await waitFor(() => expect(screen.getByRole("button", { name: "刷新问答" })).toBeEnabled());
+  expect(!!screen.queryByText(/还有问题在等回复/u)).toBe(expected === 2);
+  expect(!!screen.queryByText(/请重新提问/u)).toBe(expected < 2);
+  const user = userEvent.setup();
+  await user.selectOptions(screen.getByLabelText("提问对象"), state.grant);
+  expect(!!screen.queryByText("等外部助手回答")).toBe(expected === 2);
+  expect(!!screen.queryByRole("button", { name: "放回输入框" })).toBe(expected < 2);
+  if (expected < 2) {
+    await user.click(screen.getByRole("button", { name: "放回输入框" }));
+    expect(screen.getByLabelText("问外部助手")).toHaveValue("原问题");
+    expect(state.writes).toHaveLength(0);
+  }
+});
+
+it.each(["首次加载", "先核对发送结果"])("关闭本机协作后%s仍按原回答署名，不显示新协作入口", async (mode) => {
+  Object.defineProperty(window.navigator, "locks", {
+    configurable: true,
+    value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+  });
+  const common = { created_at: "2026-12-01T00:00:00Z", task_id: id(10) };
+  const rows = [
+    {
+      ...common,
+      role: "director",
+      id: id(11),
+      client_message_id: null,
+      reply_to_message_id: id(12),
+      sequence: 2,
+      content: "从渡口开始。"
+    },
+    {
+      ...common,
+      role: "user",
+      id: id(12),
+      client_message_id: id(12),
+      reply_to_message_id: null,
+      sequence: 1,
+      content: "从哪里开始？"
+    }
+  ];
+  const fetchPage = vi.fn((input: RequestInfo | URL) =>
+    Promise.resolve(
+      Response.json({
+        data: pathOf(input).includes("include_source=true")
+          ? {
+              conversation_revision: 2,
+              messages: rows.map((row) => ({ ...row, source: "external_cli", executor: "antigravity" }))
+            }
+          : rows,
+        meta,
+        page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
+      })
+    )
+  );
+  vi.stubGlobal("fetch", fetchPage);
+  if (mode === "先核对发送结果") {
+    await createDirectorTurnPorts(client, project.id, true).readHistory({
+      signal: new AbortController().signal,
+      traceId: meta.trace_id
+    });
+  }
+  render(app());
+  const row = (await screen.findByText("从渡口开始。")).closest("li");
+  expect(row).toHaveTextContent("外部助手 · Antigravity");
+  expect(screen.getByText("助手名称由外部客户端提供。")).toBeVisible();
+  expect(screen.queryByLabelText("提问对象")).not.toBeInTheDocument();
+  expect(fetchPage.mock.calls.every(([path]) => pathOf(path).includes("include_source=true"))).toBe(true);
 });
 
 it.each(["保留", "修改", "清空"] as const)(
@@ -87,7 +340,7 @@ it.each(["保留", "修改", "清空"] as const)(
     const writes: { body: string; key: string | null; signal: AbortSignal | null | undefined }[] = [];
     const getPage = () =>
       Response.json({
-        data: [],
+        data: sourced([]),
         meta,
         page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
       });
@@ -219,7 +472,7 @@ it("冲突后页面可实际刷新历史而不解冻回合或清空草稿", asyn
       reads++;
       return Promise.resolve(
         Response.json({
-          data: [],
+          data: sourced([]),
           meta,
           page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
         })
@@ -315,7 +568,7 @@ it.each(["当前", "保留"] as const)(
           );
         return Promise.resolve(
           Response.json({
-            data: [...rows].reverse(),
+            data: sourced([...rows].reverse()),
             meta,
             page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
           })
@@ -378,7 +631,7 @@ it("未提交的输入在同项目视图交接后保留，用户清空后不会�
     vi.fn(() =>
       Promise.resolve(
         Response.json({
-          data: [],
+          data: sourced([]),
           meta,
           page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
         })
@@ -408,7 +661,7 @@ it("同项目并存视图共享草稿与主动清空", async () => {
     vi.fn(() =>
       Promise.resolve(
         Response.json({
-          data: [],
+          data: sourced([]),
           meta,
           page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
         })
@@ -448,7 +701,7 @@ it("草稿按项目隔离，session 轮换后旧内容不能进入新客户端",
     vi.fn(() =>
       Promise.resolve(
         Response.json({
-          data: [],
+          data: sourced([]),
           meta,
           page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
         })
@@ -503,7 +756,7 @@ it("空历史中连续发送两轮后读取旧页，页面仍按服务端 sequen
         const next = !older && stored.length > 2 ? "older" : null;
         return Promise.resolve(
           Response.json({
-            data: rows,
+            data: sourced(rows, stored.length),
             meta,
             page: { cursor: older ? "older" : null, next_cursor: next, has_more: next !== null, limit: 50 }
           })
@@ -637,12 +890,13 @@ it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每�
         const eligible = stored
           .filter((message) => message.sequence < before)
           .toSorted((a, b) => b.sequence - a.sequence);
-        const rows = eligible.slice(0, 3);
+        // 带署名的网页接口按问题分页，同一轮的提问与回答始终成对。
+        const rows = eligible.slice(0, 2);
         const last = rows.at(-1);
         const next = eligible.length > rows.length && last ? `before-${last.sequence}` : null;
         return Promise.resolve(
           Response.json({
-            data: rows,
+            data: sourced(rows, stored.length),
             meta,
             page: { cursor, next_cursor: next, has_more: next !== null, limit: 50 }
           })
@@ -700,12 +954,14 @@ it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每�
   const user = userEvent.setup();
   render(app());
   const list = screen.getByRole("list", { name: "对话记录（按时间排序）" });
-  const olderReplyRow = (await within(list).findByText("正在等待原问题显示")).closest("li");
-  if (!olderReplyRow) throw new Error("缺少旧回复行");
-  expect(olderReplyRow).toHaveAttribute("data-message-id", older.reply.id);
+  await within(list).findByText(recent.reply.content);
+  expect(within(list).queryByText(older.reply.content)).not.toBeInTheDocument();
   expect(within(list).queryByText(older.user.content)).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "加载更早消息" }));
   const olderUserRow = (await within(list).findByText(older.user.content)).closest("li");
+  const olderReplyRow = (await within(list).findByText(older.reply.content)).closest("li");
+  if (!olderReplyRow) throw new Error("缺少旧回复行");
+  expect(olderReplyRow).toHaveAttribute("data-message-id", older.reply.id);
   if (!olderUserRow) throw new Error("缺少旧提问行");
   expect(olderUserRow).toHaveAttribute("data-message-id", older.user.id);
   await waitFor(() => {
@@ -752,8 +1008,12 @@ it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每�
     expect(requests.filter((request) => request.kind === "POST")).toHaveLength(3);
   });
   await waitFor(() => expect(screen.queryByRole("button", { name: "查看处理结果" })).not.toBeInTheDocument());
-  const loadMore = screen.queryByRole("button", { name: "加载更早消息" });
-  if (loadMore) await user.click(loadMore);
+  for (let i = 0; i < stored.length / 2; i++) {
+    const older = screen.queryByRole("button", { name: "加载更早消息" });
+    if (!older) break;
+    await user.click(older);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "加载中…" })).not.toBeInTheDocument());
+  }
   await waitFor(() => {
     expect(within(list).getAllByRole("listitem")).toHaveLength(8);
   });

@@ -37,7 +37,12 @@ import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts"
 import { createChapterRoutes } from "./routes/chapters.ts";
 import { createPreviewRoutes, previewRateLimit } from "./routes/cli-preview.ts";
 import { createCliRoutes } from "./routes/cli.ts";
-import { createActivityRoutes, createGrantRoutes, createCatalogGrantRoutes } from "./routes/cli-grants.ts";
+import {
+  createActivityRoutes,
+  createGrantRoutes,
+  createCatalogGrantRoutes,
+  createAuthorHistoryRoutes
+} from "./routes/cli-grants.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createOutlineRoutes } from "./routes/outlines.ts";
@@ -72,23 +77,26 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   if (cliEnabled && deps.cliService) app.route("/api/cli/v1", createCliRoutes(deps.cliService));
 
   // 授权材料不可缓存，含认证、CSRF 和输入限制提前返回的失败。
-  if (cliEnabled)
-    for (const scopedPath of [
-      CLI_GRANT_ACTIVITY_PATH,
-      "/api/v1/cli-pair-previews",
-      "/api/v1/cli-catalog-grants/*",
-      "/api/v1/projects/:projectId/cli-grants/*",
-      "/api/v1/projects/:projectId/cli-contributions/*",
-      "/api/v1/projects/:projectId/director/messages"
-    ]) {
-      app.use(scopedPath, async (c, next) => {
-        await next();
-        const { requestId, traceId } = c.get("requestContext");
-        c.res.headers.set("Cache-Control", "no-store");
-        c.res.headers.set("X-Request-Id", requestId);
-        c.res.headers.set("X-Trace-Id", traceId);
-      });
-    }
+  for (const scopedPath of [
+    "/api/v1/projects/:projectId/director/messages",
+    ...(cliEnabled
+      ? [
+          CLI_GRANT_ACTIVITY_PATH,
+          "/api/v1/cli-pair-previews",
+          "/api/v1/cli-catalog-grants/*",
+          "/api/v1/projects/:projectId/cli-grants/*",
+          "/api/v1/projects/:projectId/cli-contributions/*"
+        ]
+      : [])
+  ]) {
+    app.use(scopedPath, async (c, next) => {
+      await next();
+      const { requestId, traceId } = c.get("requestContext");
+      c.res.headers.set("Cache-Control", "no-store");
+      c.res.headers.set("X-Request-Id", requestId);
+      c.res.headers.set("X-Trace-Id", traceId);
+    });
+  }
 
   // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
   app.use("/api/auth/*", guardCliGrantKeys);
@@ -120,6 +128,8 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.use("/api/v1/*", guardCliGrantKeys);
   app.use("/api/v1/*", dynamicJsonBodyLimit);
+  // 已经写入主会话的署名属于作者的历史。关掉外部协作只停用配对、授权和外部访问。
+  if (deps.cliService) app.route("/api/v1/projects", createAuthorHistoryRoutes(deps.cliService));
   if (cliEnabled && deps.cliService) {
     app.route("/api/v1/cli-pair-previews", createPreviewRoutes(deps.cliService));
     app.route(CLI_GRANT_ACTIVITY_PATH, createActivityRoutes(deps.cliService, deps.config));

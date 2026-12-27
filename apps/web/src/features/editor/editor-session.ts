@@ -12,7 +12,7 @@ import { withQueryReadTimeout, UncommittedQueryError } from "../../api/query-cac
 import { ChapterLockUnavailableError } from "../chapters/chapter-lock.ts";
 import { lostChapterAccess } from "../chapters/chapter-request.ts";
 import type { ChapterWriting } from "../chapters/chapter-writing.ts";
-import { canOpenDraft } from "../chapters/draft-basis.ts";
+import { canOpenDraft, canReadDraft } from "../chapters/draft-basis.ts";
 import { ChapterDetailContractError } from "../chapters/detail-api.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
 import { readCurrentChapterDetail } from "../chapters/use-chapter-detail.ts";
@@ -30,7 +30,7 @@ export type EditorView =
   | { readonly kind: "confirm"; readonly notice: Extract<LocalRead, { kind: "needs_confirmation" }> }
   | {
       readonly kind: "reading";
-      readonly reason: "busy" | "unavailable" | "compare" | "text" | "corrupt" | "unpublished";
+      readonly reason: "busy" | "unavailable" | "compare" | "text" | "corrupt" | "unpublished" | "ineligible";
       readonly read: EditorRead;
       readonly snapshot?: EditorSnapshot;
     }
@@ -128,13 +128,18 @@ export class EditorSession {
     this.#started = true;
     try {
       const current = readCurrentChapterDetail(this.client, this.access.route, false, "command");
-      if (current !== chapter || !canOpenDraft(chapter)) throw new DraftReadMismatchError();
+      if (current !== chapter || !canReadDraft(chapter)) throw new DraftReadMismatchError();
       const store = this.access.store;
-      this.#query = createDraftQuery(this.client, store.lock.scope, () => {
-        // 回退结果重读不再借锁，草稿晚于章节返回时也要通知编辑面。借用中的界面由归还时更新。
-        const view = this.#view;
-        if (view.kind === "editing" && !view.borrowed && this.matches(view)) this.#show({ ...view });
-      });
+      this.#query = createDraftQuery(
+        this.client,
+        store.lock.scope,
+        () => {
+          // 回退结果重读不再借锁，草稿晚于章节返回时也要通知编辑面。借用中的界面由归还时更新。
+          const view = this.#view;
+          if (view.kind === "editing" && !view.borrowed && this.matches(view)) this.#show({ ...view });
+        },
+        this.intent === "compare"
+      );
       let unavailable = false;
       if (this.intent !== "compare") {
         try {
@@ -197,7 +202,7 @@ export class EditorSession {
       }
     });
     owner.throwIfAborted();
-    if (!store.lock.canRead() || !canOpenDraft(read.chapter)) throw new DraftReadMismatchError();
+    if (!store.lock.canRead() || !canReadDraft(read.chapter)) throw new DraftReadMismatchError();
     this.#stopWatching ??= this.access.bindEditorView(this.#revoke);
     if (!lease) {
       const reason = this.intent === "compare" ? "compare" : unavailable ? "unavailable" : "busy";
@@ -205,6 +210,11 @@ export class EditorSession {
       return;
     }
     if (!store.lock.owns(lease)) throw new DraftReadMismatchError();
+    if (!canOpenDraft(read.chapter, read.draftEditable)) {
+      this.#release();
+      this.#show({ kind: "reading", reason: "ineligible", read });
+      return;
+    }
     const local = notice ? store.confirm(lease, notice) : store.read();
     if (notice && local.kind !== "ready") throw new DraftReadMismatchError("本地副本已变化，请重新检查。");
     const start = resolveEditorStartup({

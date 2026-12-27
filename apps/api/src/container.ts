@@ -62,6 +62,7 @@ import {
 import type {
   AuthService,
   AutoReviewCoordinator,
+  WritingCoordinator,
   ChapterStreamLeaseService,
   ChapterService,
   DbClient,
@@ -132,6 +133,7 @@ export interface Container {
   readonly writerGenerationService: WriterGenerationService;
   readonly reviewerService: ReviewerService;
   readonly autoReviewCoordinator: AutoReviewCoordinator;
+  readonly writingCoordinator: WritingCoordinator;
   readonly chapterStreamLeaseService: ChapterStreamLeaseService;
   readonly directorMainTurnLeaseService: DirectorMainTurnLeaseService;
   readonly directorSideTurnLeaseService: DirectorSideTurnLeaseService;
@@ -833,6 +835,7 @@ export async function buildContainer(
       closePromise ??= (async () => {
         // 先同步停止协调器接单，同时触发 Reviewer abort；之后再停租约与连接。
         const agentErrors = await collectCloseErrors([
+          async () => cliService.closeContextReads(),
           async () => autoReviewCoordinator.close(),
           async () => writingCoordinator.close(),
           async () => writerGenerationService.close(),
@@ -873,6 +876,7 @@ export async function buildContainer(
       writerGenerationService,
       reviewerService,
       autoReviewCoordinator,
+      writingCoordinator,
       chapterStreamLeaseService,
       directorMainTurnLeaseService,
       directorSideTurnLeaseService,

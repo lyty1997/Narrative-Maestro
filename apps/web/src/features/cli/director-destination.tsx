@@ -13,9 +13,16 @@ import { changed, useExternalQuestions } from "./use-external-questions.ts";
 import styles from "../director/director-chat.module.css";
 
 import { pairName } from "./pair-preview.tsx";
-function grantName(grant: CliBoundGrant): string {
+function questionStatus(grant: CliBoundGrant | undefined, revision: number | undefined) {
+  const expected = grant?.pending_turn?.expected_revision;
+  if (expected === undefined) return "none";
+  if (revision === undefined || expected > revision) return "unknown";
+  return expected === revision ? "waiting" : "stale";
+}
+function grantName(grant: CliBoundGrant, status: ReturnType<typeof questionStatus>): string {
   const time = new Date(grant.created_at).toLocaleTimeString("zh-CN", { hour12: false });
-  return pairName(grant.binding) + " · " + time + " 授权" + (grant.pending_turn ? " · 有提问" : "");
+  const suffix = { none: "", waiting: " · 有提问", stale: " · 提问已失效", unknown: " · 请刷新问答" };
+  return pairName(grant.binding) + " · " + time + " 授权" + suffix[status];
 }
 
 interface Props {
@@ -24,16 +31,16 @@ interface Props {
   children: React.ReactNode;
 }
 export function DirectorDestination({ projectId, history, children }: Props): React.ReactElement {
-  const [id, setId] = React.useState("");
-  const [drafts, setDrafts] = React.useState<Record<string, string>>({});
   const field = React.useId();
   const refresh = useExternalQuestions(projectId);
-  const grant = refresh.grants.find((g) => g.grant_id === id);
+  const { selected: id, drafts, available } = refresh;
+  const grant = available?.grant_id === id ? available : undefined;
   const pending = grant?.pending_turn;
   const revision = history.history?.conversationRevision;
   const retry = refresh.uncertain !== null;
   const busy = refresh.busy || refresh.saving || history.isFetching;
-  const stale = pending && revision !== undefined && pending.expected_revision < revision;
+  const status = questionStatus(available, refresh.readError || history.error ? undefined : revision);
+  const stale = status === "stale";
   const draft = drafts[id] ?? "";
   const valid = DirectorMessageCreateRequestSchema.shape.content.safeParse(draft).success;
   const disabled =
@@ -51,7 +58,6 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
   async function submit() {
     if (disabled) return;
     if (await refresh.send(grant, revision, draft)) {
-      setDrafts((previous) => ({ ...previous, [id]: "" }));
       void history.refetch().catch(() => undefined);
     }
   }
@@ -65,16 +71,18 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
             disabled={refresh.saving || retry}
             onChange={(event) => {
               refresh.clearError();
-              setId(event.target.value);
+              refresh.select(event.target.value);
             }}
           >
             <option value="">站内 Director</option>
-            {id && !grant ? <option value={id}>之前的助手已断开</option> : null}
-            {refresh.grants.map((item) => (
-              <option key={item.grant_id} value={item.grant_id}>
-                {grantName(item)}
-              </option>
-            ))}
+            {Object.keys({ ...drafts, [id]: "" })
+              .filter((key) => key && key !== available?.grant_id && (key === id || drafts[key]))
+              .map((key) => (
+                <option key={key} value={key}>
+                  之前的助手已断开
+                </option>
+              ))}
+            {available ? <option value={available.grant_id}>{grantName(available, status)}</option> : null}
           </select>
         </label>
         <button type="button" disabled={busy} onClick={read}>
@@ -86,9 +94,10 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
           暂时无法显示已授权的助手，请刷新问答。
         </p>
       ) : null}
-      {!id && refresh.grants.some((g) => g.pending_turn) ? (
+      {!id && status === "waiting" ? (
         <p className={styles["readOnly"]}>还有问题在等回复。请在「提问对象」中选择对应的外部助手。</p>
       ) : null}
+      {!id && stale ? <p className={styles["readOnly"]}>{changed}请重新提问。</p> : null}
       {id ? (
         <form
           className={styles["composer"]}
@@ -99,14 +108,20 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
         >
           {pending ? (
             <div className={styles["pending"]} role="status">
-              <strong>{stale ? changed : "等外部助手回答"}</strong>
+              <strong>
+                {stale
+                  ? changed + "请重新提问。"
+                  : status === "waiting"
+                    ? "等外部助手回答"
+                    : "请刷新问答核对当前进度。"}
+              </strong>
               <p>{pending.content}</p>
               {stale ? (
                 <button
                   type="button"
                   disabled={!!draft || retry}
                   onClick={() => {
-                    setDrafts((previous) => ({ ...previous, [id]: pending.content }));
+                    refresh.write(pending.content);
                   }}
                 >
                   放回输入框
@@ -133,7 +148,7 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
             maxLength={4000}
             onChange={(event) => {
               const content = event.target.value;
-              setDrafts((previous) => ({ ...previous, [id]: content }));
+              refresh.write(content);
             }}
           />
           <div className={styles["composerFooter"]}>

@@ -192,12 +192,17 @@ export type WritingContext = Awaited<ReturnType<typeof resolveWritingBasis>>;
 export async function loadWritingMaterials(
   ctx: TenantContext,
   sources: WritingSources,
-  current: WritingContext
+  current: WritingContext,
+  signal: AbortSignal
 ) {
   const { basis, draft } = current;
   const w = basis.workspace;
+  const failed = new AbortController();
+  const executionSignal = AbortSignal.any([signal, failed.signal]);
+  executionSignal.throwIfAborted();
   async function version(id: string, sha: string, versionId: string | null) {
-    const result = await sources.chapterService.getVersion(ctx, id, sha);
+    const result = await sources.chapterService.getVersion(ctx, id, sha, { executionSignal });
+    executionSignal.throwIfAborted();
     if (
       result.version.id !== versionId ||
       result.version.gitRef !== sha ||
@@ -223,8 +228,19 @@ export async function loadWritingMaterials(
       throw new DomainError("request.validation_failed", { params: { field: "workspace.selection" } });
     return { selection: chars.slice(r.start, r.end).join("") };
   }
-  const previous = await Promise.all(basis.previous.map((c) => version(c.id, c.gitRef, c.versionId)));
-  return { ...current.materials, text, ...(w.scope === "book" ? { approvedPrevious: previous } : {}) };
+  if (w.scope !== "book") return { ...current.materials, text };
+  executionSignal.throwIfAborted();
+  const reads = basis.previous.map((c) => version(c.id, c.gitRef, c.versionId));
+  try {
+    const approvedPrevious = await Promise.all(reads);
+    executionSignal.throwIfAborted();
+    return { ...current.materials, text, approvedPrevious };
+  } catch (error) {
+    // 首个失败立即取消其余读取，但所有请求退出前不能让调用方释放租约。
+    failed.abort(error);
+    await Promise.allSettled(reads);
+    throw error;
+  }
 }
 
 export async function recheckWritingBasis(

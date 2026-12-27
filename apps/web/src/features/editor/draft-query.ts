@@ -4,8 +4,14 @@
  * 文件摘要：将草稿保存与有读取证明的两种章节详情及专用草稿缓存对账。
  */
 
-import { createUuidV7, type DraftResource } from "@narrative-maestro/shared";
+import {
+  ChapterWorkbenchSchema,
+  UuidSchema,
+  createUuidV7,
+  type DraftResource
+} from "@narrative-maestro/shared";
 import { QueryObserver, type QueryClient } from "@tanstack/react-query";
+import { defineEndpoint, requestJson } from "../../api/client.ts";
 import { waitForOperation } from "../../api/operation-utils.ts";
 import { removeChapterDraft, withQueryReadTimeout } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
@@ -15,11 +21,47 @@ import {
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
 import type { ChapterPartition } from "../chapters/chapter-lock.ts";
+import { captureChapterFailure } from "../chapters/chapter-request.ts";
+import { needsDraftEligibility } from "../chapters/draft-basis.ts";
 import { DraftReadMismatchError, readChapterDraft } from "../chapters/draft-read.ts";
 import { refreshChapterAfterWrite } from "../chapters/refresh-after-write.ts";
 import { readCurrentChapterDetail } from "../chapters/use-chapter-detail.ts";
 import { sendDraft, type DraftPorts } from "./draft-transport.ts";
 import { consistentEditorRead, matchesEditorRead, sameEditorDraft, type EditorRead } from "./startup.ts";
+
+const eligibilityEndpoint = defineEndpoint({
+  method: "GET",
+  path: (id) => "/api/v1/chapters/" + id + "/workbench?include_draft_eligibility=true",
+  requestSchema: UuidSchema,
+  responseSchema: ChapterWorkbenchSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
+
+async function draftEligibility(client: QueryClient, read: EditorRead, signal: AbortSignal, traceId: string) {
+  const { scope, chapter, draft } = read;
+  const report = captureChapterFailure(client, scope.chapterId);
+  try {
+    const { data } = await waitForOperation(
+      requestJson(eligibilityEndpoint, {
+        input: scope.chapterId,
+        context: { signal, traceId }
+      }),
+      signal
+    );
+    if (
+      data.project_id.toLowerCase() !== scope.projectId ||
+      data.chapter_id.toLowerCase() !== scope.chapterId ||
+      data.chapter_revision !== chapter.revision ||
+      data.git_ref !== chapter.git_ref ||
+      !sameEditorDraft(draft, data.draft)
+    )
+      throw new DraftReadMismatchError();
+    return data.draft_editable === true;
+  } catch (error) {
+    if (!signal.aborted) report(error);
+    throw error;
+  }
+}
 
 // 结构共享可能把新读到的同内容副本复用为原对象。缓存的归属取决于哪一次读取提交了它。
 type ConfirmDraft = (draft: Readonly<DraftResource>) => void;
@@ -58,7 +100,8 @@ export interface DraftQuery extends DraftPorts {
 export function createDraftQuery(
   client: QueryClient,
   scope: ChapterPartition,
-  onConfirmed?: () => void
+  onConfirmed?: () => void,
+  readOnly = false
 ): DraftQuery {
   const key = qk.chapterDraft(scope.chapterId);
   const entry = () => client.getQueryCache().find({ queryKey: key, exact: true });
@@ -85,6 +128,8 @@ export function createDraftQuery(
     }
   };
   let owned: Readonly<DraftResource> | undefined;
+  // 证明只属于本次读取的稿件。专用草稿缓存保持原 DTO，不向下一次编辑传递资格。
+  let eligibility: Pick<EditorRead, "draftEditable"> = {};
   const active = (): boolean => !retired && !isRetiredSessionQueryClient(client);
   const canRead = (): boolean => active() && (!owned || isOwner());
   const detail = (content: boolean) => readCurrentChapterDetail(client, scope, content, "command");
@@ -116,7 +161,7 @@ export function createDraftQuery(
         state.isInvalidated
       )
         return false;
-      return matchesEditorRead(expected, { scope, metadata, chapter, draft });
+      return matchesEditorRead(expected, { scope, metadata, chapter, draft, ...eligibility });
     },
     async reread(owner, traceId = createUuidV7()): Promise<EditorRead> {
       return withQueryReadTimeout(owner, async (signal) => {
@@ -130,6 +175,10 @@ export function createDraftQuery(
         const guard = draftReadGuard(client, scope.chapterId);
         const draft = await readChapterDraft(client, scope.chapterId, signal, traceId);
         const read = { scope, metadata, chapter, draft };
+        const checked =
+          !readOnly && needsDraftEligibility(chapter)
+            ? { draftEditable: await draftEligibility(client, read, signal, traceId) }
+            : {};
         signal.throwIfAborted();
         if (
           !canRead() ||
@@ -143,11 +192,12 @@ export function createDraftQuery(
         const previous = cached();
         if (previous && previous.draft_revision > draft.draft_revision) throw new DraftReadMismatchError();
         owned = client.setQueryData<Readonly<DraftResource>>(key, draft);
+        eligibility = checked;
         const query = entry();
         if (!query || !owned) throw new DraftReadMismatchError();
         holders.set(query, confirm);
         retainReads(metadata.git_ref !== null);
-        return read;
+        return { ...read, ...checked };
       });
     },
     release(): void {

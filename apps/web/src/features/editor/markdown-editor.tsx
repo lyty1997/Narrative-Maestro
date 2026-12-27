@@ -9,7 +9,7 @@
 import type { Editor } from "@tiptap/core";
 import * as React from "react";
 import { reverseText } from "../workspace/edit-history.ts";
-import { sourceEdit, textareaText } from "../workspace/textarea.ts";
+import { sourceEdit, sourceField, textareaText } from "../workspace/textarea.ts";
 import { useEditHistory } from "../workspace/use-edit-history.tsx";
 import { CopyText } from "../versions/copy-text.tsx";
 import { EditorToolbar } from "./editor-toolbar.tsx";
@@ -124,25 +124,28 @@ function SourceInput({
         wrap={longLine ? "off" : "soft"}
         aria-label="正文与格式标记"
         spellCheck={false}
-        value={textareaText(value)}
         onPaste={(event) => {
           const field = event.currentTarget;
           const paste = textareaText(event.clipboardData.getData("text/plain"));
           const text =
             field.value.slice(0, field.selectionStart) + paste + field.value.slice(field.selectionEnd);
-          const issue = checkDraftText(sourceEdit(value, text, sourceOrigin));
+          const issue = checkDraftText(
+            sourceEdit(value, text, sourceOrigin, { start: field.selectionStart, end: field.selectionEnd })
+          );
           if (issue) {
             event.preventDefault();
             reject(issue);
           }
         }}
-        onChange={(event) => {
-          const next = event.currentTarget.value;
-          const raw = sourceEdit(value, next, sourceOrigin);
-          const issue = checkDraftText(raw);
-          if (issue) reject(issue);
-          else record(raw);
-        }}
+        {...sourceField(
+          value,
+          (raw) => {
+            const issue = checkDraftText(raw);
+            if (issue) reject(issue);
+            else record(raw);
+          },
+          sourceOrigin
+        )}
       />
     </div>
   );

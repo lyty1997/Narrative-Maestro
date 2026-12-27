@@ -69,14 +69,14 @@ export async function materialBook(f: AuthorFixture) {
       key
     );
   const patch = (p: string, body: unknown) => f.request(w, p, body, undefined, "PATCH");
-  const write = (kind: Kind, revision: number, text: string) => {
+  const write = (kind: Kind, revision: number, text: string, draftSession = session) => {
     if (kind === "manuscript")
       return patch(chapterPath + "/draft", {
         draft_revision: revision,
         chapter_revision: 1,
         base_git_ref: null,
         draft_content_temp: text,
-        draft_session_id: session,
+        draft_session_id: draftSession,
         client_updated_at: new Date().toISOString()
       });
     if (kind === "outline") return patch("/api/v1/outlines/" + ids.outline, { revision, body: text });

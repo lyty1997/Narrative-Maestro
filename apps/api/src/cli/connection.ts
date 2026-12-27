@@ -19,6 +19,7 @@ const path = "/api/cli/v1/session";
 
 export function writingConnection(
   service: CliService,
+  signal: AbortSignal,
   lookup: () => SshDevice | undefined
 ): (input: Buffer) => Promise<{ body: Buffer; finish: boolean }> {
   const app = new Hono<AppEnv>();
@@ -62,6 +63,7 @@ export function writingConnection(
     const first = foreground === undefined;
     const response = await app.request(path, {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json", "Content-Length": String(input.byteLength) },
       body: new Uint8Array(input)
     });

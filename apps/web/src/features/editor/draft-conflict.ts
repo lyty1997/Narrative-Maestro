@@ -4,13 +4,8 @@
  * 文件摘要：从授权冲突中列出可比较的实际正文、各自来源与本次允许的处理方式。
  */
 
-import {
-  permitsWorkingDraft,
-  DraftResourceSchema,
-  PostgresTextSchema,
-  UuidSchema
-} from "@narrative-maestro/shared";
-import { draftOrigin } from "../chapters/draft-basis.ts";
+import { DraftResourceSchema, PostgresTextSchema, UuidSchema } from "@narrative-maestro/shared";
+import { canOpenDraft, draftOrigin } from "../chapters/draft-basis.ts";
 import { LocalBasisSchema, WorkingCopySchema, type LocalBasis } from "./draft-record.ts";
 import { checkDraftText } from "./draft-text.ts";
 import { sameBasis, sameEditorScope, type EditorSnapshot } from "./startup.ts";
@@ -86,7 +81,17 @@ function valid(snapshot: EditorSnapshot): boolean {
     !Object.isFrozen(scope)
   )
     return false;
-  if (!permitsWorkingDraft(snapshot.status, snapshot.draftSubstate, baseline.base_git_ref)) return false;
+  if (
+    !canOpenDraft(
+      {
+        status: snapshot.status,
+        draft_substate: snapshot.draftSubstate,
+        git_ref: baseline.base_git_ref
+      },
+      snapshot.draftEditable
+    )
+  )
+    return false;
   if (
     ![scope.tenantId, scope.userId, scope.authEpoch, scope.projectId, scope.chapterId].every(
       (value) => UuidSchema.safeParse(value).success

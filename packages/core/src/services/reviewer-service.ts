@@ -51,6 +51,7 @@ import {
 } from "../errors.ts";
 import type { IdempotencyBeginResult } from "../repositories/idempotency-repository.ts";
 import { chapterRevisionConflict } from "./chapter-conflict.ts";
+import { requireOwningProject } from "./chapter-service-support.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import type {
   AssembledContext,
@@ -1450,6 +1451,8 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
       shutdown.signal.throwIfAborted();
 
       const result = await deps.withTenantTransaction(ctx, async (tx) => {
+        // 报告和事件都引用作品，须在更新章节前取得作品锁，避免与确认安排互等。
+        await requireOwningProject(tx, reviewProjectId, command.chapterId, "share");
         const before = await validateChapterSnapshot(
           ctx,
           tx,

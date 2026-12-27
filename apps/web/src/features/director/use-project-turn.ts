@@ -6,7 +6,7 @@
  * 文件摘要：按项目共享同一轮 Director 请求和恢复证据，分开保留主会话和各章尚未确认的输入。
  */
 
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { IdempotencyKey } from "../../api/idempotency.ts";
 import { qk } from "../../api/query-keys.ts";
@@ -41,17 +41,22 @@ export const EMPTY_DRAFT: DirectorDraft = Object.freeze({ value: "", submitted: 
 
 /** 草稿只属于当前 session 和项目；空值也是用户可能主动清除过的状态。 */
 export function useSessionDirectorDraft(projectId: string, chapterId?: string): DirectorDraftControl {
-  const client = useQueryClient();
   const key = useMemo(
     () => (chapterId ? qk.directorChapterInput(projectId, chapterId) : qk.directorInput(projectId)),
     [projectId, chapterId]
   );
-  const value = useLocalQueryValue<DirectorDraft | undefined>(key, undefined);
+  return useSessionInput<DirectorDraft>(key);
+}
+
+/** 站内、章节和外部输入共用会话寿命，只在内存中保存。 */
+export function useSessionInput<T>(key: QueryKey) {
+  const client = useQueryClient();
+  const value = useLocalQueryValue<T | undefined>(key, undefined);
   const update = useCallback(
-    (reducer: (current: DirectorDraft | undefined) => DirectorDraft): void => {
+    (reducer: (current: T | undefined) => T): void => {
       if (isRetiredSessionQueryClient(client)) return;
       const cache = client.getQueryCache();
-      const query = cache.build<DirectorDraft>(client, { queryKey: key, gcTime: Infinity });
+      const query = cache.build<T>(client, { queryKey: key, gcTime: Infinity });
       if (isRetiredSessionQueryClient(client) || cache.get(query.queryHash) !== query) return;
       const next = reducer(query.state.data);
       if (!isRetiredSessionQueryClient(client) && cache.get(query.queryHash) === query) query.setData(next);

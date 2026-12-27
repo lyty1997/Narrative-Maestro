@@ -17,6 +17,7 @@ export interface EditorRead {
   readonly metadata: Readonly<ChapterResource>;
   readonly chapter: Readonly<ChapterResource>;
   readonly draft: Readonly<DraftResource>;
+  readonly draftEditable?: boolean;
 }
 
 export interface StartupInput extends EditorRead {
@@ -30,6 +31,7 @@ export interface EditorSnapshot {
   readonly scope: ChapterPartition;
   readonly status: ChapterResource["status"];
   readonly draftSubstate: ChapterResource["draft_substate"];
+  readonly draftEditable?: boolean;
   readonly baseline: LocalBasis;
   readonly published: string | null;
   readonly draft: Readonly<DraftResource>;
@@ -128,6 +130,7 @@ export function matchesEditorRead(expected: EditorSnapshot, read: EditorRead): b
   return (
     sameEditorScope(expected.scope, scope) &&
     consistentEditorRead(read) &&
+    canOpenDraft(chapter, read.draftEditable) &&
     expected.status === chapter.status &&
     expected.draftSubstate === chapter.draft_substate &&
     expected.baseline.chapter_revision === chapter.revision &&
@@ -153,7 +156,7 @@ export function resolveEditorStartup(input: StartupInput): EditorStartup {
   if (!input.exclusive) return { kind: "read_only", reason: "lock" };
   // 只允许当前仍可编辑且章节读取一致的页面请求本人查看旧稿。
   if (!consistentEditorRead(input)) return { kind: "reread" };
-  if (!canOpenDraft(chapter)) return { kind: "read_only", reason: "status" };
+  if (!canOpenDraft(chapter, input.draftEditable)) return { kind: "read_only", reason: "status" };
   if (local.kind === "ready") {
     if (!sameOwner(identity, local.scope)) return denied;
     if (identity.authEpoch !== local.scope.authEpoch) return { kind: "needs_confirmation" };
@@ -202,6 +205,7 @@ export function resolveEditorStartup(input: StartupInput): EditorStartup {
     scope: Object.freeze({ ...scope }),
     status: chapter.status,
     draftSubstate: chapter.draft_substate,
+    ...(input.draftEditable !== undefined && { draftEditable: input.draftEditable }),
     baseline,
     published,
     draft: Object.freeze({ ...draft }),
@@ -222,7 +226,7 @@ export function resolveEditorStartup(input: StartupInput): EditorStartup {
   }
   if (cloud !== null) return select({ kind: "load_l2", source: "l2", content: cloud, snapshot });
   if (published !== null) return select({ kind: "load_l3", source: "l3", content: published, snapshot });
-  // 两层都确证无稿才打开空白，缺少本机读取凭据不能当作空。暂停后的手写不续用旧输出。
+  // 两层都确证无稿才打开空白，缺少本机读取凭据不能当作空。
   if (copies && (chapter.status === "BACKLOG" || chapter.status === "DRAFTING"))
     return select({ kind: "blank", source: "blank", content: "", snapshot });
   return { kind: "read_only", reason: "unpublished" };

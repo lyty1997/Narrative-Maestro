@@ -139,6 +139,7 @@ export function chapterWorkbenchToResource(current: Readonly<ChapterWorkbench>):
     git_ref: chapter.gitRef,
     current_version_id: chapter.currentVersionId,
     draft: draftToResource(chapter),
+    ...(current.draftEditable !== undefined && { draft_editable: current.draftEditable }),
     ...(last === undefined
       ? {}
       : {

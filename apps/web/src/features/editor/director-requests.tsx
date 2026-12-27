@@ -93,7 +93,8 @@ export function DirectorRequests({ state, enabled, owner, current, choose }: Pro
   } = useChapterDirector(state.snapshot.scope);
   const [confirmed, setConfirmed] = React.useState<string>();
   const awaitingCandidate = React.useRef<IdempotencyKey | null>(null);
-  const [select, showSelect] = React.useState(false);
+  const [range, setRange] = React.useState<"book" | "chapter" | "selection">("book");
+  const select = range === "selection";
   const target = React.useRef<HTMLTextAreaElement>(null);
   const { pending, notice, say, start } = useOperation(owner);
   const { snapshot } = state;
@@ -162,16 +163,22 @@ export function DirectorRequests({ state, enabled, owner, current, choose }: Pro
   function send(action: RequestAction) {
     if (!controller || !canSend || !current() || owner.aborted || controller.getSnapshot() !== session)
       return;
-    const selection = action === "rewrite" ? readRange(text, target.current) : null;
-    if (action === "rewrite" && (!selection || selection.start === selection.end)) {
-      say("请在原稿中选中想改写的文字。");
+    // 取材范围由面板决定。切换动作或编辑后丢失选区都不能默认为整章。
+    const selection = select ? readRange(text, target.current) : null;
+    const basis = select
+      ? selection && selection.start < selection.end
+        ? { scope: range, selection }
+        : null
+      : { scope: range };
+    if (!basis || (action === "rewrite" && !select)) {
+      say("请先选中要交给 Director 的文字。");
       return;
     }
     choose(null);
     say("");
     run(() => {
       const chapter = {
-        workspace: chapterWorkspace(snapshot, action, selection),
+        workspace: chapterWorkspace(snapshot, action, basis),
         current: () => !owner.aborted && current()
       };
       const question = content.trim() || requests[action];
@@ -180,7 +187,6 @@ export function DirectorRequests({ state, enabled, owner, current, choose }: Pro
       if (turn && turn !== session.turn) {
         submitted(turn.intent.key);
         awaitingCandidate.current = turn.intent.key;
-        showSelect(false);
         setConfirmed(undefined);
       }
       return done;
@@ -212,6 +218,26 @@ export function DirectorRequests({ state, enabled, owner, current, choose }: Pro
           上次提问可能还在处理。我想再问一次，可能会收到两份稿子。
         </label>
       ) : null}
+      <div className={styles["actions"]} role="group" aria-label="取材范围">
+        {(["book", "chapter", "selection"] as const).map((item) => (
+          <button
+            key={item}
+            type="button"
+            aria-pressed={range === item}
+            disabled={item === "selection" && (!canSend || !text)}
+            onClick={() => {
+              say("");
+              setRange(item);
+            }}
+          >
+            {{ book: "参考本书", chapter: "参考本章", selection: "只看选段" }[item]}
+          </button>
+        ))}
+      </div>
+      {range === "book" ? (
+        <p>除整章正文和关联安排外，也参考本书大纲、已定稿前文和本章审核报告（如有）。</p>
+      ) : null}
+      {range === "chapter" ? <p>只参考整章正文和关联安排（如有）。</p> : null}
       <div className={styles["actions"]}>
         <button
           type="button"
@@ -230,16 +256,6 @@ export function DirectorRequests({ state, enabled, owner, current, choose }: Pro
           }}
         >
           接着写
-        </button>
-        <button
-          type="button"
-          disabled={!canSend || !text}
-          aria-expanded={select}
-          onClick={() => {
-            showSelect(!select);
-          }}
-        >
-          改写选段
         </button>
         <button
           type="button"
@@ -263,7 +279,7 @@ export function DirectorRequests({ state, enabled, owner, current, choose }: Pro
       {select ? (
         <div className={styles["draft"]}>
           <label>
-            选中要改写的原文。只会把这一段和你的要求交给 Director。
+            选中要参考的原文。起草、续写、改写和讨论都只会把选段和你的要求交给 Director。
             <textarea
               key={state.edit?.generation}
               aria-label="选择改写范围"

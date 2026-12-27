@@ -198,6 +198,64 @@ it("清空并同步过的空稿仍是作者的稿，采纳前回读不能误判�
   expect(await read(b)).toMatchObject({ draftContentTemp: "门开了。", draftRevision: 3, draftSources: null });
 });
 
+it.each(["门🔑后", "手写新稿"])(
+  "同一采样周期内采纳后保存 %s，只有还原原稿才保全被替换的成稿",
+  async (text) => {
+    const { b, input } = await prepare();
+    expect((await apply(b, input)).status).toBe(201);
+    expect((await b.edit(text, 3)).status).toBe(200);
+    expect((await b.edit("稍后继续写", 4)).status).toBe(200);
+    const user = await f.relogin(b.w);
+    const page = await f.request(user, original(b));
+    const points = z
+      .object({ data: z.array(z.object({ id: z.string(), operation: z.string(), revision: z.number() })) })
+      .parse(page.body).data;
+    const copies = points.filter((p) => p.operation === "before_replace" && p.revision === 3);
+    expect(copies).toHaveLength(text === "门🔑后" ? 1 : 0);
+    if (copies[0])
+      expect(await f.request(user, original(b) + "/" + copies[0].id)).toMatchObject({
+        status: 200,
+        body: { data: { original: { content: "门🦊后", draft_revision: 3 } } }
+      });
+    expect((await changes(b)).list).toHaveLength(1);
+  }
+);
+
+it("撤销时保全失败，当前成稿、采纳记录和历史一起回滚，仍可重试", async () => {
+  const { b, input } = await prepare();
+  expect((await apply(b, input)).status).toBe(201);
+  const before = await changes(b);
+  const spy = vi.spyOn(PgMaterialRepository.prototype, "retain").mockImplementationOnce(async function (
+    this: PgMaterialRepository,
+    record
+  ) {
+    await this.retain(record);
+    throw new Error("模拟留稿失败");
+  });
+  try {
+    expect((await b.edit("门🔑后", 3)).status).toBe(500);
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ operation: "before_replace" }));
+  } finally {
+    spy.mockRestore();
+  }
+  expect(await read(b)).toMatchObject({ draftContentTemp: "门🦊后", draftRevision: 3 });
+  expect(await changes(b)).toEqual(before);
+  expect((await b.edit("门🔑后", 3)).status).toBe(200);
+});
+
+it.each(["draft", "auto"])("%s 按选段取材起草整章，只在对比后允许替换整章", async (action) => {
+  const text = "门🔑后";
+  const b = await queuedBook(f, async (book) => {
+    expect((await book.edit(text)).status).toBe(200);
+    return book.input(action, "帮我写本章", 2, { scope: "selection", selection: point(1, 2) });
+  });
+  await f.run(b.job, { content: "雪🦊影" });
+  const input = command(b, text, { target: point(0, 3), source: point(0, 3) });
+  expect(await apply(b, input)).toMatchObject(stale);
+  expect(await apply(b, { ...input, compared: true })).toMatchObject({ status: 201 });
+  expect((await read(b))?.draftContentTemp).toBe("雪🦊影");
+});
+
 it("续写仅按选段取材时仍在章末插入，不允许替换取材处", async () => {
   const text = "门🔑后\r\n";
   const selection = point(1, 2);

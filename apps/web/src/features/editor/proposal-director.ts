@@ -40,14 +40,14 @@ export function chapterTurns(rows: readonly DirectorMessageResource[], chapterId
 export function chapterWorkspace(
   snapshot: EditorSnapshot,
   action: RequestAction,
-  selection: TextRange | null
+  range: { scope: "book" | "chapter" } | { scope: "selection"; selection: TextRange }
 ): ChapterWorkspace {
   return {
     ...snapshot.baseline,
     kind: "chapter",
     chapter_id: snapshot.scope.chapterId,
     action,
-    ...(selection ? { selection, scope: "selection" } : { scope: "chapter" })
+    ...range
   };
 }
 

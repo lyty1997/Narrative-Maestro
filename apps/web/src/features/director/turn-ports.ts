@@ -73,7 +73,11 @@ function waitForSharedRequest(request: Promise<unknown>, signal: AbortSignal): P
   });
 }
 
-export function createDirectorTurnPorts(client: QueryClient, projectId: string): DirectorTurnPorts {
+export function createDirectorTurnPorts(
+  client: QueryClient,
+  projectId: string,
+  includeSource = false
+): DirectorTurnPorts {
   const canonicalProjectId = UuidSchema.parse(projectId).toLowerCase();
   const plainKey = qk.directorMessages(canonicalProjectId);
   const workspaceKey = qk.directorWorkspaceMessages(canonicalProjectId);
@@ -149,7 +153,8 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
               },
               { signal: context.signal, traceId: context.traceId },
               context.assertActive,
-              !workspace && before?.pages[0]?.origins !== undefined,
+              // 对账可能早于页面首读，不能靠缓存中有没有来源来决定主会话的读取协议。
+              !workspace && includeSource,
               workspace
             );
             assertReadActive(context);
@@ -286,5 +291,5 @@ export function createProjectDirectorTurnController(
   client: QueryClient,
   projectId: string
 ): DirectorTurnController {
-  return createDirectorTurnController({ ports: createDirectorTurnPorts(client, projectId) });
+  return createDirectorTurnController({ ports: createDirectorTurnPorts(client, projectId, true) });
 }

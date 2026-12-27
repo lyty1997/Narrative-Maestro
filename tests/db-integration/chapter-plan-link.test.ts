@@ -5,6 +5,7 @@
  */
 
 import { prepareChapterReviewContext } from "../../packages/core/src/services/chapter-review-basis.ts";
+import { lockCliBasis } from "../../packages/core/src/services/cli-basis.ts";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { PgRuleRepository } from "../../packages/core/src/repositories/pg/rule-repository.ts";
 import { z } from "zod";
@@ -67,6 +68,102 @@ const patchIntent = (w: AuthorBook, rule: string, chapterId: string, revision = 
   );
 
 describe("作者确认的本章安排", () => {
+  it.each(["确认关联", "侧栏", "助手取材"])(
+    "安排页先持锁，再与%s竞争，只产生一次更新和正常版本冲突",
+    async (other) => {
+      const w = await f.author();
+      const rule = idOf((await plan(w)).body);
+      const id = await chapter(w);
+      const node = idOf(
+        (
+          await f.request(
+            w,
+            w.p + "/outlines",
+            { node_type: "chapter", title: "渡口", body: "相逢" },
+            "outline.create:" + uuid()
+          )
+        ).body
+      );
+      // 故意让安排的 ID 排在大纲之前，核对混选材料也遵守相同的锁序。
+      expect(rule < node).toBe(true);
+      const edit = (sidebar: boolean) =>
+        f.request(
+          w,
+          "/api/v1/rules/" + rule,
+          {
+            revision: 1,
+            ...(sidebar && { chapter_id: id }),
+            ...(other === "确认关联"
+              ? { detailed_outline: "新版细纲" }
+              : {
+                  hook_design: {
+                    author_intents: [
+                      {
+                        id: w.volume,
+                        kind: "suspense",
+                        summary: sidebar ? "侧栏" : "安排页",
+                        related_outline_id: node
+                      }
+                    ]
+                  }
+                })
+          },
+          undefined,
+          "PATCH"
+        );
+      const compete = async () => {
+        if (other === "确认关联") return f.request(w, url(w, rule) + "/confirmations", input(id), key());
+        if (other === "侧栏") return edit(true);
+        return f.tx(w, async (tx) => {
+          await tx.materials.lockCatalog(w.project, "share");
+          return lockCliBasis(tx, {
+            projectId: w.project,
+            chapterId: null,
+            pairCode: "fixture",
+            question: "核对",
+            allow: [],
+            materials: [
+              { kind: "rule", id: rule, revision: 1 },
+              { kind: "outline", id: node, revision: 1 }
+            ]
+          });
+        });
+      };
+      let pending: Promise<unknown> | undefined;
+      const spy = vi.spyOn(PgRuleRepository.prototype, "updateRule").mockImplementationOnce(async function (
+        this: PgRuleRepository,
+        patch
+      ) {
+        spy.mockRestore();
+        // 确认关联在普通更新后、事件外键检查前进入。其余入口在大纲已锁、规则即将更新时进入。
+        const updated = other === "确认关联" ? await this.updateRule(patch) : undefined;
+        pending = compete().catch((error: unknown) => error);
+        await vi.waitUntil(
+          async () => {
+            const [row] = await f.sql`SELECT EXISTS(SELECT FROM pg_stat_activity
+          WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0) AS blocked`;
+            return row?.["blocked"] === true;
+          },
+          { interval: 10, timeout: 3000 }
+        );
+        return updated === undefined ? this.updateRule(patch) : updated;
+      });
+      let result;
+      try {
+        result = await edit(false);
+      } finally {
+        spy.mockRestore();
+        await pending;
+      }
+      expect(result).toMatchObject({ status: 200, body: { data: { revision: 2 } } });
+      expect(await pending).toMatchObject(
+        other === "助手取材"
+          ? { code: "cli.basis_changed" }
+          : { status: 409, body: { error_code: "rule.revision_conflict" } }
+      );
+      expect(await f.tx(w, (tx) => tx.rules.findRuleById(rule))).toMatchObject({ revision: 2 });
+    }
+  );
   it("按原章读取时两端都未关联才用旧位置，作者确认后只归目标章所有", async () => {
     const w = await f.author(),
       other = await f.author();

@@ -7,10 +7,11 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { setTimeout as delay } from "node:timers/promises";
 import { createUuidV7 as uuid } from "@narrative-maestro/shared";
-import { reconcileWriting, createWritingScan } from "@narrative-maestro/core";
+import { reconcileWriting, createWritingScan, executeWriting } from "@narrative-maestro/core";
 import { LlmProviderError } from "@narrative-maestro/llm";
 import { candidate, proposalFixture, queuedBook } from "./writer-proposal-fixture.ts";
 import { createBarrier } from "./director-fakes.ts";
+import { observe } from "./cli-lock-wait.ts";
 
 let f: Awaited<ReturnType<typeof proposalFixture>>;
 beforeEach(async () => {
@@ -18,6 +19,28 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await f.close();
+});
+
+it("等候认领行锁时停机，放行后仍排队且可被新进程立即处理", async () => {
+  const b = await queuedBook(f);
+  const stop = new AbortController();
+  let run: Promise<void> | undefined;
+  try {
+    await f.appSql.begin(async (tx) => {
+      await tx`select set_config('app.tenant_id',${b.job.tenantId},true),set_config('app.user_id',${b.job.userId},true)`;
+      await tx`select id from director_writings where id=${b.id} for update`;
+      run = executeWriting(f.runtime(), b.job, stop.signal);
+      await observe(tx);
+      stop.abort();
+    });
+  } finally {
+    stop.abort();
+    await run;
+  }
+  expect(await b.state()).toMatchObject({ generation: 0, status: "queued", live: false });
+  expect(f.calls).toHaveLength(0);
+  await f.run(b.job);
+  expect(await b.state()).toMatchObject({ generation: 1, status: "ready" });
 });
 
 it("先登记再外呼，持有期间不重复领取。交回一次并保留计量月份，不写章、不审核", async () => {

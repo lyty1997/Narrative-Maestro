@@ -1344,7 +1344,8 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
                     : resolveWritingBasis(tx, ctx, command.projectId, workspace, command.content, sources)
                 )
               : null;
-          const materials = frozen && sources ? await loadWritingMaterials(ctx, sources, frozen) : null;
+          const materials =
+            frozen && sources ? await loadWritingMaterials(ctx, sources, frozen, execution.signal) : null;
           if (frozen) await execution.assertActive();
           const prepared = await deps.withTenantTransaction(ctx, async (tx) => {
             const currentState = await recoverTurnState(tx, ctx, command, operation);

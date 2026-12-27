@@ -58,7 +58,7 @@ function harness(
       findChapterById: () => Promise.resolve({ projectId: PROJECT, chapterNumber: 1, deletedAt: null })
     },
     projects: { findProjectById: () => Promise.resolve({ gitRepoPath: "repos/project", deletedAt: null }) },
-    chapterVersions: { listVersions }
+    chapterVersions: { listVersions, findByGitRef: () => Promise.resolve(rows[0] ?? null) }
   } as unknown as TenantDb;
   const withTenantTransaction: WithTenantTransaction = async (_ctx, fn) => {
     transactionActive = true;
@@ -72,9 +72,10 @@ function harness(
     expect(transactionActive).toBe(false);
     return read(query);
   });
+  const getFile = vi.fn<GitContentStore["getFile"]>();
   const service = createChapterVersionReadMethods({
     withTenantTransaction,
-    gitContentStore: {} as GitContentStore,
+    gitContentStore: { getFile, commitFile: vi.fn() },
     gitHistoryReader: { listCommits }
   });
   const app = new Hono<AppEnv>();
@@ -90,8 +91,29 @@ function harness(
     createChapterRoutes({ chapterService: service } as unknown as Parameters<typeof createChapterRoutes>[0])
   );
   app.onError(onError);
-  return { app, service, listCommits, listVersions };
+  return { app, service, getFile, listCommits, listVersions };
 }
+
+it("执行取消传至版本正文和提交历史，两路退出后才返回取消原因", async () => {
+  const sha = "a".repeat(40);
+  const controller = new AbortController();
+  const reason = new Error("执行已停止");
+  let fileSettled = false;
+  const { service, getFile, listCommits } = harness([version(sha)], () => {
+    controller.abort(reason);
+    return Promise.resolve([]);
+  });
+  getFile.mockImplementation(async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    fileSettled = true;
+    return null;
+  });
+  const read = service.getVersion(CTX, CHAPTER, sha, { executionSignal: controller.signal });
+  await expect(read).rejects.toBe(reason);
+  expect(fileSettled).toBe(true);
+  expect(getFile.mock.calls[0]?.[3]?.executionSignal).toBe(controller.signal);
+  expect(listCommits.mock.calls[0]?.[3]?.executionSignal).toBe(controller.signal);
+});
 
 describe("章节版本列表 message 补查", () => {
   it("同毫秒 SHA 逆序时，真实 HTTP 路由保留 PG 顺序并补全较新 commit 的 message", async () => {

@@ -96,15 +96,14 @@ export class PgCliHistoryRepository implements CliHistoryRepository {
       )
       .orderBy(desc(q.sequence))
       .limit(query.limit + 1);
-    const page = toPage(rows, query.limit, (row) =>
-      encodeCursor({ v: 1, sort: "director_questions", scope, sequence: row.question.sequence })
-    );
+    const before = (sequence: number) => encodeCursor({ v: 1, sort: "director_questions", scope, sequence });
+    const page = toPage(rows, query.limit, (row) => before(row.question.sequence));
     const items: SourcedMessage[] = [];
     for (const { question, answer, executor: declaration } of page.items) {
       const executor = declaration === null ? null : CliExecutorSchema.parse(declaration);
       if (answer) items.push({ message: answer, executor });
       else if (grant) throw new Error("外部历史必须成对");
-      items.push({ message: question, executor });
+      items.push({ message: question, executor, ...(grant && { beforeCursor: before(question.sequence) }) });
     }
     return { items: grant ? items.reverse() : items, nextCursor: page.nextCursor };
   }

@@ -6,7 +6,6 @@
 
 import { stringifyJsonData, type RuleResource } from "@narrative-maestro/shared";
 import { parseFormJsonObject } from "../../api/operation-utils.ts";
-import { sourceEdit } from "../workspace/textarea.ts";
 import { isAuthorIntentList, type RulePatchForm } from "./patch-draft.ts";
 
 export function perspective(value: string | undefined): string | undefined {
@@ -44,7 +43,11 @@ function readGroup(source: string): Group | null {
   }
 }
 
-type PlanField = Readonly<{ value: string; replace: (next: string) => string }> | null;
+type PlanField = Readonly<{
+  value: string;
+  origin: string | undefined;
+  replace: (next: string) => string;
+}> | null;
 
 function textField(group: Group | null, key: string, original?: Group, alternative?: string): PlanField {
   if (!group) return null;
@@ -65,11 +68,12 @@ function textField(group: Group | null, key: string, original?: Group, alternati
     return null;
   return {
     value: value ?? "",
+    origin,
     replace: (next: string): string => {
       return stringifyJsonData(
         next === ""
           ? Object.fromEntries(Object.entries(group).filter(([field]) => field !== key))
-          : { ...group, [key]: sourceEdit(value ?? "", next, origin) }
+          : { ...group, [key]: next }
       );
     }
   };

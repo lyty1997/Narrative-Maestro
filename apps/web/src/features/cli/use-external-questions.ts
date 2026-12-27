@@ -8,23 +8,34 @@ import * as React from "react";
 import { createUuidV7, type CliBoundGrant } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
-import { activeGrant, askExternalDirector, type CliMutation } from "./api.ts";
-import { beginCliLifetime, cliMutation, grantChangeEvent, type CliLifetime } from "./lifetime.ts";
+import { qk } from "../../api/query-keys.ts";
+import { useSessionInput } from "../director/use-project-turn.ts";
+import { activeGrant, askExternalDirector } from "./api.ts";
+import { beginCliLifetime, questionMutation, grantChangeEvent, type QuestionIdentity } from "./lifetime.ts";
 
 interface Attempt {
   grantId: string;
   body: Parameters<typeof askExternalDirector>[2];
-  operation: CliMutation;
+  identity: QuestionIdentity;
+  original: string;
 }
+interface ExternalInput {
+  selected: string;
+  drafts: Record<string, string>;
+  uncertain: Attempt | null;
+}
+const empty: ExternalInput = { selected: "", drafts: {}, uncertain: null };
 export const changed = "对话已有更新，请先看看新消息。";
 
 export function useExternalQuestions(projectId: string) {
-  const [grants, setGrants] = React.useState<CliBoundGrant[]>([]);
+  const [available, setAvailable] = React.useState<CliBoundGrant>();
   const [busy, setBusy] = React.useState(false);
   const [readError, setReadError] = React.useState(false);
   const [error, setError] = React.useState("");
-  const [uncertain, setUncertain] = React.useState<Attempt | null>(null);
-  const ref = React.useRef<CliLifetime | null>(null);
+  const key = React.useMemo(() => qk.directorExternalInput(projectId), [projectId]);
+  const { value = empty, update } = useSessionInput<ExternalInput>(key);
+  const { selected, drafts, uncertain } = value;
+  const ref = React.useRef<ReturnType<typeof beginCliLifetime> | null>(null);
   const reading = React.useRef<AbortController | null>(null);
   const sending = React.useRef(false);
   const [saving, setSaving] = React.useState(false);
@@ -46,7 +57,7 @@ export function useExternalQuestions(projectId: string) {
       );
       signal.throwIfAborted();
       owner.check();
-      setGrants(currentGrant?.director_chat ? [currentGrant] : []);
+      setAvailable(currentGrant?.director_chat ? currentGrant : undefined);
       setReadError(false);
     } catch {
       if (!signal.aborted) setReadError(true);
@@ -71,32 +82,66 @@ export function useExternalQuestions(projectId: string) {
     };
   }, [projectId, reload]);
 
+  function settle(attempt: Attempt, confirmed: boolean) {
+    update((state = empty) => {
+      if (state.uncertain?.identity.idempotencyKey !== attempt.identity.idempotencyKey) return state;
+      const clear = confirmed && state.drafts[attempt.grantId] === attempt.original;
+      return {
+        ...state,
+        uncertain: null,
+        drafts: clear ? { ...state.drafts, [attempt.grantId]: "" } : state.drafts
+      };
+    });
+  }
+
   async function send(grant: CliBoundGrant, revision: number, content: string): Promise<boolean> {
     const owner = ref.current;
     if (!owner || sending.current || busy || readError) return false;
     const active = () => !owner.signal.aborted;
     if (!active()) return false;
-    if (uncertain && uncertain.grantId !== grant.grant_id) return false;
+    if (
+      grant.project_id !== projectId ||
+      grant.grant_id !== selected ||
+      (uncertain && uncertain.grantId !== grant.grant_id)
+    )
+      return false;
     sending.current = true;
     setSaving(true);
     setError("");
+    let attempt: Attempt | undefined;
     try {
-      const operation = cliMutation(owner, "cli.director.chat", uncertain?.operation);
+      const operation = questionMutation(owner, uncertain?.identity);
       const body = uncertain?.body ?? {
         client_message_id: createUuidV7(),
         basis_id: grant.basis_id,
         expected_revision: revision,
         content: content.trim()
       };
-      setUncertain({ grantId: grant.grant_id, body, operation });
+      const { traceId, idempotencyKey } = operation.context;
+      const next = uncertain ?? {
+        grantId: grant.grant_id,
+        body,
+        original: content,
+        identity: { epochId: owner.epochId, traceId, idempotencyKey }
+      };
+      // 发出前先留存，切页取消时仍能用原编号核对。并排视图不能把旧输入当作新请求。
+      update((state = empty) => {
+        if (
+          state.selected !== selected ||
+          state.drafts[selected] !== content ||
+          state.uncertain !== uncertain
+        )
+          return state;
+        attempt = next;
+        return { ...state, uncertain: next };
+      });
+      if (!attempt) return false;
       const receipt = await askExternalDirector(projectId, grant.grant_id, body, operation);
       owner.check();
-      setUncertain(null);
+      settle(attempt, true);
       // 先显示确认过的提问，再取回最新状态，避免网络断开时再次发出同一轮。
-      setGrants((all) =>
-        all.map((g) =>
-          g.grant_id === grant.grant_id ? { ...g, pending_turn: { ...body, turn_id: receipt.turn_id } } : g
-        )
+      setAvailable((g) =>
+        g?.grant_id === grant.grant_id ? { ...g, pending_turn: { ...body, turn_id: receipt.turn_id } } : g
       );
       void reload();
       return true;
@@ -108,7 +153,7 @@ export function useExternalQuestions(projectId: string) {
         info.errorCode !== "request.idempotency_in_progress" &&
         !info.errorCode.startsWith("system.")
       ) {
-        setUncertain(null);
+        if (attempt) settle(attempt, false);
         setError(info.errorCode === "director.turn_superseded" ? changed : info.message);
         void reload();
       } else {
@@ -121,16 +166,28 @@ export function useExternalQuestions(projectId: string) {
     }
   }
   return {
+    selected,
+    drafts,
+    select: (id: string) => {
+      update((state = empty) => (state.uncertain ? state : { ...state, selected: id }));
+    },
+    write: (content: string) => {
+      update((state = empty) =>
+        state.uncertain || state.selected !== selected
+          ? state
+          : { ...state, drafts: { ...state.drafts, [selected]: content } }
+      );
+    },
     busy,
     saving,
     uncertain,
     stopConfirming: () => {
-      setUncertain(null);
+      if (uncertain) settle(uncertain, false);
       setError("已停止核对。原问题仍可能送达，请先刷新问答。");
     },
     error,
     readError,
-    grants,
+    available: available?.project_id === projectId ? available : undefined,
     reload,
     send,
     clearError: () => {

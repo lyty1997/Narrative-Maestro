@@ -92,7 +92,8 @@ export async function openCliFixture(
   gitContentStore: Pick<GitContentStore, "getFile"> = {
     getFile: () => Promise.reject(new Error("意外读取章节"))
   },
-  dropResponse?: (method: string, path: string, status: number) => boolean
+  dropResponse?: (method: string, path: string, status: number) => boolean,
+  localCliEnabled = true
 ): Promise<CliFixture> {
   // 服务、租约和连接按创建逆序释放。初始化中断也须关闭先前已就绪的资源。
   const disposers: (() => Promise<void>)[] = [];
@@ -134,7 +135,8 @@ export async function openCliFixture(
       toCatalogSnapshot: catalogResource,
       toGrantSnapshot: grantResource
     });
-    const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });
+    disposers.push(() => cliService.closeContextReads());
+    const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: String(localCliEnabled) });
     const deps = { config, authService, cliService } as AppDeps;
     const app = createApp({ ...deps, valkeyClient: valkey });
     const server = createAdaptorServer({

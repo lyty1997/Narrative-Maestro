@@ -365,14 +365,14 @@ interface WriterTaskStartEvidence {
   readonly reviewBasis: FrozenReviewBasisV1;
 }
 
-interface WriterResources {
+type WriterResources = {
   readonly project: ProjectRecord;
   readonly chapter: ChapterRecord;
-  readonly rule: RuleRecord;
   readonly volume: VolumeRecord;
-  readonly taskStart: WriterTaskStartEvidence | null;
   readonly latestWriterTaskId: UUIDv7 | null;
-}
+} & (
+  { readonly taskStart: null; readonly rule: RuleRecord } | { readonly taskStart: WriterTaskStartEvidence }
+);
 
 interface PreparedWriterState {
   readonly projectId: ProjectId;
@@ -533,22 +533,6 @@ function sameUsageEventIds(left: readonly UUIDv7[], right: readonly UUIDv7[]): b
 // AbortSignal 可在任意 await 窗口异步翻转；通过函数重新读取，避免把较早分支的 false 收窄误带到后续 I/O catch。
 function isExecutionAborted(signal: AbortSignal): boolean {
   return signal.aborted;
-}
-
-function writerTaskMatchesRecovery(
-  resources: Readonly<WriterResources>,
-  operation: Readonly<ChapterGenerateOperationContextV1>,
-  command: Readonly<GenerateChapterCommand>
-): boolean {
-  const start = resources.taskStart;
-  return (
-    start !== null &&
-    resources.latestWriterTaskId === operation.task_id &&
-    start.requestChapterRevision === command.chapterRevision &&
-    start.ruleId === command.ruleId &&
-    start.ruleRevision === command.ruleRevision &&
-    start.baseGitRef === resources.chapter.gitRef
-  );
 }
 
 function writerBudgetFailure(cause: unknown): unknown {
@@ -903,11 +887,6 @@ export function createWriterGenerationService(
         if (project.deletedAt !== null) {
           throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
         }
-        const rule = await selectChapterRule(tx, chapter, command.ruleId);
-        executionSignal.throwIfAborted();
-        if (rule === null) {
-          throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
-        }
         const volume = await tx.volumes.findActiveById(chapter.volumeId);
         executionSignal.throwIfAborted();
         if (volume === null) {
@@ -942,21 +921,34 @@ export function createWriterGenerationService(
           taskStart.ruleId === command.ruleId &&
           taskStart.ruleRevision === command.ruleRevision;
 
-        if (chapter.revision !== command.chapterRevision && !reclaimOwnsCurrentState) {
-          throw await chapterRevisionConflict(
-            deps.toChapterConflictCurrent,
-            ctx,
-            tx,
-            chapter,
-            command.chapterRevision
-          );
-        }
-        if (rule.revision !== command.ruleRevision && !reclaimOwnsCurrentState) {
-          throw requireRuleConflictCurrent(deps.toRuleConflictCurrent, rule, command.ruleRevision);
+        // 已开始的原任务按冻结依据恢复。当前关联只决定能否继续，不得先于 Git 归属核验截断失败审计。
+        const common = { project, chapter, volume, latestWriterTaskId: latestTaskId };
+        let resources: WriterResources;
+        if (reclaimOwnsCurrentState) {
+          resources = { ...common, taskStart };
+        } else {
+          const rule = await selectChapterRule(tx, chapter, command.ruleId);
+          executionSignal.throwIfAborted();
+          if (rule === null) throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
+          if (chapter.revision !== command.chapterRevision) {
+            throw await chapterRevisionConflict(
+              deps.toChapterConflictCurrent,
+              ctx,
+              tx,
+              chapter,
+              command.chapterRevision
+            );
+          }
+          if (rule.revision !== command.ruleRevision) {
+            throw requireRuleConflictCurrent(deps.toRuleConflictCurrent, rule, command.ruleRevision);
+          }
+          if (taskStart !== null)
+            throw new DomainError("system.unknown", { message: "Writer 原任务不再拥有当前章节" });
+          resources = { ...common, taskStart: null, rule };
         }
         // 已知有工作稿就不申请租约或访问文件。空串同样是作者保存的手稿。
         if (chapter.draftContentTemp !== null) throw invalidWriterStart(chapter);
-        if (rule.revision === command.ruleRevision && normalizeText(rule.detailedOutline).length === 0) {
+        if (resources.taskStart === null && normalizeText(resources.rule.detailedOutline).length === 0) {
           throw new DomainError("project.minimum_structure_missing", {
             params: { project_id: chapter.projectId, chapter_id: chapter.id }
           });
@@ -965,14 +957,7 @@ export function createWriterGenerationService(
         await reviewSubmissionStream(tx, chapter);
         executionSignal.throwIfAborted();
 
-        return {
-          project,
-          chapter,
-          rule,
-          volume,
-          taskStart,
-          latestWriterTaskId: latestTaskId
-        };
+        return resources;
       },
       WRITER_TRANSACTION_OPTIONS
     );
@@ -1084,7 +1069,7 @@ export function createWriterGenerationService(
     currentFile: Readonly<GetFileResult>,
     executionSignal: AbortSignal
   ): Promise<RecoveredCommit> => {
-    if (!writerTaskMatchesRecovery(resources, operation, command)) {
+    if (resources.taskStart?.taskId !== operation.task_id) {
       throw conflictForGit(resources.chapter, resources.chapter.gitRef, currentFile.lastCommitSha);
     }
 
@@ -1143,7 +1128,7 @@ export function createWriterGenerationService(
     currentFile: Readonly<GetFileResult>,
     executionSignal: AbortSignal
   ): Promise<RecoveredCommit | null> => {
-    if (!writerTaskMatchesRecovery(resources, operation, command)) {
+    if (resources.taskStart?.taskId !== operation.task_id) {
       throw conflictForGit(resources.chapter, resources.chapter.gitRef, currentFile.lastCommitSha);
     }
 
@@ -1269,14 +1254,22 @@ export function createWriterGenerationService(
     taskId: UUIDv7,
     assembled: Readonly<AssembledContext> | null,
     resources: Readonly<WriterResources>,
-    recoveredCommit: Readonly<RecoveredCommit> | null
+    recoveredCommit: Readonly<RecoveredCommit> | null,
+    usageEventIds: readonly UUIDv7[]
   ): Promise<PreparedWriterState> =>
     deps.withTenantTransaction(
       ctx,
       async (tx) => {
         // 上下文准备不持锁。回到短事务时按目录、原章、本章安排顺序锁定，
         // 与 PATCH 共用行锁并重读工作稿，不能依赖准备时的章节版本。
-        let current = await lockWriterChapter(tx, resources.project.id, command.chapterId);
+        let current = resources.taskStart
+          ? await requireWriterAssignment(tx, command, {
+              projectId: resources.project.id,
+              taskId,
+              usageEventIds,
+              ...(recoveredCommit && { sha: recoveredCommit.sha })
+            })
+          : await lockWriterChapter(tx, resources.project.id, command.chapterId);
         if (current.draftContentTemp !== null) throw invalidWriterStart(current);
         const rule = await selectChapterRule(tx, current, command.ruleId, true);
         if (rule === null) {
@@ -1451,18 +1444,24 @@ export function createWriterGenerationService(
     llmFailure: Readonly<WriterLlmFailureEvidence> | null,
     unregisteredGitRef?: string
   ): Promise<void> => {
-    const current = await tx.chapters.findChapterById(state.chapterId);
-    if (current === null) throw new DomainError("chapter.not_found");
-    if (current.status === "DRAFTING" && current.draftSubstate === "paused") return;
-    const paused = await tx.chapters.transitionChapterState({
-      chapterId: state.chapterId,
-      fromStatus: "DRAFTING",
-      fromDraftSubstate: "streaming",
-      toStatus: "DRAFTING",
-      toDraftSubstate: "paused",
-      expectedRevision: state.streamingRevision,
-      expectedGitRef: state.expectedBaseGitRef
-    });
+    const current = await lockWriterChapter(tx, state.projectId, state.chapterId);
+    const alreadyPaused = current.status === "DRAFTING" && current.draftSubstate === "paused";
+    // 已暂停时只补首次核实的外写 SHA。没有新提交证据时沿用原暂停与唯一失败记录，
+    // 否则手改校验无法确认暂停依据。重领本身的终态仍由幂等记录保存。
+    if (alreadyPaused && unregisteredGitRef === undefined) return;
+    const paused = alreadyPaused
+      ? current.revision === state.streamingRevision && current.gitRef === state.expectedBaseGitRef
+        ? current
+        : null
+      : await tx.chapters.transitionChapterState({
+          chapterId: state.chapterId,
+          fromStatus: "DRAFTING",
+          fromDraftSubstate: "streaming",
+          toStatus: "DRAFTING",
+          toDraftSubstate: "paused",
+          expectedRevision: state.streamingRevision,
+          expectedGitRef: state.expectedBaseGitRef
+        });
     if (paused === null) {
       throw await chapterRevisionConflict(
         deps.toChapterConflictCurrent,
@@ -1472,17 +1471,18 @@ export function createWriterGenerationService(
         state.streamingRevision
       );
     }
-    await appendWriterStatusEvent(
-      tx,
-      ctx,
-      requestContext,
-      current,
-      paused,
-      state.taskId,
-      command,
-      state.expectedBaseGitRef,
-      { reason: terminal.completionStatus === "cancelled" ? "cancelled" : terminal.error.errorCode }
-    );
+    if (!alreadyPaused)
+      await appendWriterStatusEvent(
+        tx,
+        ctx,
+        requestContext,
+        current,
+        paused,
+        state.taskId,
+        command,
+        state.expectedBaseGitRef,
+        { reason: terminal.completionStatus === "cancelled" ? "cancelled" : terminal.error.errorCode }
+      );
 
     const usageEventIds = [...terminal.usageEventIds];
     if (
@@ -2099,11 +2099,7 @@ export function createWriterGenerationService(
                       currentFile,
                       taskAbort.signal
                     );
-                  } else if (
-                    isReclaim &&
-                    currentFile !== null &&
-                    writerTaskMatchesRecovery(resources, persistedOperation, command)
-                  ) {
+                  } else if (currentFile !== null && resources.taskStart !== null) {
                     recoveredCommit = await recoverPreparedOutput(
                       effectCtx,
                       command,
@@ -2144,8 +2140,30 @@ export function createWriterGenerationService(
                   }
                 }
 
+                if (resources.taskStart) {
+                  // 原章可能还在 streaming。重领在再次进入 streaming 之前也必须能按原版本暂停。
+                  runtime.failureState = {
+                    taskId: persistedOperation.task_id,
+                    projectId: resources.project.id,
+                    chapterId: command.chapterId,
+                    expectedBaseGitRef: resources.chapter.gitRef,
+                    streamingRevision: resources.chapter.revision
+                  };
+                }
+                const checkReclaimedAssignment = () =>
+                  deps.withTenantTransaction(
+                    effectCtx,
+                    (tx) =>
+                      requireWriterAssignment(tx, command, {
+                        projectId: resources.project.id,
+                        taskId: persistedOperation.task_id,
+                        usageEventIds: runtime.usageEventIds
+                      }),
+                    WRITER_TRANSACTION_OPTIONS
+                  );
                 let assembled: AssembledContext | null = null;
                 if (recoveredCommit === null) {
+                  if (resources.taskStart) await checkReclaimedAssignment();
                   // Git / checkpoint 严格恢复已经优先尝试；只有确实要重跑 provider 时才消耗 task 预算。
                   assertWriterProviderRetryBudget(priorUsageRows.length);
                   plan ??= planWriterCall();
@@ -2174,6 +2192,12 @@ export function createWriterGenerationService(
                     if (taskAbort.signal.aborted) {
                       throwExecutionAuthorityFailure("preconnect", runtime.usageEventIds, cause);
                     }
+                    if (
+                      resources.taskStart &&
+                      cause instanceof DomainError &&
+                      cause.code === "rule.not_found"
+                    )
+                      await checkReclaimedAssignment();
                     throw writerBudgetFailure(cause);
                   }
                 }
@@ -2186,7 +2210,8 @@ export function createWriterGenerationService(
                   persistedOperation.task_id,
                   assembled,
                   resources,
-                  recoveredCommit
+                  recoveredCommit,
+                  runtime.usageEventIds
                 );
                 runtime.failureState = {
                   taskId: persistedOperation.task_id,

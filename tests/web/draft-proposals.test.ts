@@ -206,7 +206,13 @@ it("校验同一原件身份与采纳依据，防止混用其它历史条目、�
   ).toBe("采纳之前。");
 });
 
-it.each(["continue", "auto"] as const)("选段取材的 %s 续写只向章末插入，保留原选段和换行", async (action) => {
+it.each([
+  ["continue", "continue"],
+  ["auto", "continue"],
+  ["auto", "draft"],
+  ["draft", "draft"],
+  ["auto", "rewrite"]
+] as const)("选段取材的 %s 按实际动作 %s 确定采纳位置", async (action, mode) => {
   const f = new DraftFixture();
   try {
     const text = "门🔑后\r\n";
@@ -217,7 +223,7 @@ it.each(["continue", "auto"] as const)("选段取材的 %s 续写只向章末插
       WritingResourceSchema.parse({
         writing_id: uuid(),
         chapter_id,
-        action: "continue",
+        action: mode,
         basis: {
           workspace: {
             kind: "chapter",
@@ -241,15 +247,23 @@ it.each(["continue", "auto"] as const)("选段取材的 %s 续写只向章末插
         text: "雪🦊影"
       })
     );
-    if (!candidate) throw new Error("缺少续写候选");
+    if (!candidate) throw new Error("缺少写作候选");
+    const whole = { start: 0, end: 5 };
+    if (mode === "rewrite") {
+      expect(compareCandidate(f.state, candidate, selection, whole)).toBeNull();
+      expect(compareCandidate(f.state, candidate, selection, selection)?.content).toBe("门🦊后\r\n");
+      return;
+    }
     const end = { start: 5, end: 5 };
-    expect(compareCandidate(f.state, candidate, selection, end)).toMatchObject({
-      action: "insert",
-      target: end,
-      content: text + "🦊"
-    });
-    expect(compareCandidate(f.state, candidate, selection, selection)).toBeNull();
-    expect(compareCandidate(f.state, candidate, selection, { start: 1, end: 1 })).toBeNull();
+    if (mode === "continue") {
+      expect(compareCandidate(f.state, candidate, selection, end)).toMatchObject({
+        action: "insert",
+        target: end,
+        content: text + "🦊"
+      });
+      expect(compareCandidate(f.state, candidate, selection, selection)).toBeNull();
+      expect(compareCandidate(f.state, candidate, selection, { start: 1, end: 1 })).toBeNull();
+    }
     const accept = vi.fn();
     const view = render(
       createElement(ProposalPreview, {
@@ -266,9 +280,9 @@ it.each(["continue", "auto"] as const)("选段取材的 %s 续写只向章末插
       fireEvent.click(view.getByRole("button", { name: "采用到工作稿" }));
       expect(accept).toHaveBeenCalledWith(
         expect.objectContaining({
-          action: "insert",
-          target: end,
-          content: text + "雪🦊影"
+          action: mode === "draft" ? "replace" : "insert",
+          target: mode === "draft" ? whole : end,
+          content: mode === "draft" ? "雪🦊影" : text + "雪🦊影"
         })
       );
     } finally {

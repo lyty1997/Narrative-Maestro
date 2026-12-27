@@ -15,7 +15,7 @@ import type { WithTenantTransaction } from "../db/transaction.ts";
 import type { ChapterVersionRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import { computeUnifiedDiff } from "./chapter-diff.ts";
-import type { GitContentStore } from "./git-content-store.ts";
+import type { GitContentStore, GitRequestOptions } from "./git-content-store.ts";
 import type { GitHistoryReader } from "./git-history-reader.ts";
 import {
   callGitea,
@@ -71,7 +71,12 @@ export interface ChapterVersionReadMethods {
   ): Promise<Page<ChapterVersionListItem>>;
   // 单版本正文：PG findByGitRef 取元数据 + Gitea getFile 取正文 + listCommits 取 message。
   // 版本未登记 / Gitea 取不到正文 → gitea.version_not_found；网络/5xx → gitea.unavailable。
-  getVersion(ctx: TenantContext, chapterId: ChapterId, sha: string): Promise<ChapterVersionContent>;
+  getVersion(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    sha: string,
+    options?: Readonly<GitRequestOptions>
+  ): Promise<ChapterVersionContent>;
   // 两版 diff：取两版正文在 TS 端算 unified（D11）；任一 sha 不存在 → gitea.version_not_found。
   diffVersions(
     ctx: TenantContext,
@@ -143,7 +148,8 @@ export function createChapterVersionReadMethods(
       return { items, nextCursor: read.page.nextCursor };
     },
 
-    async getVersion(ctx, chapterId, sha) {
+    async getVersion(ctx, chapterId, sha, options) {
+      options?.executionSignal?.throwIfAborted();
       // ① 短租户事务：校验章节 + 取版本行（未登记 → version_not_found）+ 建仓路径/文件定位。
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, chapterId);
@@ -159,12 +165,16 @@ export function createChapterVersionReadMethods(
       // 的错误优先级：正文请求失败 > 正文 404(version_not_found) > message 请求失败；尤其正文 404 与 message
       // 失败同时发生时，不能被后者覆盖成 gitea.unavailable。
       const filePath = read.filePath;
+      options?.executionSignal?.throwIfAborted();
       const [fileResult, commitsResult] = await Promise.allSettled([
-        callGitea("getVersion getFile", () => deps.gitContentStore.getFile(read.gitRepoPath, filePath, sha)),
+        callGitea("getVersion getFile", () =>
+          deps.gitContentStore.getFile(read.gitRepoPath, filePath, sha, options)
+        ),
         callGitea("getVersion listCommits", () =>
-          deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 })
+          deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 }, options)
         )
       ]);
+      options?.executionSignal?.throwIfAborted();
       if (fileResult.status === "rejected") {
         const error: unknown = fileResult.reason;
         throw error;

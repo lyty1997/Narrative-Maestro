@@ -165,6 +165,78 @@ it("本章问题在没有回复时也可读，跨页配对按原问题排序，�
   ]);
 });
 
+it.each([
+  ["起草一版", "draft"],
+  ["接着写", "continue"],
+  ["只讨论", "discuss"]
+])("%s 默认参考本书，切到本章再切回也不带旧选段", async (label, action) => {
+  const send = vi.fn((init: RequestInit) => Promise.resolve(success(pair(post(init)))));
+  bind(send, () => page([]));
+  open();
+  await waitFor(() => expect(button(label)).toBeEnabled());
+  if (action !== "draft") {
+    fireEvent.click(button("只看选段"));
+    fireEvent.click(button("参考本章"));
+    fireEvent.click(button("参考本书"));
+  }
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(button(label));
+  await waitFor(() => {
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  const sent = post(send.mock.calls[0]?.[0]).workspace;
+  expect(sent).toMatchObject({ scope: "book", action });
+  expect(sent).not.toHaveProperty("selection");
+});
+
+it.each([
+  ["只讨论", "discuss"],
+  ["起草一版", "draft"],
+  ["接着写", "continue"],
+  ["请改写选中的文字", "rewrite"]
+])("选段模式点击%s只发送选段范围", async (label, action) => {
+  const writes: DirectorMessageCreateRequest[] = [];
+  bind(
+    (init) => {
+      const body = post(init);
+      writes.push(body);
+      return Promise.resolve(success(pair(body)));
+    },
+    () => page([])
+  );
+  open();
+  await waitFor(() => expect(button("只看选段")).toBeEnabled());
+  fireEvent.click(button("只看选段"));
+  const area = screen.getByLabelText("选择改写范围");
+  if (!(area instanceof HTMLTextAreaElement)) throw new Error("缺少选段框");
+  area.setSelectionRange(1, 3);
+  fireEvent.click(button(label));
+  await waitFor(() => {
+    expect(writes.map((row) => row.workspace)).toEqual([
+      expect.objectContaining({ scope: "selection", selection: { start: 1, end: 3 }, action })
+    ]);
+  });
+  expect(button("只看选段")).toHaveAttribute("aria-pressed", "true");
+});
+
+it("未选文字不扩大范围，切回整章并再次点击才发送", async () => {
+  const send = vi.fn((init: RequestInit) => Promise.resolve(success(pair(post(init)))));
+  bind(send, () => page([]));
+  open();
+  await waitFor(() => expect(button("只看选段")).toBeEnabled());
+  fireEvent.click(button("只看选段"));
+  fireEvent.click(button("只讨论"));
+  expect(screen.getByText(/请先选中/u)).toBeVisible();
+  fireEvent.click(button("参考本章"));
+  expect(screen.getByText(/整章正文和关联安排/u)).toBeVisible();
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(button("只讨论"));
+  await waitFor(() => {
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  expect(post(send.mock.calls[0]?.[0]).workspace).toMatchObject({ scope: "chapter", action: "discuss" });
+});
+
 it("相同选段和建议跨 HTTP 回读仍是同一消息，选段或建议变化则拒绝", () => {
   const { user_message, assistant_message } = pair({
     client_message_id: uuid(),

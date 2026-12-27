@@ -150,6 +150,8 @@ export interface CliGrantPage<T extends CliGrantRecord = CliGrantRecord> extends
 export interface SourcedMessage {
   readonly message: ConversationMessageRecord;
   readonly executor: CliReplyInput["executor"] | null;
+  // 外部历史的整对边界。只供帧截页选择游标，不属于消息正文。
+  readonly beforeCursor?: string;
 }
 export interface CliHistoryPage extends Page<SourcedMessage> {
   readonly revision: number;

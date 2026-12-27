@@ -8,11 +8,13 @@ import type { Context } from "hono";
 import { z } from "zod";
 import {
   cliSessionProof,
+  type CliHistoryPage,
   type CliChannel,
   type CliService,
   type CliSessionProof
 } from "@narrative-maestro/core";
 import {
+  CLI_FRAME_BYTES,
   CliCommandSchema,
   CliBeginPayloadSchema,
   CliGrantEndPayloadSchema,
@@ -25,7 +27,7 @@ import {
 } from "@narrative-maestro/shared";
 import { AppError } from "../lib/app-error.ts";
 import { parseJsonBody } from "../lib/parse.ts";
-import { ok, okList, okPage, replayResponse } from "../lib/response.ts";
+import { ok, okList, okPage, pageBody, replayResponse } from "../lib/response.ts";
 import { toPageMeta } from "../lib/route-helpers.ts";
 import {
   cliHistory,
@@ -100,13 +102,38 @@ async function status(service: CliService, source: CliSessionProof) {
 }
 
 type Action = Exclude<CliCommand, { op: "exit" }>;
+
+function historyFrame(c: Context<AppEnv>, page: CliHistoryPage, limit: number, cursor?: string): Response {
+  const data = cliHistory(page);
+  const { messages } = data;
+  const meta = (next: string | null) => toPageMeta(next, limit, cursor);
+  // 查得的是从旧到新的完整问答。由最新一对向前累计实际 JSON 字节，
+  // 空数组已计入封套，另计各消息和逗号。只返回最早一对对应的授权游标。
+  const empty = { ...data, messages: [] };
+  let bytes = 0;
+  let start = messages.length;
+  let next = page.nextCursor;
+  while (start > 0) {
+    const i = start - 2;
+    const boundary = i === 0 ? page.nextCursor : page.items[i]?.beforeCursor;
+    if (boundary === undefined) throw new Error("缺少问答分页依据");
+    bytes += Buffer.byteLength(JSON.stringify(messages.slice(i, start))) - 2 + (bytes ? 1 : 0);
+    if (bytes + Buffer.byteLength(pageBody(c, empty, meta(boundary))) > CLI_FRAME_BYTES) break;
+    start = i;
+    next = boundary;
+  }
+  if (start > 0 && start === messages.length)
+    throw new AppError("request.body_too_large", { params: { max_bytes: CLI_FRAME_BYTES } });
+  return okPage(c, { ...data, messages: messages.slice(start) }, meta(next));
+}
+
 async function dispatch(c: Context<AppEnv>, service: CliService, source: CliSessionProof, cmd: Action) {
   const request = c.get("requestContext");
   switch (cmd.op) {
     case "status":
       return ok(c, await status(service, source));
     case "context":
-      return ok(c, await service.context(source));
+      return ok(c, await service.context(source, c.req.raw.signal));
     case "receipt": {
       const result = await service.receipt(source, cmd.operation_id);
       return ok(c, "operation" in result ? turnReceipt(result) : contributionReceipt(result));
@@ -122,7 +149,7 @@ async function dispatch(c: Context<AppEnv>, service: CliService, source: CliSess
       };
       if (cmd.op === "director.history") {
         const page = await service.history.read(source, query);
-        return okPage(c, cliHistory(page), toPageMeta(page.nextCursor, query.limit, cmd.cursor));
+        return historyFrame(c, page, query.limit, cmd.cursor);
       }
       const page = await service.catalog.search(source, {
         ...query,

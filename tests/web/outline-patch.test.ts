@@ -633,6 +633,48 @@ describe("Outline PATCH form", () => {
   });
 });
 
+it.each([
+  [0, "甲\n乙"],
+  [2, "甲\r\n乙"]
+] as const)("删除重复行的选区从 %i 开始，保留另一行原始换行", async (start, body) => {
+  const execute = vi
+    .fn<NonNullable<OutlinePatchDependencies["execute"]>>()
+    .mockResolvedValue(resource({ body, revision: 2 }));
+  const { owner } = setup({ execute, refresh: () => Promise.resolve() }, resource({ body: "甲\r\n甲\n乙" }));
+  render(createElement(OutlinePatchFormView, { controller: owner }));
+  const field = screen.getByLabelText<HTMLTextAreaElement>("正文");
+  field.setSelectionRange(start, start + 2);
+  fireEvent(field, new InputEvent("beforeinput", { bubbles: true, inputType: "deleteContentBackward" }));
+  fireEvent.input(field, {
+    target: { value: "甲\n乙", selectionStart: start, selectionEnd: start },
+    inputType: "deleteContentBackward"
+  });
+  fireEvent.submit(screen.getByRole("form", { name: "编辑大纲段落" }));
+  await waitFor(() => {
+    expect(execute).toHaveBeenCalledOnce();
+  });
+  expect(execute.mock.calls[0]?.[2]).toEqual({ revision: 1, body });
+});
+
+it("先在开头插入同文行，再删除原行，外观回到起点也不能覆盖新行的 LF", () => {
+  const { owner } = setup({}, resource({ body: "甲\r\n乙" }));
+  render(createElement(OutlinePatchFormView, { controller: owner }));
+  const field = screen.getByLabelText<HTMLTextAreaElement>("正文");
+  field.setSelectionRange(0, 0);
+  fireEvent(field, new InputEvent("beforeinput", { bubbles: true, inputType: "insertFromPaste" }));
+  fireEvent.input(field, {
+    target: { value: "甲\n甲\n乙", selectionStart: 2, selectionEnd: 2 },
+    inputType: "insertFromPaste"
+  });
+  field.setSelectionRange(2, 4);
+  fireEvent(field, new InputEvent("beforeinput", { bubbles: true, inputType: "deleteByCut" }));
+  fireEvent.input(field, {
+    target: { value: "甲\n乙", selectionStart: 2, selectionEnd: 2 },
+    inputType: "deleteByCut"
+  });
+  expect(owner.getSnapshot()).toMatchObject({ form: { body: "甲\n乙" } });
+});
+
 it("浏览器局部修改大纲时保留前后混合换行，提交原始文字", async () => {
   const before = "甲  \r\n乙\r末🔑\n";
   const body = before.replace("乙", "新\n段");

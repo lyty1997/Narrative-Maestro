@@ -376,6 +376,16 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     expect(requests.every((r) => r.init.method === "GET")).toBe(true);
   });
 
+  it("直写暂停又缺少安排时，生成入口不会建议作者先手写", async () => {
+    const { requests } = await mountChapterWorkspace((path) =>
+      rulesRequest(path) ? planReply(null) : writerJson({ ...paused, git_ref: null })
+    );
+    await screen.findByText(/用几句话安排第 4 章/u);
+    expect(screen.queryByText(/可以先自己写/u)).toBeNull();
+    expect(screen.queryByRole("button", { name: "改为手写" })).toBeNull();
+    expect(requests.every((r) => r.init.method === "GET")).toBe(true);
+  });
+
   it.each(["missing", "empty", "wrong", "unauthorized", "invalid"] as const)(
     "规则或章节 %s 时不发起生成",
     async (mode) => {

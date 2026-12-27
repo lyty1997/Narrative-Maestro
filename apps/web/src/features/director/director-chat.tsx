@@ -291,7 +291,7 @@ export function DirectorChatView({
 
       <div className={styles["historyTools"]}>
         <span>对话记录</span>
-        {localCli && messages.some((message) => projection?.origin(message.id)?.source === "external_cli") ? (
+        {messages.some((message) => projection?.origin(message.id)?.source === "external_cli") ? (
           <span>{nameNotice}</span>
         ) : null}
         {!history.error && turns.some(({ turn }) => turn.status === "conflict") ? (
@@ -344,9 +344,7 @@ export function DirectorChatView({
             >
               <div className={styles["messageMeta"]}>
                 <strong>
-                  {message.role === "user"
-                    ? "你"
-                    : answerLabel(localCli ? projection?.origin(message.id) : undefined)}
+                  {message.role === "user" ? "你" : answerLabel(projection?.origin(message.id))}
                 </strong>
                 {message.role === "user" && !pairedUserIds.has(message.id) ? (
                   <span>已送达 · 回复尚未确认</span>
@@ -460,7 +458,7 @@ export function DirectorChatView({
         </div>
       ) : null}
       {canUseCli ? (
-        <DirectorDestination projectId={projectId} history={history}>
+        <DirectorDestination key={projectId} projectId={projectId} history={history}>
           {composer}
         </DirectorDestination>
       ) : (
@@ -476,7 +474,7 @@ export function InspirationChat({
 }: Pick<DirectorChatViewProps, "stageSlot" | "localCli">): React.ReactElement {
   const project = useWorkspaceProject();
   const { controller, snapshot } = useProjectTurn(project.id);
-  const history = useDirectorHistory(project.id, snapshot, localCli);
+  const history = useDirectorHistory(project.id, snapshot, true);
   const draftControl = useSessionDirectorDraft(project.id);
   return (
     <DirectorChatView

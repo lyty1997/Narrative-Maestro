@@ -62,6 +62,7 @@ import {
 import { type ChapterWriteMethods, createChapterOp } from "./chapter-version-write.ts";
 import { publishChapter } from "./chapter-publish.ts";
 import { revertChapter } from "./chapter-revert.ts";
+import { canWriteLockedDraft } from "./draft-write-guard.ts";
 
 // re-export 结果类型：拆分前它们定义并导出在本文件，包根 `export * from "./services/chapter-service.ts"`
 // 据此把它们暴露给 apps/api 的 wire mapper。拆分后类型迁到子模块，此处 re-export 保公开面不变（不改 index.ts）。
@@ -71,6 +72,7 @@ export type { ChapterReviewDecisionResult, DraftDiscardResult };
 
 export interface ChapterWorkbench extends CurrentChapterApproval {
   readonly lastAdoption?: LastDraftAdoption | null;
+  readonly draftEditable?: boolean;
   readonly review: AutoReviewSummary | null;
   readonly report: ReviewReportRecord | null;
 }
@@ -105,7 +107,8 @@ export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadM
   getWorkbench(
     ctx: TenantContext,
     chapterId: ChapterId,
-    includeAdoptions?: boolean
+    includeAdoptions?: boolean,
+    includeDraftEligibility?: boolean
   ): Promise<ChapterWorkbench>;
   getCatalog(ctx: TenantContext, projectId: ProjectId): Promise<ChapterCatalog>;
   getChapterPlan(
@@ -178,7 +181,8 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
   async function getWorkbench(
     ctx: TenantContext,
     chapterId: ChapterId,
-    includeAdoptions = false
+    includeAdoptions = false,
+    includeDraftEligibility = false
   ): Promise<ChapterWorkbench> {
     return deps.withTenantTransaction(
       ctx,
@@ -191,10 +195,15 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           chapter.currentVersionId === null || chapter.gitRef === null
             ? null
             : await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id, chapter.gitRef);
-        const result = { ...current, report, review: summary ?? null };
-        return includeAdoptions
-          ? { ...result, lastAdoption: await tx.materials.latestAdoption(chapter.projectId, chapter.id) }
-          : result;
+        return {
+          ...current,
+          report,
+          review: summary ?? null,
+          ...(includeAdoptions && {
+            lastAdoption: await tx.materials.latestAdoption(chapter.projectId, chapter.id)
+          }),
+          ...(includeDraftEligibility && { draftEditable: await canWriteLockedDraft(tx, ctx, chapter) })
+        };
       },
       { readSnapshot: true }
     );

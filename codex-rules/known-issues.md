@@ -24,7 +24,7 @@ GitHub：https://github.com/lyty1997
 | ENV-05 | localhost、Privoxy、502、HMR WebSocket                                 | 本地探针用 `curl --noproxy '*'`；Next dev origin 按项目配置 `allowedDevOrigins`。                                                  |
 | ENV-06 | `bwrap: loopback`、`RTM_NEWADDR`                                       | 这是沙箱初始化失败，不是项目命令失败；按审批机制以 `require_escalated` 重跑必要命令。                                              |
 | ENV-07 | 文件级 `tsc`、`packages/*/src/*.js`、format / eslint 突然失败          | 禁止用 `tsc <file>` 产出源码旁 emit；污染物须同时由 git、Prettier、ESLint 三套 ignore 隔离，并检查 `git status`。                  |
-| ENV-08 | `.env`、0664、shell source、token、临时文件替换 | 初始化拒绝他人可写的既有文件。source 和 token 写回均在实际读取的描述符上核对普通文件、归属及独占权限。创建用 `umask 077`，写回用 0600 临时文件原子替换。 |
+| ENV-08 | `.env`、0664、shell source、token、临时文件替换 | 初始化拒绝他人可写的既有文件。source 和 token 写回均在实际读取的描述符上核对普通文件、归属及独占权限。创建用 `umask 077`，写回用 0600 临时文件原子替换。shell 还会执行赋值后附带的命令。运行数据库测试前核实文件只含配置，遇到混入命令时可用 Node `--env-file` 按数据读取、显式核对开关并直接运行 `scripts/test-db-runner.ts`。 |
 | ENV-09 | 源码、裸 NUL、`file: data`、Git binary diff                            | 运行时 NUL 必须用 `"\u0000"` 等源码 escape 表示；`pnpm check:nul` 扫描 tracked/untracked 一方源码与文档并 fail-closed。            |
 | ENV-10 | Bash、process substitution、`while read`、`set -e`、查询失败被当空结果 | 外部查询先用受守卫的 command substitution 捕获并检查退出码，再解析输出；process substitution 子进程失败不会可靠触发外层 `set -e`。 |
 | ENV-11 | dotenv、`KEY=`、Zod `.optional()`、空串被拒                           | 仅对约定“留空即未配置”的可选字段，在字段 schema 内先把 trim 后空串归一化为 `undefined`，再做 optional 校验；不得全局吞掉必填空值。  |
@@ -92,6 +92,8 @@ GitHub：https://github.com/lyty1997
 | WEB-36 | 草稿自动保存、聚焦刷新、审核决定、同版回退 | 章节后台读取会暂时撤销命令资格。首次发送前可补读并核实全部原始依据，真实冲突或结果未知不能自动重发。审核决定和回退借锁须覆盖写后核对，归还即恢复自动保存倒计时。独立草稿 GET 交还时复核缓存条目、失效代次和原持有者。让读回慢于保存剩余时间，再测失败后手动重读与同文换人。 |
 | WEB-37 | 章节写后回读、正文 503、超时、编辑锁 | 两种详情一起失效时要分别等待结果。让正文先失败再放行元数据，并反过来让元数据先失败、正文随后撤权。禁用本机备份后检查最新输入与锁，连续超时后从冻结区域外重读。旧正文暂缺不阻止按当前章节与规则生成，已核实的版本矛盾仍须拦截。 |
 | WEB-38 | Markdown、反斜杠公式、行内脚注、CRLF | 在分词合并前按原始转义标记配对公式，按标签边界识别脚注。普通方括号的序列化不能生成公式定界符。源码框会把行尾归一为 LF，编辑与粘贴预检须按保留未改动行尾后的原文计算容量。 |
+| WEB-39 | textarea、重复行、混合行尾 | 先在 `beforeinput` 记录选区，再核对两端未编辑的文字并映射回原稿。分别删除 `甲\r\n甲\n乙` 的第一行和第二行，框内结果相同，提交的原稿应分别保留 LF 和 CRLF。 |
+| WEB-40 | 主会话、`include_source`、首次加载丢署名 | 发送结果核对可能先于页面首读。写入同一查询缓存的入口要显式选择一致的分页和来源协议。清空缓存后先核对结果，再打开会话检查原署名。 |
 
 ## Agent 编排与临时资源
 
@@ -99,6 +101,7 @@ GitHub：https://github.com/lyty1997
 | -------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | AGENT-01 | Context、合法空正文、`BudgetExceededError`、大章节、Reviewer、surrogate pair、recent ref     | 先区分“来源缺失/损坏”与“合法空值”；合法空 required source 用显式 marker 表达。公开输入可能大于单次模型预算时，由编排方用不拆 UTF-16 代理对的冻结 cursor 完整切片；同 task 的 continuation/reclaim 必须复用 durable source refs，不静默截断、重选基线或冻结不可恢复失败。 |
 | AGENT-02 | orphan、GET/POST/DELETE、`active_turn`、只有 task_started        | 临时资源所有会消费或删除 state 的访问路径必须复用 orphan terminal 收敛入口；DELETE 在 durable abandon audit 与 Store CAS 完成前不得清除最后恢复证据。                  |
+| AGENT-03 | 候选写作、停机、行锁、租约 | 收到停机信号时立即停止唤醒并取消执行。取得短租约和等候数据库行锁后都要复核取消状态。并行取材失败时取消其余请求，待全部退出再释放租约。 |
 
 ## PostgreSQL、数据与 API
 
@@ -120,6 +123,8 @@ GitHub：https://github.com/lyty1997
 | DB-11 | `VITEST_MAX_WORKERS`、`auto-review-scan`、超时后候选消失 | Vitest 4.1.12 最后用该环境变量覆盖 `fileParallelism: false` 设置的单 worker。共享测试库时其他文件启动的协调器会扫描同一批候选。仅给普通门禁单独设置并发，用 `env -u VITEST_MAX_WORKERS pnpm test:db` 串行验证。 |
 | DB-12 | 草稿保存与丢弃、项目软删、章节等锁 | 先锁定仍可见的项目，再锁章节并核验可编辑状态。普通 SELECT 与等锁后的状态可能分别成立，却从未同时成立。用 `pg_blocking_pids` 确认服务已等待，再提交并发事务，核对草稿内容、版本、事件和返回码。 |
 | DB-13 | `40P01`、清空与改写、阶段稿外键 | 在同一事务内先对材料行加锁或完成版本条件更新，再保全旧原件并替换临时收尾。先追加原件引用会取得外键行锁，与先锁材料再回收原件的写入互等。登记和解除引用也须同序，先锁原件再改引用。见 `material-stage-race.test.ts` 和 `material-retention.test.ts`。 |
+| DB-14 | `40P01`、安排、事件外键、大纲与规则混选 | 将事件外键隐式取得的作品行锁计入锁序。先锁作品，涉及原章再锁章，随后先大纲后规则，同类按 ID 升序。更新规则用版本条件，避免共享锁升级。用 `chapter-plan-link.test.ts` 在已持锁后推进另一事务，核对最终版本和错码。 |
+| DB-15 | postgres.js、`vi.useFakeTimers`、取材超时、建连挂起 | postgres.js 3.4.9 依赖 `setTimeout` 启动连接。真实数据库测试中冻结整个进程的时钟会让首次查询和清理一起等待。仅捕获被测请求的期限回调，随即还原计时器，在指定读取步骤触发该回调。见 `cli-context.test.ts`。 |
 
 ## 章节、Gitea 与跨存储
 

@@ -9,7 +9,7 @@
 import type { OutlineNodeResource } from "@narrative-maestro/shared";
 import * as React from "react";
 import { useFormHistory } from "../workspace/use-edit-history.tsx";
-import { sourceEdit, textareaText } from "../workspace/textarea.ts";
+import { sourceField } from "../workspace/textarea.ts";
 
 import { presentApiError } from "../../api/errors.ts";
 import {
@@ -113,10 +113,9 @@ export function OutlineCreateFormView({
           placeholder="例如，末班车停在一座地图上不存在的车站。写下这段故事里发生的事。"
           id={`${id}-body`}
           name="body"
-          value={textareaText(form.body)}
-          onChange={(event) => {
-            update({ body: sourceEdit(form.body, event.currentTarget.value) });
-          }}
+          {...sourceField(form.body, (body) => {
+            update({ body });
+          })}
         />
         <details>
           <summary>更多设置（可选）</summary>

@@ -134,7 +134,7 @@ async function writingCandidate(
   return {
     text: proposal.text,
     appendOnly: proposal.action === "continue",
-    selection: proposal.basis.workspace.selection
+    selection: proposal.action === "rewrite" ? proposal.basis.workspace.selection : null
   };
 }
 

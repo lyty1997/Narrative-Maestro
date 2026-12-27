@@ -9,6 +9,7 @@ import type { Locator, Page } from "playwright-core";
 import type postgres from "postgres";
 import { z } from "zod";
 import {
+  createUuidV7,
   ChapterResourceSchema,
   ChapterWorkbenchSchema,
   DraftPatchRequestSchema,
@@ -24,6 +25,26 @@ const line = "门🔑后，雨停了。";
 const changed = line + "  \n𠮷在树下拾到一封信。\n";
 const text = (area: Locator) => area.inputValue();
 const form = (page: Page, name: string) => page.getByRole("form", { name, exact: true });
+
+async function csrf(page: Page) {
+  const { data } = z
+    .object({ data: z.object({ csrf_token: z.string() }) })
+    .parse(await (await page.request.get("/api/auth/csrf")).json());
+  return { "X-CSRF-Token": data.csrf_token };
+}
+
+// 两次删除的可见结果相同。核对浏览器实际选区和服务端保存的原始换行。
+async function deleteFirstLine(page: Page, panel: Locator, area: Locator, endpoint: string) {
+  assert.equal(await text(area), "甲\n甲\n乙");
+  await area.focus();
+  await area.evaluate((field: HTMLTextAreaElement) => {
+    field.setSelectionRange(0, 2);
+  });
+  await area.press("Backspace");
+  assert.equal(await text(area), "甲\n乙");
+  return data(await submit(page, control(panel, "保存"), endpoint, "PATCH"));
+}
+
 // 用浏览器真实组合事件提交一个汉字，撤销不能留下中途的拉丁字母。
 async function compose(page: Page, area: Locator) {
   const cdp = await page.context().newCDPSession(page);
@@ -150,6 +171,14 @@ async function outline(page: Page, route: string, shots: string) {
     await panel.locator("textarea[name=body]:enabled").waitFor();
     assert.equal(await text(area), fresh);
     assert.ok(await control(panel, "撤销").isDisabled());
+    const mixed = await page.request.patch(endpoint, {
+      headers: await csrf(page),
+      data: { revision: latest.revision, body: "甲\r\n甲\n乙" }
+    });
+    assert.equal(mixed.status(), 200);
+    await reopen(page);
+    const edited = OutlineNodeResourceSchema.parse(await deleteFirstLine(page, panel, area, endpoint));
+    assert.equal(edited.body, "甲\n乙");
   } finally {
     await other.close();
   }
@@ -181,6 +210,46 @@ async function plan(page: Page, route: string, shots: string) {
   await button(page, "第 1 章").click();
   assert.equal(await text(area), "");
   assert.ok(await control(panel, "撤销").isDisabled());
+  const headers = await csrf(page);
+  const endpoint = "/api/v1/rules/" + rule.id;
+  const mixed = await page.request.patch(endpoint, {
+    headers,
+    data: { revision: saved.revision, detailed_outline: "甲\r\n甲\n乙" }
+  });
+  assert.equal(mixed.status(), 200);
+  await page.reload();
+  await button(page, "第 1 章").click();
+  const edited = RuleResourceSchema.parse(await deleteFirstLine(page, panel, area, endpoint));
+  assert.equal(edited.detailed_outline, "甲\n乙");
+
+  console.log("第 1 章的安排已关联第 18 章，仍可不选安排创建第 1 章");
+  const chapters = "/api/v1" + route + "/chapters";
+  const target = await page.request.post(chapters, {
+    headers: { ...headers, "Idempotency-Key": "chapter.create:" + createUuidV7() },
+    data: { chapter_number: 18, title: "远山", volume_id: rule.volume_id }
+  });
+  assert.equal(target.status(), 201);
+  const chapter = z.object({ data: ChapterResourceSchema }).parse(await target.json()).data;
+  const linked = await page.request.post(
+    "/api/v1" + route + "/materials/chapter_plan/" + rule.id + "/confirmations",
+    {
+      headers: { ...headers, "Idempotency-Key": "material.confirm:" + createUuidV7() },
+      data: { chapter_id: chapter.id, chapter_revision: chapter.revision, revision: edited.revision }
+    }
+  );
+  assert.equal(linked.status(), 201);
+  await page.goto(route + "/chapters");
+  const newChapter = form(page, "创建章节");
+  await newChapter.getByLabel("章节号").fill("1");
+  await newChapter.getByLabel("章节标题").fill("旅程的开始");
+  await newChapter.getByText("已关联其他章节，不能用于新章。").waitFor();
+  assert.ok(await newChapter.getByLabel("使用这份安排").isDisabled());
+  assert.ok(await newChapter.getByLabel("暂不选安排").isChecked());
+  await capture(shots, "linked-plan", newChapter);
+  const first = await submit(page, control(newChapter, "创建章节"), chapters);
+  assert.equal(ChapterResourceSchema.parse(await data(first)).chapter_number, 1);
+  z.object({ rule_id: z.null() }).parse(first.request().postDataJSON());
+  await page.waitForURL(route + "/chapters/*");
 }
 
 async function startChapter(page: Page, route: string, num: string) {
@@ -253,6 +322,45 @@ async function manuscript(page: Page, route: string, shots: string) {
   await button(page, "退出编辑").click();
   await button(page, "保留草稿稍后再编").click();
   await button(page, "继续编辑").waitFor();
+  // 此页模拟暂停且没有安全结束证据。草稿从真实服务读取，任务与资格的对应关系另在数据库测试中核实。
+  const metadata = (url: URL) => url.pathname === api;
+  const eligibility = (url: URL) =>
+    url.pathname === api + "/workbench" && url.searchParams.get("include_draft_eligibility") === "true";
+  await page.route(metadata, async (request) => {
+    const response = await request.fetch();
+    const body = z.looseObject({ data: ChapterResourceSchema }).parse(await response.json());
+    await request.fulfill({
+      response,
+      json: { ...body, data: { ...body.data, status: "DRAFTING", draft_substate: "paused" } }
+    });
+  });
+  await page.route(eligibility, async (request) => {
+    const response = await request.fetch();
+    const body = z.looseObject({ data: ChapterWorkbenchSchema }).parse(await response.json());
+    assert.equal(body.data.draft_editable, true);
+    await request.fulfill({ response, json: { ...body, data: { ...body.data, draft_editable: false } } });
+  });
+  try {
+    await page.reload();
+    const notice = page.getByText(/手写前将核实整章生成是否已安全结束/u);
+    await notice.waitFor();
+    assert.equal(await page.getByText(/可以先自己写|有草稿，可以继续写/u).count(), 0);
+    await capture(shots, "paused-entry", notice.locator(".."));
+    for (const name of ["改为手写", "继续编辑", "丢弃"]) assert.equal(await button(page, name).count(), 0);
+    await button(page, "查看只读原文").waitFor();
+    await button(page, "核实后手写").click();
+    const denied = page.getByText(/尚未确认整章生成是否已安全结束/u);
+    await denied.waitFor();
+    await page.getByText(/这章还没有安排。想记录伏笔/u).waitFor();
+    assert.equal(await page.getByText(/可以直接写正文/u).count(), 0);
+    await button(page, "返回章节").waitFor();
+    assert.equal(await panel.count(), 0);
+    assert.equal(await button(page, "保存工作稿").count(), 0);
+    await capture(shots, "paused-denied", denied.locator(".."));
+  } finally {
+    await page.unroute(eligibility);
+    await page.unroute(metadata);
+  }
   return { saved, empty };
 }
 

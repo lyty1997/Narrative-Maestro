@@ -145,6 +145,26 @@ export function editorFixture(initial: DraftResource = d.absent, changes: Partia
   });
   const chapter = vi.fn((): Response | Promise<Response> => writerJson(f.snapshot().chapter));
   const metadata = vi.fn((): Response | Promise<Response> => writerJson(f.snapshot().metadata));
+  const workbench = () => {
+    const { metadata: current } = f.snapshot();
+    return {
+      project_id: PROJECT,
+      chapter_id: CHAPTER,
+      chapter_revision: current.revision,
+      git_ref: current.git_ref,
+      current_version_id: null,
+      catalog_revision: 1,
+      story_order_revision: 1,
+      draft: f.draft,
+      draft_editable: true,
+      approval: null,
+      pending_reason: current.git_ref === null ? "no_version" : "version_unverified",
+      review: null,
+      report: null,
+      unresolved: []
+    };
+  };
+  const eligibility = vi.fn((): Response | Promise<Response> => writerJson(workbench()));
   const serve = (path: string, init: RequestInit): Response | Promise<Response> => {
     if (init.method === "GET") {
       if (path === me) return account();
@@ -152,6 +172,7 @@ export function editorFixture(initial: DraftResource = d.absent, changes: Partia
       if (path === info) return metadata();
       if (path === body) return chapter();
       if (path === draft) return read();
+      if (path === api + "/workbench?include_draft_eligibility=true") return eligibility();
       if (path === "/api/v1/chapters/" + CHAPTER + "/plan") return planReply(f.rule);
       if (path === history) return historyReply(f.history);
     }
@@ -177,5 +198,21 @@ export function editorFixture(initial: DraftResource = d.absent, changes: Partia
     const view = await mountChapterWorkspace(serve, true, "OUTLINE");
     return view;
   }
-  return { f, locks, account, workspace, chapter, metadata, read, save, send, drop, writes, serve, open };
+  return {
+    f,
+    locks,
+    account,
+    workspace,
+    chapter,
+    metadata,
+    read,
+    eligibility,
+    workbench,
+    save,
+    send,
+    drop,
+    writes,
+    serve,
+    open
+  };
 }

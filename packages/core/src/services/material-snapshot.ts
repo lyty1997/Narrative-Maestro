@@ -36,7 +36,8 @@ export function manuscriptCopy(row: ChapterRecord): MaterialCopy {
       versionId: currentVersionId,
       gitRef,
       content: draftContentTemp,
-      draftSessionId,
+      // 锁内即时快照与随后从 PostgreSQL uuid 列读回的原件必须逐字段一致。
+      draftSessionId: draftSessionId?.toLowerCase() ?? null,
       draftBaseChapterRevision,
       draftBaseGitRef
     },

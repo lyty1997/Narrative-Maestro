@@ -11,12 +11,16 @@ import styles from "./editor.module.css";
 
 export function DraftBanner({
   updated,
+  readOnly = false,
   children
-}: React.PropsWithChildren<{ readonly updated: string | null }>): React.ReactElement {
+}: React.PropsWithChildren<{
+  readonly updated: string | null;
+  readonly readOnly?: boolean;
+}>): React.ReactElement {
   return (
     <div className={styles["draft"]}>
       <p>
-        <strong>这章有草稿，可以继续写</strong>
+        <strong>{readOnly ? "这章有已保存的草稿" : "这章有草稿，可以继续写"}</strong>
         {updated ? (
           <span>
             {" "}

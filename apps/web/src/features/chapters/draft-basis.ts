@@ -6,8 +6,19 @@
 
 import { permitsWorkingDraft, type ChapterResource, type DraftResource } from "@narrative-maestro/shared";
 
-export function canOpenDraft(chapter: Readonly<ChapterResource>): boolean {
+type DraftState = Readonly<Pick<ChapterResource, "status" | "draft_substate" | "git_ref">>;
+
+export function canReadDraft(chapter: DraftState): boolean {
   return permitsWorkingDraft(chapter.status, chapter.draft_substate, chapter.git_ref);
+}
+
+// 章节详情不含旧版历史和原任务的终止证据。两类入口需额外核对同一版的工作台。
+export function needsDraftEligibility(chapter: DraftState): boolean {
+  return chapter.status === "BACKLOG" || chapter.status === "DRAFTING";
+}
+
+export function canOpenDraft(chapter: DraftState, draftEditable?: boolean): boolean {
+  return canReadDraft(chapter) && (!needsDraftEligibility(chapter) || draftEditable === true);
 }
 
 // 旧发布和回退仍有单独的入口限制。

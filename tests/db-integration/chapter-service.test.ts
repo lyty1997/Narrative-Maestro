@@ -396,17 +396,15 @@ describe("#252 publish / revert 审核事实与跨存储恢复", () => {
       const original = await versions();
       const puts = fakeGit.putCount();
       let pending: Promise<unknown> | undefined;
-      // 先行者刚拿到安排共享锁时启动另一个真实服务。等 PostgreSQL 确认对方阻塞后才继续，
+      // 先行者刚拿到安排锁时启动另一个真实服务。等 PostgreSQL 确认对方阻塞后才继续，
       // 旧锁序会让双方各持有对方写入所需的行锁，不依赖两次请求恰好同时到达。
       const transactions = createPgTransactions({
         client,
         buildSystemDb,
         buildTenantDb(tx) {
           const db = buildTenantDb(tx);
-          const lock = db.rules.lockRuleForReviewBasis.bind(db.rules);
-          db.rules.lockRuleForReviewBasis = async (id) => {
-            const rule = await lock(id);
-            if (pending || id !== ruleId) return rule;
+          const compete = async (id: string) => {
+            if (pending || id !== ruleId) return;
             pending = (patchFirst ? write() : patch()).catch((error: unknown) => error);
             await vi.waitUntil(
               async () => {
@@ -417,6 +415,17 @@ describe("#252 publish / revert 审核事实与跨存储恢复", () => {
               },
               { interval: 10, timeout: 5000 }
             );
+          };
+          const lock = db.rules.lockRuleForReviewBasis.bind(db.rules);
+          const update = db.rules.updateRule.bind(db.rules);
+          db.rules.lockRuleForReviewBasis = async (id) => {
+            const rule = await lock(id);
+            if (!patchFirst) await compete(id);
+            return rule;
+          };
+          db.rules.updateRule = async (patch) => {
+            const rule = await update(patch);
+            if (patchFirst) await compete(patch.ruleId);
             return rule;
           };
           return db;

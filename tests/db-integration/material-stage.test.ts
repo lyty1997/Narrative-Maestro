@@ -28,6 +28,58 @@ async function stages(x: Awaited<ReturnType<typeof materialBook>>, kind: Kind) {
 }
 describe("作者的编辑日", () => {
   it.each([
+    { order: kinds, finish: "留稿再丢弃" },
+    { order: [...kinds].reverse(), finish: "跨日再留稿" },
+    { order: [kinds[1], kinds[0], kinds[2]], finish: "直接丢弃" }
+  ])("三类材料按 $order 交错编辑，大写工作稿会话可$finish", async ({ order, finish }) => {
+    const x = await materialBook(f);
+    const session = "018F0000-ABCD-7000-8000-00000000FACE";
+    for (const kind of order) {
+      expect((await x.write(kind, 1, kind + "A", session)).status).toBe(200);
+    }
+    const end = (await stages(x, "manuscript")).find((row) => row.operation === "day_end");
+    expect(end?.snapshot_id).toBeDefined();
+    if (finish === "跨日再留稿") {
+      at("10T16:01:00");
+      for (const kind of [...order].reverse()) {
+        expect((await x.write(kind, 2, kind + "B")).status).toBe(200);
+        expect((await x.keep(kind, 3)).status).toBe(201);
+      }
+    } else {
+      if (finish === "留稿再丢弃") {
+        for (const kind of [...order].reverse()) expect((await x.keep(kind, 2)).status).toBe(201);
+      }
+      expect(
+        (
+          await f.request(
+            x.w,
+            x.chapterPath + "/draft/discard",
+            { draft_revision: 2 },
+            "chapter.draft.discard:" + uuid()
+          )
+        ).status
+      ).toBe(200);
+    }
+    const copies = listing((await x.get("manuscript")).body).data.filter(
+      (row) => row.snapshot_id === end?.snapshot_id
+    );
+    expect(copies.map((row) => row.operation)).toContain(
+      finish === "跨日再留稿" ? "day_start" : "before_discard"
+    );
+    for (const row of copies) {
+      expect(await x.get("manuscript", "/" + row.id)).toMatchObject({
+        body: {
+          data: {
+            original: {
+              draft_session_id: session.toLowerCase(),
+              content: "manuscriptA"
+            }
+          }
+        }
+      });
+    }
+  });
+  it.each([
     ["章节版本", 2, null],
     ["文件引用", 1, "b".repeat(40)],
     ["从未知改为有据", 1, null]

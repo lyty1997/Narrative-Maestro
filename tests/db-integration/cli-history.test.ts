@@ -8,12 +8,16 @@ import { beforeAll, afterAll, it, expect } from "vitest";
 import { z } from "zod";
 import {
   createUuidV7 as uuid,
+  CLI_FRAME_BYTES,
   CliGrantSchema,
   CliChatReceiptSchema,
   CliReplyReceiptSchema
 } from "@narrative-maestro/shared";
 import { revokeSingle, openCliFixture, pairing, type CliFixture, type CliAuthor } from "./cli-fixture.ts";
 import { roles } from "./test-roles.ts";
+import { entry, local, grantKey } from "./cli-session-fixture.ts";
+import { readResult } from "../../scripts/maestro/results.ts";
+import { sendFrame } from "../../scripts/maestro/transport.ts";
 
 let f: CliFixture;
 beforeAll(async () => {
@@ -23,18 +27,18 @@ afterAll(async () => {
   await f.close();
 });
 
-async function book() {
+async function book(clues = ["钟楼", "帘后私信", "雁阵"], answer?: string) {
   const a = await f.author("跨河的灯");
   const conversation = uuid();
   await f.admin`INSERT INTO conversations(id,tenant_id,project_id,context_snapshot) VALUES(${conversation},${a.tenantId},${a.project},'{"secret":"不共享的上下文"}')`;
   const pairs = [];
-  for (const [i, clue] of ["钟楼", "帘后私信", "雁阵"].entries()) {
+  for (const [i, clue] of clues.entries()) {
     const user = uuid(),
       director = uuid(),
       task = uuid();
     await f.admin`INSERT INTO conversation_messages(id,tenant_id,project_id,conversation_id,sequence,role,content,task_id,reply_to_message_id)
   VALUES(${user},${a.tenantId},${a.project},${conversation},${i * 2 + 1},'user',${clue + "在哪里？"},${task},null),
-  (${director},${a.tenantId},${a.project},${conversation},${i * 2 + 2},'director',${clue + "在湖心。"},${task},${user})`;
+  (${director},${a.tenantId},${a.project},${conversation},${i * 2 + 2},'director',${answer ?? clue + "在湖心。"},${task},${user})`;
     await f.admin`UPDATE conversations SET revision=${i * 2 + 2},last_message_id=${director} WHERE id=${conversation}`;
     pairs.push([user, director]);
   }
@@ -79,6 +83,80 @@ const read = z.object({
   }),
   page: z.object({ next_cursor: z.string().nullable() })
 });
+async function sharedHistory(clues: string[], answer: string) {
+  const { a, pairs } = await book(clues, answer);
+  const client = entry();
+  expect((await local(f, client.begin)).status).toBe(201);
+  expect(
+    (await f.web(a, a.grants, { ...client.grant, history_message_ids: pairs.flat() }, grantKey())).status
+  ).toBe(201);
+  return { client, pairs };
+}
+
+it("v2 按编码后整帧大小切分合法的 100 组长问答，前台可从最早一对继续翻页", async () => {
+  const question = "问".repeat(3996),
+    answer = "答".repeat(10498) + '"\n';
+  const { client, pairs } = await sharedHistory(Array<string>(100).fill(question), answer);
+  const page = async (cursor?: string) => {
+    const query = { limit: 100, ...(cursor && { cursor }) };
+    // 经过原生前台的真实字节流上限，不能先不设限地读取再重编码。
+    const result = await readResult({ op: "director.history", ...query }, 2, (schema) =>
+      sendFrame(
+        {
+          port: Number(new URL(f.origin).port),
+          signal: new AbortController().signal,
+          body: JSON.stringify(client.frame("director.history", query)),
+          limit: CLI_FRAME_BYTES,
+          success: 200
+        },
+        schema
+      )
+    );
+    if (!("messages" in result)) throw new Error("没有收到历史");
+    return result;
+  };
+  const first = await page();
+  expect(first.messages.length).toBeLessThan(200);
+  expect(first.messages.length).toBeGreaterThan(0);
+  const second = await page(z.string().parse(first.next_cursor));
+  expect(second.next_cursor).toBeNull();
+  const messages = [...second.messages, ...first.messages];
+  expect(Buffer.byteLength(JSON.stringify(messages))).toBeGreaterThan(CLI_FRAME_BYTES);
+  expect(messages.map((m) => m.id)).toEqual(pairs.flat());
+  expect(messages.every((m) => m.content === (m.role === "user" ? question + "在哪里？" : answer))).toBe(
+    true
+  );
+});
+
+it("同一批 99 组问答恰好一帧可完整返回，limit 多一位时只少最旧一对", async () => {
+  const count = 99;
+  const seed = async (clues: string[]) => {
+    const { client } = await sharedHistory(clues, "答".repeat(10200));
+    return async (limit: number) => {
+      const response = await local(f, client.frame("director.history", { limit }));
+      expect(response.status).toBe(200);
+      return { size: Buffer.byteLength(JSON.stringify(response.body)), ...read.parse(response.body) };
+    };
+  };
+  // 保持消息数、序号和固定长度的 UUID 不变，先实测封套开销，只填充问题内容。
+  const measure = await seed(Array<string>(count).fill(""));
+  const remaining = CLI_FRAME_BYTES - (await measure(count)).size;
+  const exact = await seed(
+    Array.from({ length: count }, (_, i) => {
+      const bytes = Math.floor(remaining / count) + (i < remaining % count ? 1 : 0);
+      return "问".repeat(Math.floor(bytes / 3)) + "?".repeat(bytes % 3);
+    })
+  );
+  const full = await exact(99);
+  expect(full.size).toBe(CLI_FRAME_BYTES);
+  expect(full.data.messages).toHaveLength(198);
+  expect(full.page.next_cursor).toBeNull();
+  const clipped = await exact(100);
+  expect(clipped.size).toBeLessThanOrEqual(CLI_FRAME_BYTES);
+  expect(clipped.page.next_cursor).not.toBeNull();
+  expect(clipped.data.messages.map((m) => m.id)).toEqual(full.data.messages.slice(2).map((m) => m.id));
+});
+
 it("只读两组获准历史，按完整问答分页，消息与游标不得跨许可", async () => {
   const { a, share } = await book();
   const g = await issue(a, share);
@@ -209,6 +287,25 @@ it("单独允许对话只看本次原轮，新授权只能按作者实际选择�
       ]
     }
   });
+  const disabled = await openCliFixture(undefined, undefined, false);
+  try {
+    const reopened = await disabled.web(a, path);
+    expect(reopened).toMatchObject({ status: 200, cache: "no-store" });
+    expect(reopened.body).toMatchObject({
+      data: {
+        messages: [
+          { id: answer.assistant_message_id, source: "external_cli", executor: "codex" },
+          { id: answer.user_message_id, source: "external_cli", executor: "codex" }
+        ]
+      }
+    });
+    expect((await disabled.web(await f.author(), path)).status).toBe(404);
+    expect((await disabled.web(a, path, undefined, undefined, { Cookie: "" })).status).toBe(401);
+    expect((await disabled.web(a, a.grants)).status).toBe(404);
+    expect((await disabled.cli(selected.secret, history)).status).toBe(404);
+  } finally {
+    await disabled.close();
+  }
   await f.admin`UPDATE chapters SET draft_revision=3 WHERE id=${a.chapter}`;
   expect((await f.cli(selected.secret, history)).body).toMatchObject({ error_code: "cli.basis_changed" });
   const stranger = await f.author();

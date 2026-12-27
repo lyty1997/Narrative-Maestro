@@ -23,7 +23,7 @@ type Env = ReturnType<typeof chapterEnvironment>;
 async function askRewrite(page: Page, b: Book, question: string, start: number, end: number) {
   await button(page, "和 Director 商量").click();
   await b.editor.getByLabel("想和 Director 商量什么？").fill(question);
-  await button(page, "改写选段").click();
+  await button(page, "只看选段").click();
   const area = b.editor.getByRole("textbox", { name: "选择改写范围" });
   if (start === 1 && end === 3) {
     await area.press("Control+Home");
@@ -216,16 +216,22 @@ export async function verifyAdoptionJourney(page: Page, env: Env, title: string,
 
   const list = b.base + "/materials/manuscript/" + b.chapter.id + "/versions";
   const points = z.array(MaterialEntrySchema).parse(await readProposalData(page, list));
-  const before = points.filter((p) => p.operation === "before_replace").map((p) => p.id);
-  assert.deepEqual(before, [accepted.before_version_id, key.result.before_version_id]);
+  const before = points.filter((p) => p.operation === "before_replace");
+  assert.deepEqual(
+    before.map((p) => p.revision),
+    [5, 3, 2]
+  );
+  assert.equal(before[0]?.id, accepted.before_version_id);
+  assert.equal(before[2]?.id, key.result.before_version_id);
   for (const [entry, text] of [
-    [accepted, repeat],
-    [key.result, first]
+    [before[0], repeat],
+    [before[1], "门钟后"],
+    [before[2], first]
   ] as const) {
-    const record = SavedMaterialSchema.parse(
-      await readProposalData(page, list + "/" + entry.before_version_id)
-    );
+    assert.ok(entry);
+    const record = SavedMaterialSchema.parse(await readProposalData(page, list + "/" + entry.id));
     assert.ok("chapter_id" in record.original && record.original.content === text);
+    assert.equal(record.original.draft_revision, entry.revision);
   }
   console.log("旧建议即便原句相同也只可对照，本机修改独立保存");
   await b.reopen();
@@ -237,7 +243,7 @@ export async function verifyAdoptionJourney(page: Page, env: Env, title: string,
   assert.equal(await button(page, "对比原稿").count(), 0);
   await button(page, "暂时不用").click();
   await b.source.fill(repeat);
-  assert.ok(await button(page, "改写选段").isDisabled());
+  assert.ok(await button(page, "只看选段").isDisabled());
   await submit(page, button(page, "保存工作稿"), b.api + "/draft", "PATCH");
   await b.editor.getByText(/草稿已保存到作品/u).waitFor();
   await openTurn(page, question);

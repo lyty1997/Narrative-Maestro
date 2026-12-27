@@ -7,9 +7,15 @@
  */
 
 import * as React from "react";
+import { createUuidV7 } from "@narrative-maestro/shared";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 
 import { missingProjectError, presentApiError } from "../../api/errors.ts";
+import { withQueryReadTimeout } from "../../api/query-cache.ts";
+import { qk } from "../../api/query-keys.ts";
+import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { ErrorReferences } from "../../ui/app-error-state.tsx";
+import { findPlanLink } from "../rules/api.ts";
 import { useRuleList } from "../rules/use-rule-list.ts";
 import { ChapterCreateBodySchema } from "./create-api.ts";
 import {
@@ -43,6 +49,33 @@ function ChapterRuleSelector({
   register: (reader: RuleReader) => () => void;
 }>): React.ReactElement {
   const query = useRuleList(projectId, { chapter_number: chapterNumber });
+  const client = useQueryClient();
+  const links = useQueries({
+    queries: query.rules.map(({ id: ruleId }) => ({
+      queryKey: qk.ruleLink(projectId, ruleId),
+      enabled: () => !isRetiredSessionQueryClient(client),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        withQueryReadTimeout(
+          signal,
+          async (bounded) =>
+            (await findPlanLink({ projectId, ruleId }, { signal: bounded, traceId: createUuidV7() })) !== null
+        )
+    }))
+  });
+  // 列表、关联分别刷新。选中及提交瞬间都核对当前结果，不能沿用变更前仍显示为可用的选项。
+  const readAvailable = React.useCallback<ReadChapterRules>(
+    () =>
+      query.readCurrentRules()?.filter(({ id }) => {
+        const state = client.getQueryState(qk.ruleLink(projectId, id));
+        return (
+          state?.status === "success" &&
+          state.fetchStatus === "idle" &&
+          !state.isInvalidated &&
+          state.data === false
+        );
+      }),
+    [query.readCurrentRules, client, projectId]
+  );
   const multiple = query.rules.length > 1;
   const volumes = useVolumes(multiple ? projectId : null);
   const missingVolume =
@@ -52,8 +85,8 @@ function ChapterRuleSelector({
   const [selectionError, setSelectionError] = React.useState<string | null>(null);
   const id = React.useId();
   React.useLayoutEffect(
-    () => register({ projectId, chapterNumber, read: query.readCurrentRules }),
-    [register, projectId, chapterNumber, query.readCurrentRules]
+    () => register({ projectId, chapterNumber, read: readAvailable }),
+    [register, projectId, chapterNumber, readAvailable]
   );
   // 项目缺失由查询提交时统一处理。恢复后重进同一章时，首次渲染仍可能读到上次的 404。
   const previousMissing = missingProjectError(query.error);
@@ -104,37 +137,57 @@ function ChapterRuleSelector({
           </button>
         </p>
       ) : null}
-      {query.rules.map((rule) => (
-        <React.Fragment key={rule.id}>
-          <label className={styles["choice"]} htmlFor={`${id}-selected-${rule.id}`}>
-            <input
-              id={`${id}-selected-${rule.id}`}
-              type="radio"
-              name={`${id}-rule`}
-              checked={selectedId === rule.id.toLowerCase()}
-              disabled={
-                query.fetchStatus !== "idle" ||
-                query.isError ||
-                (multiple && !findVolume(volumes.items, rule.volume_id))
-              }
-              onChange={() => {
-                const current = query
-                  .readCurrentRules()
-                  ?.find((item) => item.id.toLowerCase() === rule.id.toLowerCase());
-                if (!current) {
-                  setSelectionError("安排已有变化，请重新加载。");
-                  return;
+      {query.rules.map((rule, index) => {
+        const link = links[index];
+        const checked = link?.isSuccess && link.fetchStatus === "idle";
+        return (
+          <React.Fragment key={rule.id}>
+            <label className={styles["choice"]} htmlFor={`${id}-selected-${rule.id}`}>
+              <input
+                id={`${id}-selected-${rule.id}`}
+                type="radio"
+                name={`${id}-rule`}
+                checked={selectedId === rule.id.toLowerCase()}
+                disabled={
+                  query.fetchStatus !== "idle" ||
+                  query.isError ||
+                  !checked ||
+                  link.data ||
+                  (multiple && !findVolume(volumes.items, rule.volume_id))
                 }
-                controller.selectRule(current.id);
-                setSelectionError(null);
-              }}
-            />
-            使用这份安排{multiple ? " · " + volumeLabel(volumes.items, rule.volume_id) : ""}
-            {rule.detailed_outline.trim() === "" ? "（还没写细纲）" : ""}
-          </label>
-          {rule.detailed_outline.trim() ? <p className={styles["preview"]}>{rule.detailed_outline}</p> : null}
-        </React.Fragment>
-      ))}
+                onChange={() => {
+                  const current = readAvailable()?.find(
+                    (item) => item.id.toLowerCase() === rule.id.toLowerCase()
+                  );
+                  if (!current) {
+                    setSelectionError("安排已有变化，请重新加载。");
+                    return;
+                  }
+                  controller.selectRule(current.id);
+                  setSelectionError(null);
+                }}
+              />
+              使用这份安排{multiple ? " · " + volumeLabel(volumes.items, rule.volume_id) : ""}
+              {rule.detailed_outline.trim() === "" ? "（还没写细纲）" : ""}
+            </label>
+            {link?.isError ? (
+              <p role="alert">
+                暂时无法确认这份安排的归属。
+                <button type="button" onClick={() => void link.refetch()}>
+                  重新核对归属
+                </button>
+              </p>
+            ) : !checked ? (
+              <p>正在核对安排归属…</p>
+            ) : link.data ? (
+              <p>已关联其他章节，不能用于新章。</p>
+            ) : null}
+            {rule.detailed_outline.trim() ? (
+              <p className={styles["preview"]}>{rule.detailed_outline}</p>
+            ) : null}
+          </React.Fragment>
+        );
+      })}
       {query.hasNextPage ? (
         <button
           type="button"

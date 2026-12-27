@@ -28,6 +28,7 @@ async function blank() {
   const id = idOf(created.body),
     root = "/api/v1/chapters/" + id;
   const view = (db = f) => db.request(w, root + "/workbench");
+  const eligibility = () => f.request(w, root + "/workbench?include_draft_eligibility=true");
   const get = (db = f) => db.request(w, root + "/draft");
   const patch = (revision: number, text: string, overrides: Record<string, unknown> = {}) =>
     f.request(
@@ -52,7 +53,7 @@ async function blank() {
     (select count(*)::int from llm_usage_events where project_id=${w.project}) calls,
     (select count(*)::int from event_store where project_id=${w.project} and actor_type in ('writer','director','reviewer')) tasks,
     (select count(*)::int from review_reports where project_id=${w.project}) reports`;
-  return { w, id, root, view, get, patch, discard, counts };
+  return { w, id, root, view, eligibility, get, patch, discard, counts };
 }
 async function markLegacyReview(x: Awaited<ReturnType<typeof blank>>) {
   const url = process.env["DATABASE_URL"];
@@ -73,6 +74,24 @@ const noDraft = {
 const noSideEffects = [{ files: 0, calls: 0, tasks: 0, reports: 0 }];
 const ref = "a".repeat(40);
 describe("作者从空白手写与续写", () => {
+  it("仅本人明确请求才返回工作稿资格，兼容采纳读取，不修改章节和事件", async () => {
+    const x = await blank();
+    const url = x.root + "/workbench?include_draft_eligibility=";
+    expect((await x.view()).body).not.toHaveProperty("data.draft_editable");
+    expect((await f.request(x.w, url + "false")).body).not.toHaveProperty("data.draft_editable");
+    expect(await f.request(x.w, url + "true&include_adoptions=true")).toMatchObject({
+      status: 200,
+      body: { data: { draft_editable: true, last_adoption: null, draft: { ...noDraft, draft_revision: 1 } } }
+    });
+    for (const value of ["1", "true&include_draft_eligibility=false"]) {
+      expect(await f.request(x.w, url + value)).toMatchObject({
+        status: 400,
+        body: { error_code: "request.validation_failed" }
+      });
+    }
+    expect((await f.request(await f.author(), url + "true")).status).toBe(404);
+    expect(await x.counts()).toEqual(noSideEffects);
+  });
   it("只开页面不写，重启服务回读换行和空稿，明确丢弃才变成无稿", async () => {
     const x = await blank();
     const before = await x.counts();
@@ -257,6 +276,12 @@ describe("旧式直写与工作稿隔离", () => {
             });
         });
       }
+      const counts = await x.counts();
+      expect(await x.eligibility()).toMatchObject({
+        status: 200,
+        body: { data: { chapter_id: x.id, chapter_revision: 3, draft_editable: mode === "已终结" } }
+      });
+      expect(await x.counts()).toEqual(counts);
       const res = await x.patch(1, originalText, { chapter_revision: 3 });
       if (mode === "已终结") {
         expect(res.status).toBe(200);
@@ -271,6 +296,7 @@ describe("旧式直写与工作稿隔离", () => {
   it("旧版文件在册，即使当前引用丢失也不能冒充首次起稿", async () => {
     const x = await blank();
     await f.sql`insert into chapter_versions(id,tenant_id,project_id,chapter_id,git_ref,source,created_by_user_id) values(${uuid()},${x.w.tenantId},${x.w.project},${x.id},${ref},'author',${x.w.userId})`;
+    expect(await x.eligibility()).toMatchObject({ status: 200, body: { data: { draft_editable: false } } });
     expect((await x.patch(1, "")).status).toBe(422);
   });
 });

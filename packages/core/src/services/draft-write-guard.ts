@@ -88,6 +88,7 @@ async function verifiedPause(tx: TenantDb, ctx: TenantContext, row: ChapterRecor
   );
 }
 
+// 工作台读取只在同一只读快照中判断。写入方必须在章锁内重新判断，不接受客户端的读取结论。
 export async function canWriteLockedDraft(
   tx: TenantDb,
   ctx: TenantContext,

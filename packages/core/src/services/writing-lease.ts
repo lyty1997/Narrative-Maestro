@@ -48,7 +48,8 @@ export async function reconcileWriting(
 
 export async function claimWriting(
   run: WithTenantTransaction,
-  job: WritingJob
+  job: WritingJob,
+  shutdown?: AbortSignal
 ): Promise<{ task: WritingTask; number: 1 | 2 } | null> {
   return run(
     job,
@@ -57,6 +58,8 @@ export async function claimWriting(
       const task = await attempts.find(job, true);
       if (!task || !(task.status === "queued" || (task.status === "running" && !task.live))) return null;
       const a = await attempts.latest(job.writerTaskId);
+      // 等候任务行锁时可能已停机。写入新执行代次前复核，留给下一进程立即接手。
+      if (shutdown?.aborted) return null;
       if (a && !a.unexecutedReceipt) {
         // 过期只接手核对。已计量但未交回的正文也不交给后来的执行者。
         if (task.status === "running") await recordFailure(tx, task, a, "writer.lease_lost", true);

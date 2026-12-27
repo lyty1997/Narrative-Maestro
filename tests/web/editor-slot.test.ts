@@ -98,6 +98,98 @@ describe("#214 权威读取与实际章节槽位", () => {
     expect(t.read).not.toHaveBeenCalled();
     expect(t.writes).toEqual([]);
   });
+  it.each([d.absent, d.known])("直写已暂停但缺少结束证据，只读且不取编辑锁 %#", async (draft) => {
+    const t = editorFixture(draft, {
+      status: "DRAFTING",
+      draft_substate: "paused",
+      revision: 7,
+      git_ref: draft.has_unpublished_draft ? SHA : null
+    });
+    await t.open();
+    await screen.findByRole("heading", { name: "章节概况" });
+    expect(action("改为手写")).toBeNull();
+    expect(action("继续编辑")).toBeNull();
+    expect(action("丢弃")).toBeNull();
+    expect(screen.getByText(/核实整章生成是否已安全结束/u)).toBeVisible();
+    expect(t.read).not.toHaveBeenCalled();
+    if (draft.has_unpublished_draft) {
+      await click("查看只读原文");
+      await screen.findByRole("button", { name: "返回章节" });
+      expect(screen.getByText(/暂时只能阅读/u)).toBeVisible();
+      expect(t.read).toHaveBeenCalledOnce();
+    }
+    expect(t.eligibility).not.toHaveBeenCalled();
+    expect(action("保存工作稿")).toBeNull();
+    expect(t.locks.claims).toEqual([]);
+    expect(t.writes).toEqual([]);
+  });
+  it("暂停后等本次核实通过才装入已存稿，重开时不能沿用上次资格", async () => {
+    const t = editorFixture(d.known, {
+      status: "DRAFTING",
+      draft_substate: "paused",
+      revision: 7,
+      git_ref: SHA
+    });
+    t.f.rule = null;
+    const held = delayedRead<Response>();
+    t.eligibility.mockImplementationOnce(() => held.promise);
+    await t.open();
+    await click("核实后手写");
+    await waitFor(() => {
+      expect(t.eligibility).toHaveBeenCalledOnce();
+    });
+    expect(action("保存工作稿")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "正文编辑区" })).toBeNull();
+    await act(async () => {
+      held.resolve(writerJson(t.workbench()));
+      await held.promise;
+    });
+    await click("显示格式标记");
+    expect(source()).toHaveValue(d.known.draft_content_temp.replaceAll("\r\n", "\n"));
+    expect(await screen.findByText(/可以直接写正文/u)).toBeVisible();
+    await click("退出编辑");
+    await click("保留草稿稍后再编");
+    t.eligibility.mockImplementation(() => writerJson({ ...t.workbench(), draft_editable: false }));
+    await click("核实后手写");
+    await screen.findByText(/暂时只能阅读/u);
+    expect(await screen.findByText(/添加本章安排/u)).not.toHaveTextContent(/可以直接写正文/u);
+    expect(t.eligibility).toHaveBeenCalledTimes(2);
+    expect(t.locks.held.size).toBe(0);
+    expect(action("保存工作稿")).toBeNull();
+    expect(t.writes).toEqual([]);
+  });
+  it.each(["已准备输出", "无资格字段", "异章", "异书", "版本已变", "文件已变", "草稿已变", "旧版在册"])(
+    "工作台核实不通过，%s 不启动同步，不试写并交回锁",
+    async (mode) => {
+      const backlog = mode === "旧版在册";
+      const t = editorFixture(d.absent, {
+        status: backlog ? "BACKLOG" : "DRAFTING",
+        draft_substate: backlog ? null : "paused",
+        revision: 7,
+        git_ref: null
+      });
+      t.eligibility.mockImplementation(() =>
+        writerJson({
+          ...t.workbench(),
+          draft_editable: mode === "无资格字段" ? undefined : !backlog && mode !== "已准备输出",
+          ...(mode === "版本已变" && { chapter_revision: 8 }),
+          ...(mode === "文件已变" && { git_ref: SHA, pending_reason: "version_unverified" }),
+          ...(mode === "异书" && { project_id: OTHER }),
+          ...(mode === "异章" && { chapter_id: OTHER, draft: { ...d.absent, chapter_id: OTHER } }),
+          ...(mode === "草稿已变" && { draft: d.unpublished })
+        })
+      );
+      await t.open();
+      await click(backlog ? "开始写作" : "核实后手写");
+      await screen.findByRole("button", { name: "返回章节" });
+      expect(t.eligibility).toHaveBeenCalled();
+      expect(t.locks.held.size).toBe(0);
+      expect(action("保存工作稿")).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "正文编辑区" })).toBeNull();
+      expect(t.writes).toEqual([]);
+      expect(savedLocal()).toBeNull();
+    }
+  );
   it.each(["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"] as const)(
     "%s 可保存工作稿，不调用旧发布",
     async (status) => {
@@ -124,8 +216,9 @@ describe("#214 权威读取与实际章节槽位", () => {
           expect(readCurrentChapterDetail(app.client, route, false, "command")).toBeDefined();
           expect(button(entry)).toBeEnabled();
         });
-      await click(status === "BACKLOG" ? "开始写作" : status === "DRAFTING" ? "改为手写" : entry);
+      await click(status === "BACKLOG" ? "开始写作" : status === "DRAFTING" ? "核实后手写" : entry);
       await click("显示格式标记");
+      expect(t.eligibility).toHaveBeenCalledTimes(blank ? 1 : 0);
       expect(source()).toHaveValue(blank ? "" : official.replaceAll("\r\n", "\n"));
       expect(t.writes).toEqual([]);
       expect(action("保存版本")).toBeNull();

@@ -5,7 +5,7 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
-import { createUuidV7, type CliContext } from "@narrative-maestro/shared";
+import { CLI_REQUEST_MS, createUuidV7, type CliContext } from "@narrative-maestro/shared";
 import type { TenantContext, CommandContext, PageQuery, Page, RequestContext } from "../context.ts";
 import type {
   IdempotentOutcome,
@@ -89,7 +89,8 @@ export interface CliService {
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
   status(pairCode: string): Promise<CliStatusRecord>;
-  context(pairCode: CliCredential): Promise<CliContext>;
+  context(pairCode: CliCredential, signal?: AbortSignal): Promise<CliContext>;
+  closeContextReads(): Promise<void>;
   receipt(pairCode: CliCredential, operationId: string): Promise<CliReceiptRecord | CliTurnReceiptRecord>;
   contributions(
     ctx: TenantContext,
@@ -137,7 +138,49 @@ async function withPending(tx: TenantDb, grants: readonly CliGrantRecord[]): Pro
   });
 }
 
+async function readContext(
+  deps: CliServiceDeps,
+  pairCode: CliCredential,
+  signal: AbortSignal
+): Promise<CliContext> {
+  signal.throwIfAborted();
+  const actor = await cliActor(deps, pairCode);
+  signal.throwIfAborted();
+  const snapshot = () =>
+    deps.withTenantTransaction(actor, async (tx) => {
+      signal.throwIfAborted();
+      const grant = await requireCliGrant(tx, pairCode);
+      signal.throwIfAborted();
+      const project = await tx.projects.findProjectById(grant.projectId);
+      if (project?.deletedAt !== null) throw new DomainError("cli.grant_invalid");
+      const { sources } = await requireCliBasis(tx, grant, signal);
+      return { repo: project.gitRepoPath, basis_id: grant.basisId, question: grant.question, sources };
+    });
+  // 读文件不能占着撤权与改稿需要的行锁。真正交付前再次核对原登录和同一批原件。
+  const original = await snapshot();
+  const materials = await readCliOriginals(
+    deps.gitContentStore,
+    original.repo,
+    original.sources,
+    signal,
+    async (lastFile) => {
+      if (lastFile) {
+        if (!isDeepStrictEqual(original, await snapshot())) throw new DomainError("cli.basis_changed");
+      } else {
+        await deps.withTenantTransaction(actor, (tx) => {
+          signal.throwIfAborted();
+          return requireCliGrant(tx, pairCode);
+        });
+      }
+    }
+  );
+  signal.throwIfAborted();
+  return { question: original.question, basis_id: original.basis_id, materials };
+}
+
 export function createCliService(deps: CliServiceDeps): CliService {
+  const shutdown = new AbortController();
+  const reads = new Set<Promise<CliContext>>();
   async function status(actor: TenantContext, pairCode: CliCredential): Promise<CliStatusRecord> {
     return deps.withTenantTransaction(actor, async (tx) => {
       const grant = await requireCliAccess(tx, pairCode);
@@ -269,31 +312,33 @@ export function createCliService(deps: CliServiceDeps): CliService {
       if ("pendingUntil" in current) return current;
       return status(current.actor, source);
     },
-    async context(pairCode) {
-      const actor = await cliActor(deps, pairCode);
-      const snapshot = () =>
-        deps.withTenantTransaction(actor, async (tx) => {
-          const grant = await requireCliGrant(tx, pairCode);
-          const project = await tx.projects.findProjectById(grant.projectId);
-          if (project?.deletedAt !== null) throw new DomainError("cli.grant_invalid");
-          const { sources } = await requireCliBasis(tx, grant);
-          return { repo: project.gitRepoPath, basis_id: grant.basisId, question: grant.question, sources };
-        });
-      // 读文件不能占着撤权与改稿需要的行锁。真正交付前再次核对原登录和同一批原件。
-      const original = await snapshot();
-      const materials = await readCliOriginals(
-        deps.gitContentStore,
-        original.repo,
-        original.sources,
-        async (lastFile) => {
-          if (lastFile) {
-            if (!isDeepStrictEqual(original, await snapshot())) throw new DomainError("cli.basis_changed");
-          } else {
-            await deps.withTenantTransaction(actor, (tx) => requireCliGrant(tx, pairCode));
-          }
-        }
-      );
-      return { question: original.question, basis_id: original.basis_id, materials };
+    async context(pairCode, requestSignal) {
+      if (shutdown.signal.aborted) throw new DomainError("system.dependency_unavailable");
+      // HTTP 断开可能早于 handler 退出。跨全部材料共用一次期限，停服时等实际读取结束再释放数据库。
+      const deadline = new AbortController();
+      const timer = setTimeout(() => {
+        deadline.abort();
+      }, CLI_REQUEST_MS);
+      const signal = AbortSignal.any([
+        shutdown.signal,
+        deadline.signal,
+        ...(requestSignal ? [requestSignal] : [])
+      ]);
+      const read = readContext(deps, pairCode, signal);
+      reads.add(read);
+      try {
+        return await read;
+      } catch (cause) {
+        if (signal.aborted) throw new DomainError("system.dependency_unavailable");
+        throw cause;
+      } finally {
+        clearTimeout(timer);
+        reads.delete(read);
+      }
+    },
+    async closeContextReads() {
+      shutdown.abort();
+      await Promise.allSettled(reads);
     },
     contributions(ctx, projectId, query) {
       return deps.withTenantTransaction(ctx, async (tx) => {

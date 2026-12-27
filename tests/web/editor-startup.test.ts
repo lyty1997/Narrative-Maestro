@@ -32,6 +32,15 @@ function outcome(value: StartupInput): unknown {
 }
 
 describe("#209 恢复矩阵", () => {
+  it.each([d.absent, d.known])("暂停状态不能证明直写已安全结束，不能开空稿或接续已有稿 %#", (draft) => {
+    const read = startup(localRead(), draft, {
+      status: "DRAFTING",
+      draft_substate: "paused",
+      git_ref: draft.has_unpublished_draft ? SHA : null
+    });
+    expect(resolve(read)).toEqual({ kind: "read_only", reason: "status" });
+  });
+
   for (const committed of [null, backup]) {
     for (const draft of [d.known, d.absent, d.empty]) {
       const cloud = draft.draft_content_temp;

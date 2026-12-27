@@ -31,7 +31,11 @@ interface CliBasis {
   readonly sources: readonly Source[];
 }
 
-export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<CliBasis> {
+export async function lockCliBasis(
+  tx: TenantDb,
+  input: CliGrantInput,
+  signal?: AbortSignal
+): Promise<CliBasis> {
   // 以固定顺序锁定各章，避免把作者勾选的先后顺序变成数据库的加锁顺序。
   const ids = new Set(
     input.materials.filter((m) => m.kind === "draft" || m.kind === "chapter").map((m) => m.id)
@@ -39,16 +43,19 @@ export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<
   if (input.chapterId !== null) ids.add(input.chapterId);
   const chapters = new Map<string, ChapterRecord>();
   for (const id of [...ids].sort()) {
+    signal?.throwIfAborted();
     const chapter = await tx.chapters.lockChapterForDraftWrite(id);
     if (chapter?.projectId !== input.projectId || chapter.deletedAt !== null)
       throw new DomainError("cli.resource_not_found");
     chapters.set(id, chapter);
   }
   const sources = new Map<CliMaterial, Source>();
+  // 和安排 PATCH 一致，先锁全部大纲再锁规则。同类按 ID 获取，输出仍按作者勾选顺序。
   for (const m of [...input.materials].sort(
-    (a, b) => a.id.localeCompare(b.id) || a.kind.localeCompare(b.kind)
+    (a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id)
   )) {
     if (m.kind === "outline" || m.kind === "rule") {
+      signal?.throwIfAborted();
       const row =
         m.kind === "outline"
           ? await tx.outlines.lockActiveById(m.id)
@@ -105,8 +112,13 @@ export async function confirmCliWrite<T>(tx: TenantDb, grant: CliGrantRecord, re
   return result;
 }
 
-export async function requireCliBasis(tx: TenantDb, grant: CliGrantRecord): Promise<CliBasis> {
-  const basis = await lockCliBasis(tx, grant);
+export async function requireCliBasis(
+  tx: TenantDb,
+  grant: CliGrantRecord,
+  signal?: AbortSignal
+): Promise<CliBasis> {
+  const basis = await lockCliBasis(tx, grant, signal);
+  signal?.throwIfAborted();
   if (!isDeepStrictEqual(basis.target, grant.target)) changed();
   await currentCliGrant(tx, grant);
   return basis;
@@ -116,20 +128,27 @@ export async function readCliOriginals(
   store: Pick<GitContentStore, "getFile">,
   repo: string,
   sources: readonly Source[],
+  executionSignal: AbortSignal,
   recheck: (lastFile: boolean) => Promise<void>
 ): Promise<CliOriginal[]> {
   const originals: CliOriginal[] = [];
   let files = sources.filter((m) => m.kind === "chapter").length;
   let remaining = CLI_TEXT_LIMIT;
   for (const source of sources) {
+    executionSignal.throwIfAborted();
     let original: CliOriginal;
     if (source.kind === "chapter") {
       const { filePath, gitRef, ...identity } = source;
       // 先重新验权，再处理文件内容或失败。撤回后连文件是否存在也不能披露。
       files--;
       const file = await callGitea("cli context getFile", () =>
-        store.getFile(repo, filePath, gitRef)
-      ).finally(() => recheck(files === 0));
+        store.getFile(repo, filePath, gitRef, { executionSignal })
+      ).finally(async () => {
+        // 取消后不再交付，也不再发起复核。未取消时即使 Git 失败也要优先裁决撤权。
+        executionSignal.throwIfAborted();
+        await recheck(files === 0);
+        executionSignal.throwIfAborted();
+      });
       if (!file) throw new DomainError("cli.resource_not_found");
       if (file.lastCommitSha !== gitRef) changed();
       original = { ...identity, text: file.content };

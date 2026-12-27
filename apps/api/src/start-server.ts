@@ -91,13 +91,20 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
       process.exit(1);
     }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
     forceExit.unref();
+    // 先停止定时扫描和在途 Director 的唤醒。close 同步取消执行，容器再统一等待任务退出。
+    void container.writingCoordinator.close().catch((err: unknown) => {
+      rootLogger.error(
+        { event: "writing.shutdown_failed", ...errorLogFields(err) },
+        "候选写作协调器关闭失败"
+      );
+    });
     // HTTP 可能还在排空长连接。立即接管套接字关闭的成败，任一失败仍须关闭数据库。
-    const drained = Promise.allSettled([transport?.close()]);
+    const drained = Promise.allSettled([transport?.close(), container.cliService.closeContextReads()]);
     server.close((httpErr) => {
       // server.close 回调里再关 container：此刻已无新连接进来，停止 timer、等待任务并 drain socket。
       void drained
-        .then(async ([cli]) => {
-          const cliFailed = cli.status === "rejected";
+        .then(async (results) => {
+          const cliFailed = results.some((result) => result.status === "rejected");
           if (cliFailed) rootLogger.error({ event: "cli.transport_shutdown_failed" }, "关闭专用连接失败");
           if (httpErr !== undefined) {
             console.error("HTTP server 关闭出错：", databaseErrorDiagnostic(httpErr) ?? httpErr);

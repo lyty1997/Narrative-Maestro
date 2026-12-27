@@ -157,6 +157,19 @@ export async function saveLockedDraft(
   }
 }
 
+// 撤销沿用普通 PATCH。只在被替换的版本正是本次采纳结果时，按原件逐字核对恢复内容。
+async function restoresAdoption(tx: TenantDb, current: ChapterRecord, content: string): Promise<boolean> {
+  const { projectId, id, revision, draftRevision } = current;
+  const last = await tx.materials.latestAdoption(projectId, id);
+  if (last?.resultRevision !== draftRevision || last.chapterRevision !== revision) return false;
+  const target = { kind: "manuscript", projectId, materialId: id } as const;
+  const entry = await tx.materials.findEntry(target, last.beforeVersionId);
+  const copy = entry?.snapshotId ? await tx.materials.readSnapshot(target, entry.snapshotId) : null;
+  if (copy?.original.kind !== "manuscript" || copy.original.revision + 1 !== draftRevision)
+    throw chapterWriteInvariant(`无法核对采纳前工作稿：${id}`);
+  return copy.original.content === content;
+}
+
 export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods {
   return {
     // 高频 PATCH 无持久幂等键。清理与旧保存竞争时，先报草稿冲突（#205）。
@@ -167,7 +180,9 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
         if (
           current.draftContentTemp !== null &&
           current.draftContentTemp !== command.draftContentTemp &&
-          (command.adoptCurrentBase || command.draftContentTemp === "")
+          (command.adoptCurrentBase ||
+            command.draftContentTemp === "" ||
+            (await restoresAdoption(tx, current, command.draftContentTemp)))
         ) {
           await tx.materials.retain({
             ...ctx,

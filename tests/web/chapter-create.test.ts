@@ -811,6 +811,102 @@ describe("Chapter create form", () => {
     }
   });
 
+  it.each(["原已关联", "选后才关联"])(
+    "同号安排%s且关联藏在次页，核实后禁选并允许不选安排创建",
+    async (when) => {
+      const page = { cursor: null, next_cursor: null, limit: 100, has_more: false };
+      const first = deferred<Response>();
+      const common = {
+        id: TRACE,
+        kind: "chapter_plan",
+        material_id: RULE,
+        revision: 1,
+        catalog_revision: 1,
+        source: "author",
+        created_at: "2026-08-01T00:00:00.000Z",
+        restorable: true
+      };
+      const link = { ...common, id: REQUEST, operation: "link", chapter_id: OTHER, chapter_revision: 1 };
+      let retry = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string) => {
+          if (input.includes("/rules?")) return envelope([rule()], 200, { ...page, limit: 20 });
+          if (input.endsWith("/versions?limit=100")) {
+            if (!retry) return first.promise;
+            return envelope(
+              [
+                {
+                  ...common,
+                  operation: "day_end",
+                  chapter_id: null,
+                  chapter_revision: null,
+                  name: null,
+                  snapshot_id: OTHER
+                }
+              ],
+              200,
+              { ...page, has_more: true, next_cursor: "next" }
+            );
+          }
+          if (input.endsWith("&cursor=next")) return envelope([link], 200, { ...page, cursor: "next" });
+          throw new Error("未预期请求");
+        })
+      );
+      const client = appClient();
+      const execute = vi.fn<NonNullable<ChapterCreateDependencies["execute"]>>().mockResolvedValue(chapter());
+      if (when === "选后才关联") execute.mockRejectedValueOnce(failure("rule.not_found", 404));
+      const controller = owner(client, {
+        execute,
+        refreshChapters: () => Promise.resolve(),
+        createKey: () => (execute.mock.calls.length === 0 ? KEY : KEY2)
+      });
+      const view = render(
+        createElement(QueryClientProvider, { client }, createElement(ChapterCreateFormView, { controller }))
+      );
+      try {
+        fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
+        fireEvent.change(screen.getByLabelText("章节标题"), { target: { value: "章节标题" } });
+        const choice = await screen.findByLabelText(/使用这份安排/u);
+        expect(choice).toBeDisabled();
+        if (when === "选后才关联") {
+          first.resolve(envelope([], 200, page));
+          await waitFor(() => {
+            expect(choice).toBeEnabled();
+          });
+          fireEvent.click(choice);
+          retry = true;
+          fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
+        } else {
+          first.resolve(envelope([{ ...link, material_id: OTHER }], 200, page));
+          const button = await screen.findByText("重新核对归属");
+          retry = true;
+          fireEvent.click(button);
+        }
+        await screen.findByText("已关联其他章节，不能用于新章。");
+        await waitFor(() => {
+          expect(controller.getSnapshot().kind).toBe("editing");
+        });
+        expect(screen.getByLabelText(/使用这份安排/u)).toBeDisabled();
+        if (when === "原已关联")
+          act(() => {
+            controller.selectRule(RULE);
+          });
+        else expect(controller.getSnapshot().form.rule_id).toBe(RULE);
+        fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
+        expect(execute).toHaveBeenCalledTimes(when === "选后才关联" ? 1 : 0);
+        fireEvent.click(screen.getByLabelText("暂不选安排"));
+        fireEvent.submit(screen.getByRole("form", { name: "创建章节" }));
+        await waitFor(() => {
+          expect(controller.getSnapshot().kind).toBe("succeeded");
+        });
+        expect(execute.mock.calls.at(-1)?.[1]).toMatchObject({ rule_id: null, volume_id: null });
+      } finally {
+        view.unmount();
+      }
+    }
+  );
+
   it("跨卷同号细纲相同时先区分卷名，分卷暂不可用时仍可不选安排", async () => {
     const secondRule = "018f0000-0000-7000-8000-000000000a11";
     const choices = [rule(), { ...rule(VOLUME2), id: secondRule }];
@@ -844,6 +940,10 @@ describe("Chapter create form", () => {
             })
           );
         if (input.endsWith("/catalog?include_volumes=true")) return catalog();
+        if (input.includes("/versions?limit=100"))
+          return Promise.resolve(
+            envelope([], 200, { cursor: null, next_cursor: null, limit: 100, has_more: false })
+          );
         if (input.endsWith("/chapters")) {
           writes.push(jsonBody(init));
           return Promise.resolve(envelope(chapter(VOLUME2, PROJECT, "山路"), 201));
@@ -866,6 +966,7 @@ describe("Chapter create form", () => {
         expect(choice).toBeDisabled();
       fireEvent.click(retry);
       const second = await screen.findByLabelText(/第2卷「归途」/u);
+      await waitFor(() => expect(second).toBeEnabled());
       expect(screen.getByLabelText(/第1卷「春山」/u)).not.toBeChecked();
       expect(view.container).not.toHaveTextContent(VOLUME2);
       fireEvent.click(second);
@@ -888,6 +989,10 @@ describe("Chapter create form", () => {
       "fetch",
       vi.fn((input: string, init?: RequestInit) => {
         if (input === "/api/auth/csrf") return Promise.resolve(envelope({ csrf_token: "csrf-test" }));
+        if (input.includes("/versions?limit=100"))
+          return Promise.resolve(
+            envelope([], 200, { cursor: null, next_cursor: null, limit: 100, has_more: false })
+          );
         if (input.includes("/rules?"))
           return Promise.resolve(
             envelope([rule(VOLUME2)], 200, { cursor: null, next_cursor: null, limit: 20, has_more: false })

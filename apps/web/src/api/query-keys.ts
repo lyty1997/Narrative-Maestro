@@ -70,6 +70,7 @@ export const qk = {
   directorMessages: (projectId: string) => ["director", "messages", projectId] as const,
   directorWorkspaceMessages: (projectId: string) => ["director", "workspace-messages", projectId] as const,
   directorInput: (projectId: string) => ["director", "input", projectId] as const,
+  directorExternalInput: (projectId: string) => ["director", "input", projectId, "external"] as const,
   directorChapterInput: (projectId: string, chapterId: string) =>
     ["director", "input", projectId, chapterId] as const,
   directorMessageEvidence: (projectId: string) => ["director", "message-evidence", projectId] as const,
@@ -79,6 +80,7 @@ export const qk = {
   rulesRoot: ruleListRootKey,
   chapterRule: (projectId: string, chapterId: string) =>
     [...ruleListRootKey(projectId), "chapter", chapterId] as const,
+  ruleLink: (projectId: string, ruleId: string) => [...ruleListRootKey(projectId), "link", ruleId] as const,
   rules: (projectId: string, filters: RuleQueryFilters = {}) =>
     [...ruleListRootKey(projectId), canonicalizeRuleListFilters(filters)] as const,
   chapters: (projectId: string) => ["chapters", "list", projectId] as const,
@@ -92,6 +94,12 @@ export const qk = {
   chapterDiff: (chapterId: string, baseSha: string, headSha: string) =>
     [...chapterDiffRootKey(chapterId), baseSha, headSha] as const
 } as const;
+
+export function isRuleLinkKey(key: unknown): boolean {
+  return (
+    Array.isArray(key) && key.length === 5 && key[0] === "rules" && key[1] === "list" && key[3] === "link"
+  );
+}
 
 export function isChapterRuleKey(key: unknown, chapterId?: string): boolean {
   return (

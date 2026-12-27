@@ -92,7 +92,8 @@ async function execute(deps: WritingExecutionDeps, e: Execution): Promise<void> 
   );
   if (!current) throw new WritingError("director.turn_superseded");
   await assertLease();
-  const materials = await loadWritingMaterials(task, sources, current);
+  const materials = await loadWritingMaterials(task, sources, current, signal);
+  signal.throwIfAborted();
   STATIC_TOOL_REGISTRY.getToolbox({
     agent: "writer",
     task_kind: "writer_proposal",
@@ -135,7 +136,8 @@ export async function executeWriting(
   if (!acquired.acquired) return;
   const lease = acquired.lease;
   try {
-    const claimed = await claimWriting(run, job);
+    if (shutdown?.aborted) return;
+    const claimed = await claimWriting(run, job, shutdown);
     if (!claimed) return;
     const { task } = claimed;
     const controller = new AbortController();

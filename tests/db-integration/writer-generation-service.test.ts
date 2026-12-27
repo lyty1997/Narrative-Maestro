@@ -412,6 +412,7 @@ interface FakeGatewayOptions {
   };
   readonly waitForAbort?: boolean;
   readonly afterUsage?: () => Promise<void>;
+  readonly beforeFailure?: () => Promise<void>;
   readonly costMicrounits?: number;
   readonly inputBudgetTokens?: number;
 }
@@ -454,6 +455,7 @@ function createFakeGateway(
       options.executionSignal.throwIfAborted();
       await observer.onEvent({ type: "progress", stage: "calling_provider", attemptNo: 1 });
       if (gatewayOptions.failure !== undefined) {
+        await gatewayOptions.beforeFailure?.();
         const failedCallId = createUuidV7();
         await observer.onEvent({ type: "progress", stage: "calling_provider", attemptNo: 2 });
         throw new WriterGatewayError(gatewayOptions.failure.code, gatewayOptions.failure.retryable, {}, [], {
@@ -695,19 +697,7 @@ async function seedStreamingEvidence(
         rule_id: seed.ruleId,
         rule_revision: 1,
         base_git_ref: null,
-        ...(legacy
-          ? {}
-          : {
-              review_basis: {
-                v: 1,
-                rule_id: rule.id,
-                rule_revision: rule.revision,
-                detailed_outline: rule.detailedOutline,
-                writing_constraints: rule.writingConstraints,
-                hook_design: rule.hookDesign,
-                author_intent_ids: []
-              }
-            })
+        ...(legacy ? {} : { review_basis: freezeReviewBasis(rule) })
       },
       traceId: createUuidV7()
     });
@@ -715,64 +705,67 @@ async function seedStreamingEvidence(
   });
 }
 
-interface PausedRecoveryEvidence {
+interface RecoveryEvidence {
   readonly taskId: UUIDv7;
   readonly command: GenerateChapterCommand;
   readonly commandContext: ReturnType<typeof commandContext>;
   readonly git: FakeGit;
 }
 
-async function seedPausedRecoveryEvidence(
+async function seedRecoveryEvidence(
   seed: Readonly<WriterSeed>,
-  legacy = false
-): Promise<PausedRecoveryEvidence> {
+  { legacy = false, paused = true, prepared = true, git = createFakeGit() } = {}
+): Promise<RecoveryEvidence> {
   const taskId = createUuidV7();
   const streaming = await seedStreamingEvidence(seed, taskId, legacy);
-  await withTenantTransaction(seed.ctx, async (db) => {
-    const paused = await db.chapters.transitionChapterState({
-      chapterId: seed.chapterId,
-      fromStatus: "DRAFTING",
-      fromDraftSubstate: "streaming",
-      toStatus: "DRAFTING",
-      toDraftSubstate: "paused",
-      expectedRevision: streaming.revision,
-      expectedGitRef: null
+  if (paused)
+    await withTenantTransaction(seed.ctx, async (db) => {
+      const paused = await db.chapters.transitionChapterState({
+        chapterId: seed.chapterId,
+        fromStatus: "DRAFTING",
+        fromDraftSubstate: "streaming",
+        toStatus: "DRAFTING",
+        toDraftSubstate: "paused",
+        expectedRevision: streaming.revision,
+        expectedGitRef: null
+      });
+      if (paused === null) throw new Error("Writer recovery fixture 无法进入 paused");
+      await db.eventStore.append({
+        tenantId: seed.ctx.tenantId,
+        projectId: seed.projectId,
+        kind: "chapter.status_changed",
+        actorType: "writer",
+        actorId: seed.ctx.userId,
+        entityRef: { kind: "chapter", id: seed.chapterId },
+        payload: {
+          from_status: streaming.status,
+          to_status: paused.status,
+          from_draft_substate: streaming.draftSubstate,
+          to_draft_substate: paused.draftSubstate,
+          task_id: taskId,
+          before_revision: streaming.revision,
+          after_revision: paused.revision,
+          request_chapter_revision: 1,
+          rule_id: seed.ruleId,
+          rule_revision: 1,
+          base_git_ref: null,
+          reason: "gitea.unavailable"
+        },
+        traceId: createUuidV7()
+      });
     });
-    if (paused === null) throw new Error("Writer recovery fixture 无法进入 paused");
-    await db.eventStore.append({
-      tenantId: seed.ctx.tenantId,
-      projectId: seed.projectId,
-      kind: "chapter.status_changed",
-      actorType: "writer",
-      actorId: seed.ctx.userId,
-      entityRef: { kind: "chapter", id: seed.chapterId },
-      payload: {
-        from_status: streaming.status,
-        to_status: paused.status,
-        from_draft_substate: streaming.draftSubstate,
-        to_draft_substate: paused.draftSubstate,
-        task_id: taskId,
-        before_revision: streaming.revision,
-        after_revision: paused.revision,
-        request_chapter_revision: 1,
-        rule_id: seed.ruleId,
-        rule_revision: 1,
-        base_git_ref: null,
-        reason: "gitea.unavailable"
-      },
-      traceId: createUuidV7()
-    });
-  });
 
   const content = "旧任务已经提交、等待 PostgreSQL 恢复的正文。";
   const contentHash = sha256Hex(content);
   const sha = "d".repeat(40);
-  const git = createFakeGit();
-  git.setCommitted(
-    content,
-    sha,
-    ["[writer] draft: chapter 1", "", `NM-Task-Id: ${taskId}`, `NM-Content-SHA256: ${contentHash}`].join("\n")
-  );
+  if (prepared)
+    git.setCommitted(
+      content,
+      sha,
+      ["[writer] draft: chapter 1", "", `NM-Task-Id: ${taskId}`, `NM-Content-SHA256: ${contentHash}`].join(
+        "\n"
+      )
+    );
   await withTenantTransaction(seed.ctx, async (db) => {
     const callId = createUuidV7();
     const usage = await db.usage.appendUsageEvent({
@@ -798,6 +791,7 @@ async function seedPausedRecoveryEvidence(
       errorCode: null,
       periodMonth: "2026-08-01"
     });
+    if (!prepared) return;
     await db.eventStore.append({
       tenantId: seed.ctx.tenantId,
       projectId: seed.projectId,
@@ -1247,7 +1241,7 @@ describe("WriterGenerationService（真 PG）", () => {
 
   it("已提交 Git 的同 task 恢复在 Rule 后改时使用唯一 v2 起始快照", async () => {
     const seed = await seedWriter();
-    const evidence = await seedPausedRecoveryEvidence(seed);
+    const evidence = await seedRecoveryEvidence(seed);
     await withTenantTransaction(seed.ctx, async (db) => {
       const changed = await db.rules.updateRule({
         ruleId: seed.ruleId,
@@ -1281,7 +1275,7 @@ describe("WriterGenerationService（真 PG）", () => {
 
   it("历史 v1 在途任务没有完整快照时 fail loud，不读取 Git 或伪造审核请求", async () => {
     const seed = await seedWriter();
-    const evidence = await seedPausedRecoveryEvidence(seed, true);
+    const evidence = await seedRecoveryEvidence(seed, { legacy: true });
     const harness = createHarness(seed, { git: evidence.git });
     await expect(
       harness.service.startGeneration(seed.ctx, requestContext(), evidence.command, evidence.commandContext, {
@@ -1297,7 +1291,7 @@ describe("WriterGenerationService（真 PG）", () => {
     "同 task 出现第二条损坏的 v2 起始事实时 fail loud %#",
     async (fields) => {
       const seed = await seedWriter();
-      const evidence = await seedPausedRecoveryEvidence(seed);
+      const evidence = await seedRecoveryEvidence(seed);
       await withTenantTransaction(seed.ctx, (db) =>
         db.eventStore.append({
           tenantId: seed.ctx.tenantId,
@@ -2441,7 +2435,7 @@ describe("WriterGenerationService（真 PG）", () => {
     "recovered commit 在 transition 后遇到$caseName时暂停章节并返回稳定建连前错误",
     async ({ ownerCheckModes, expectedCode, expectedStatus, expectedAuditCode }) => {
       const seed = await seedWriter();
-      const evidence = await seedPausedRecoveryEvidence(seed);
+      const evidence = await seedRecoveryEvidence(seed);
       const lease = createFakeLease({ ownerCheckModes });
       const harness = createHarness(seed, { git: evidence.git, lease });
 
@@ -2494,7 +2488,7 @@ describe("WriterGenerationService（真 PG）", () => {
 
   it("recovered commit 在 transition 后遇到 shutdown 时暂停并返回 done.cancelled", async () => {
     const seed = await seedWriter();
-    const evidence = await seedPausedRecoveryEvidence(seed);
+    const evidence = await seedRecoveryEvidence(seed);
     const ownerBarrier = createTestBarrier();
     const lease = createFakeLease({
       beforeOwnerCheck: (callNo) => (callNo === 2 ? ownerBarrier.wait() : Promise.resolve())
@@ -3084,6 +3078,7 @@ describe("整章生成与作者编辑、确认的并发裁决", () => {
     const usage = createTestBarrier();
     const gateway = createFakeGateway(seed, {
       afterUsage: () => usage.wait(),
+      beforeFailure: () => usage.wait(),
       ...(failure ? { failure } : {})
     });
     const h = createHarness(seed, { gateway, git });
@@ -3241,6 +3236,204 @@ describe("整章生成与作者编辑、确认的并发裁决", () => {
     expect([a.h.lease.acquireCalls, a.h.lease.releaseCalls]).toEqual([1, 1]);
     return paused;
   }
+
+  it.each([
+    { paused: false, duringGit: false, otherChapter: true },
+    { paused: false, duringGit: true, otherChapter: false },
+    { paused: true, duringGit: false, otherChapter: false },
+    { paused: true, duringGit: true, otherChapter: true }
+  ])("同键重领遇到改绑，校验 Git 后终止且只记一次失败 %#", async ({ paused, duringGit, otherChapter }) => {
+    const confirm = vi.fn<() => Promise<void>>();
+    const git = createFakeGit({
+      beforeListCommits: async () => {
+        if (duringGit) await confirm();
+      }
+    });
+    const a = await setup("BACKLOG", undefined, git);
+    const { w } = a.x;
+    a.usage.release();
+    try {
+      const other = otherChapter
+        ? await a.editor.request(
+            w,
+            w.p + "/chapters",
+            { chapter_number: 2, title: "次章", volume_id: w.volume },
+            "chapter.create:" + createUuidV7()
+          )
+        : await a.editor.request(
+            w,
+            w.p + "/rules",
+            { chapter_number: 2, detailed_outline: "另一个安排", volume_id: w.volume },
+            "rule.create:" + createUuidV7()
+          );
+      expect(other.status).toBe(201);
+      const { taskId, commandContext } = await seedRecoveryEvidence(a.seed, { paused, git });
+      const ruleId = otherChapter ? a.seed.ruleId : idOf(other.body);
+      confirm.mockImplementation(async () => {
+        const response = await a.editor.request(
+          w,
+          w.p + "/materials/chapter_plan/" + ruleId + "/confirmations",
+          {
+            revision: 1,
+            chapter_id: otherChapter ? idOf(other.body) : a.seed.chapterId,
+            chapter_revision: otherChapter ? 1 : paused ? 3 : 2
+          },
+          "material.confirm:" + createUuidV7()
+        );
+        expect(response.status).toBe(201);
+      });
+      if (!duringGit) {
+        await confirm();
+        // 新键不能借旧任务的起点越过首次选用检查。
+        expect(await a.generate()).toMatchObject({ status: 404, body: { error_code: "rule.not_found" } });
+        expect(git.readCalls).toBe(0);
+      }
+      const resume = () => a.generate(1, commandContext.idempotencyKey);
+      const first = await resume();
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(first.status).toBe(200);
+      const chunks = WriterSseChunkSchema.array().parse(first.body);
+      expect(chunks.slice(-2)).toMatchObject([
+        {
+          type: "error",
+          task_id: taskId,
+          payload: { error_code: "rule.not_found", params: { rule_id: a.seed.ruleId }, retryable: false }
+        },
+        {
+          type: "done",
+          task_id: taskId,
+          payload: { completion_status: "failed", usage_event_ids: [expect.any(String)] }
+        }
+      ]);
+      expect((await resume()).body).toMatchObject([
+        { type: "progress" },
+        ...chunks.slice(-2).map(({ type, payload }) => ({ type, payload }))
+      ]);
+      expect(await readChapter(a.seed)).toMatchObject({
+        draftSubstate: "paused",
+        revision: 3,
+        gitRef: null,
+        currentVersionId: null
+      });
+      expect(await a.counts()).toMatchObject({ calls: 0, writes: 0, usage: 1, versions: 0, reviews: 0 });
+      expect(
+        await a.editor
+          .sql`select git_ref,payload from event_store where project_id=${w.project} and kind='agent.task_failed'`
+      ).toMatchObject([
+        {
+          git_ref: "d".repeat(40),
+          payload: { task_id: taskId, error_code: "rule.not_found", retryable: false }
+        }
+      ]);
+      expect(
+        await a.editor
+          .sql`select status from idempotency_keys where tenant_id=${w.tenantId} and idempotency_key=${commandContext.idempotencyKey}`
+      ).toEqual([{ status: "failed_final" }]);
+      expect([git.readCalls, a.h.lease.acquireCalls, a.h.lease.releaseCalls]).toEqual([1, 1, 1]);
+      expect((await a.savePaused()).status).toBe(422);
+    } finally {
+      await a.close();
+    }
+  });
+
+  it("写 Git 前临时失败已暂停，改绑重领不得破坏原有的手改依据", async () => {
+    const a = await setup();
+    const { w } = a.x;
+    const first = createHarness(a.seed, {
+      safetyCheck: () => Promise.reject(new Error("提交前检查暂时不可用"))
+    });
+    const key = commandContext();
+    a.usage.release();
+    try {
+      const started = await first.service.startGeneration(w, requestContext(), command(a.seed), key, {
+        onEvent: () => undefined
+      });
+      if (started.kind !== "started") throw new Error("首轮未进入生成");
+      started.acknowledge();
+      await started.completion;
+      expect(first.git.commitCalls).toBe(0);
+      expect(await readChapter(a.seed)).toMatchObject({ draftSubstate: "paused", revision: 3 });
+      const failures = await readEventPayloads(a.seed, "agent.task_failed");
+      expect(failures).toMatchObject([{ task_id: started.taskId, retryable: true }]);
+      const other = await a.editor.request(
+        w,
+        w.p + "/chapters",
+        { chapter_number: 2, title: "次章", volume_id: w.volume },
+        "chapter.create:" + createUuidV7()
+      );
+      const confirm = await a.editor.request(
+        w,
+        w.p + "/materials/chapter_plan/" + a.seed.ruleId + "/confirmations",
+        { revision: 1, chapter_id: idOf(other.body), chapter_revision: 1 },
+        "material.confirm:" + createUuidV7()
+      );
+      expect(confirm.status).toBe(201);
+      const result = await a.generate(1, key.idempotencyKey);
+      expect(WriterSseChunkSchema.array().parse(result.body).slice(-2)).toMatchObject([
+        { type: "error", payload: { error_code: "rule.not_found", retryable: false } },
+        { type: "done", payload: { completion_status: "failed" } }
+      ]);
+      expect((await a.savePaused()).status).toBe(200);
+      expect(await readEventPayloads(a.seed, "agent.task_failed")).toEqual(failures);
+      expect(await a.counts()).toMatchObject({ calls: 0, writes: 0, usage: 1, versions: 0, reviews: 0 });
+    } finally {
+      await first.service.close();
+      await a.close();
+    }
+  });
+
+  it.each(["未准备", "其他提交"] as const)(
+    "改绑重领遇到%s，不得把未核实的文件记为本次提交",
+    async (stage) => {
+      const a = await setup();
+      const { w } = a.x;
+      a.usage.release();
+      try {
+        const { taskId, commandContext, git } = await seedRecoveryEvidence(a.seed, {
+          paused: false,
+          prepared: stage !== "未准备",
+          git: a.h.git
+        });
+        const other = await a.editor.request(
+          w,
+          w.p + "/chapters",
+          { chapter_number: 2, title: "次章", volume_id: w.volume },
+          "chapter.create:" + createUuidV7()
+        );
+        expect(
+          (
+            await a.editor.request(
+              w,
+              w.p + "/materials/chapter_plan/" + a.seed.ruleId + "/confirmations",
+              { revision: 1, chapter_id: idOf(other.body), chapter_revision: 1 },
+              "material.confirm:" + createUuidV7()
+            )
+          ).status
+        ).toBe(201);
+        if (stage === "其他提交") git.setCommitted("另一份", "e".repeat(40), "另一份提交");
+        const response = await a.generate(1, commandContext.idempotencyKey);
+        const failures = await a.editor
+          .sql`select git_ref,payload from event_store where project_id=${w.project} and kind='agent.task_failed'`;
+        if (stage === "未准备") {
+          expect(response.status).toBe(200);
+          expect(WriterSseChunkSchema.array().parse(response.body).slice(-2)).toMatchObject([
+            { type: "error", payload: { error_code: "rule.not_found", retryable: false } },
+            { type: "done", payload: { completion_status: "failed" } }
+          ]);
+          expect(failures).toMatchObject([
+            { git_ref: null, payload: { task_id: taskId, error_code: "rule.not_found" } }
+          ]);
+          expect((await a.savePaused()).status).toBe(200);
+        } else {
+          expect(response).toMatchObject({ status: 409, body: { error_code: "chapter.git_ref_conflict" } });
+          expect(failures).toHaveLength(0);
+        }
+        expect(await a.counts()).toMatchObject({ calls: 0, writes: 0, usage: 1, versions: 0, reviews: 0 });
+      } finally {
+        await a.close();
+      }
+    }
+  );
 
   const phases = [
     { phase: "模型返回前", beforeGit: true, queue: false },
@@ -3453,9 +3646,18 @@ describe("整章生成与作者编辑、确认的并发裁决", () => {
   });
   it("生成明确失败后改写，原请求和新生成都不能再覆盖工作稿", async () => {
     const a = await setup("BACKLOG", { code: "llm.provider_timeout", retryable: true });
-    a.usage.release();
+    const run = a.generate();
     try {
-      expect((await a.generate()).status).toBe(200);
+      await Promise.race([a.usage.entered, run]);
+      await a.editor.sql.begin(async (hold) => {
+        await hold`select id from projects where id=${a.seed.projectId} for update`;
+        a.usage.release();
+        await waitForBlockedBackend(hold);
+        expect(
+          await hold`select id from chapters where id=${a.seed.chapterId} for update skip locked`
+        ).toHaveLength(1);
+      });
+      expect((await run).status).toBe(200);
       expect(await readChapter(a.seed)).toMatchObject({
         status: "DRAFTING",
         draftSubstate: "paused",
@@ -3487,6 +3689,8 @@ describe("整章生成与作者编辑、确认的并发裁决", () => {
         gitRef: null
       });
     } finally {
+      a.usage.release();
+      await Promise.allSettled([run]);
       await a.close();
     }
   });

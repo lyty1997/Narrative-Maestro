@@ -70,6 +70,7 @@ export function startup(
     identity: partition,
     authorised: true,
     exclusive: true,
+    ...(chapter.status === "BACKLOG" && { draftEditable: true }),
     metadata,
     chapter,
     draft,

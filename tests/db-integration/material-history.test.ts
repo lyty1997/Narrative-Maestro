@@ -5,7 +5,7 @@
  */
 
 import { PgMaterialHistory } from "../../packages/core/src/repositories/pg/material-history.ts";
-import { planCopy } from "../../packages/core/src/services/material-snapshot.ts";
+import { manuscriptCopy, planCopy } from "../../packages/core/src/services/material-snapshot.ts";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { createUuidV7 as uuid } from "@narrative-maestro/shared";
@@ -18,6 +18,40 @@ beforeAll(async () => {
   return f.close;
 });
 describe("长期保留作者选定的原件", () => {
+  it("旧快照保留大写会话，重用时只允许同一 UUID 的拼写差异", async () => {
+    const x = await materialBook(f);
+    const id = x.ids.manuscript;
+    const session = "018F0000-ABCD-7000-8000-00000000FACE";
+    await f.sql`update chapters set draft_content_temp='Ab',draft_session_id=${session},draft_revision=2,
+      draft_updated_at=now(),draft_base_chapter_revision=1 where id=${id}`;
+    const row = await f.tx(x.w, (tx) => tx.chapters.findChapterById(id));
+    if (!row) throw new Error("缺少工作稿");
+    const retain = (draftSessionId: string, content: string) =>
+      f.tx(x.w, (tx) => {
+        const copy = manuscriptCopy(row);
+        if (copy.original.kind !== "manuscript") throw new Error("工作稿类型不符");
+        return tx.materials.retain({
+          ...x.w,
+          ...copy,
+          original: { ...copy.original, draftSessionId, content },
+          operation: "manual",
+          name: null,
+          traceId: uuid()
+        });
+      });
+    const legacy = await retain(session, "Ab");
+    expect((await retain(session.replace("FACE", "Face"), "Ab")).snapshotId).toBe(legacy.snapshotId);
+    expect(await x.keep("manuscript", 2)).toMatchObject({
+      status: 201,
+      body: { data: { snapshot_id: legacy.snapshotId } }
+    });
+    await expect(retain(uuid(), "Ab")).rejects.toThrow("原件或来源不一致");
+    await expect(retain(session.toLowerCase(), "ab")).rejects.toThrow("原件或来源不一致");
+    expect(await x.get("manuscript", "/" + legacy.id)).toMatchObject({
+      body: { data: { original: { draft_session_id: session, content: "Ab" } } }
+    });
+  });
+
   it.each(kinds)("%s 主动留稿、清空前保全、再改写后均能按身份找回原文", async (kind) => {
     const x = await materialBook(f);
     const draft = kind === "manuscript";
