@@ -7937,3 +7937,5 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 实现前对照 [PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS) 和 [Node.js 可写流](https://nodejs.org/docs/latest-v22.x/api/stream.html#writablewritechunk-encoding-callback)。隔离实库采用模拟 Git 与模型，Windows 提醒采用受控时钟及模拟连接，未操作真实跨机环境。
 
 Linux、Node 22.22.0 下，首轮全量检查发现开发进程夹具缺少取材关闭方法。补齐并增加排空前取消断言后，单独复跑和最终 `VITEST_MAX_WORKERS=6 pnpm verify` 均通过。全量通过 4,623 项，跳过真实 DeepSeek 测试 1 项。另用独立 PostgreSQL 与 Valkey 运行 24 个不同文件，Writer 与手改 180 项、取材与连接 49 项、授权与材料交叉回归 98 项共 327 项通过。三组均已回收测试专属资源。
+
+推送后 [CI 依赖审计](https://github.com/lyty1997/Narrative-Maestro/actions/runs/52127641336) 报告 [GHSA-mc5p-3gj7-h877](https://github.com/advisories/GHSA-mc5p-3gj7-h877)。只更新 commitlint 间接依赖 es-toolkit 至 1.54.0。冻结安装、依赖树核对及两笔修复提交的 commitlint 校验通过。
