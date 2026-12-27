@@ -105,6 +105,15 @@ export interface SshConnection {
   exchange(body: string): Promise<Buffer>;
   close(): Promise<void>;
 }
+
+// 清理失败只走标准错误，不能覆盖已经核实的业务回执或原请求的失败原因。
+export async function closeSsh(channel: SshConnection): Promise<void> {
+  try {
+    await channel.close();
+  } catch (cause) {
+    console.error(cause instanceof SshFailure ? cause.message : "SSH 退出未核实。");
+  }
+}
 interface Pending {
   resolve(bytes: Buffer): void;
   reject(error: Error): void;
@@ -157,12 +166,16 @@ export function exchangeSsh(
   let pending: Pending | undefined;
   let closing = false,
     exited = false;
+  let forced = false;
   let reap: NodeJS.Timeout | undefined;
   const waitForExit = (): void => {
     if (exited || reap) return;
     // Windows 上 SIGTERM 也会强制终止。先关闭输入，两平台都给 OpenSSH 同样的收尾时间。
     reap = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) {
+        forced = true;
+        child.kill("SIGKILL");
+      }
     }, CLI_SHUTDOWN_MS);
   };
   const fail = (): void => {
@@ -178,13 +191,16 @@ export function exchangeSsh(
     child.stdin.destroy();
     waitForExit();
   };
-  const completed = new Promise<void>((resolve) => {
-    child.once("close", (code) => {
+  // 子进程可能先于调用方 close 退出。先保存结果，等调用方接管时再报告异常。
+  const completed = new Promise<SshFailure | undefined>((resolve) => {
+    child.once("close", (code, cause) => {
       exited = true;
       clearTimeout(reap);
       signal.removeEventListener("abort", fail);
       if (!closing || pending || code !== 0) fail();
-      resolve();
+      if (forced) resolve(new SshFailure("SSH 退出超时，已强制回收。"));
+      else if (code !== 0) resolve(new SshFailure(`SSH 异常退出（${cause ?? String(code)}）。`));
+      else resolve(undefined);
     });
   });
   signal.addEventListener("abort", fail, { once: true });
@@ -227,16 +243,18 @@ export function exchangeSsh(
         child.stdin.write(body + "\n");
       });
     },
-    close() {
+    async close() {
       if (!closing) {
         closing = true;
+        signal.removeEventListener("abort", fail);
         if (pending) fail();
         else {
           child.stdin.end();
           waitForExit();
         }
       }
-      return completed;
+      const failure = await completed;
+      if (failure) throw failure;
     }
   };
 }

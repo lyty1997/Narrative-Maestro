@@ -10,27 +10,51 @@ import type { Writable } from "node:stream";
 import { cliExecutorLabel, type CliProject, type CliOriginal } from "@narrative-maestro/shared";
 import type { Command } from "./commands.ts";
 import type { Result } from "./results.ts";
+import { uncertainWrite } from "./receipts.ts";
 
 // Node 的 process.stdout.destroy() 会保留底层句柄。前台独占 POSIX 输出管道，
 // 让取消直接关闭管道，挂起的写回调才能收敛。文件和终端仍用标准流。
-export function foregroundPrinter(signal: AbortSignal, stop: () => void): (text: string) => Promise<void> {
+export function foregroundPrinter(
+  signal: AbortSignal,
+  stop: () => void
+): {
+  readonly failed: boolean;
+  readonly print: (text: string) => Promise<void>;
+} {
   const stat = process.platform === "win32" ? undefined : fstatSync(1);
   const pipe =
     stat?.isFIFO() || stat?.isSocket() ? new Socket({ fd: 1, readable: false, writable: true }) : undefined;
   const output = pipe ?? process.stdout;
-  output.once("error", stop);
+  // 主动退出也会关闭管道。只把取消前发生的输出错误记为失败，不能向坏流补写错误帧。
+  let failed = false;
+  const fail = () => {
+    if (signal.aborted || failed) return;
+    failed = true;
+    stop();
+  };
+  output.once("error", fail);
   signal.addEventListener(
     "abort",
     () => {
-      output.off("error", stop);
+      output.off("error", fail);
       pipe?.destroy();
     },
     { once: true }
   );
-  return async (text) => {
-    signal.throwIfAborted();
-    await print(text, output);
-    signal.throwIfAborted();
+  return {
+    get failed() {
+      return failed;
+    },
+    print: async (text) => {
+      signal.throwIfAborted();
+      try {
+        await print(text, output);
+      } catch (cause) {
+        fail();
+        throw cause;
+      }
+      signal.throwIfAborted();
+    }
   };
 }
 
@@ -104,6 +128,10 @@ function bookLine(item: CliProject): string {
   return `《${safe(item.title).replace(/\s/gu, " ")}》 · ${new Date(item.updated_at).toLocaleString("zh-CN")} 更新 · 作品编号 ${item.project_id}`;
 }
 const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
+function nextPage(op: "project.list" | "project.search" | "director.history", cursor: string): string {
+  const search = op === "project.search" ? "和原搜索词 q" : "";
+  return `还有下一页。再次运行 ${op.replace(".", " ")}，从标准输入提供单行 JSON，保留原委托编号 session_id${search}，并设置 "op":"${op}" 和 "cursor":${JSON.stringify(cursor)}。`;
+}
 export function explain(
   result: Result,
   action?: Command["op"],
@@ -128,7 +156,7 @@ export function explain(
     if (result.next_cursor)
       output.push(
         single
-          ? "可用 director history 分次查询，把上一页返回的游标放入标准输入。"
+          ? nextPage("director.history", result.next_cursor)
           : "用 director history earlier 查看较早的问答。"
       );
     return output.join("\n\n");
@@ -138,8 +166,12 @@ export function explain(
       return `已提交问题「${safe(result.content)}」。${action === "receipt" ? "请用 " + status + " 核对当前进度。" : "等外部助手回答。"}对话编号 ${result.operation_id}。`;
     return `${cliExecutorLabel(result.executor)} 的回答已保存到 Director 对话。对话编号 ${result.operation_id}。`;
   }
-  if ("items" in result)
-    return result.items.length ? result.items.map(bookLine).join("\n") : "获准的书目中没有找到匹配的作品。";
+  if ("items" in result) {
+    const output = result.items.map(bookLine);
+    if (single && result.next_cursor)
+      output.push(nextPage(action === "project.search" ? action : "project.list", result.next_cursor));
+    return output.join("\n") || "获准的书目中没有找到匹配的作品。";
+  }
   if ("scope" in result && result.scope === "catalog")
     return `已获准查找书名，有效至 ${new Date(result.expires_at).toLocaleString("zh-CN")}。请使用 project list 或 project search${single ? "，书名从标准输入提供" : " 加书名"}。读稿需要重新配对。`;
   if ("project_id" in result && !("scope" in result) && !("contribution_id" in result))
@@ -195,7 +227,12 @@ export function explain(
     return "这个编号对应的是另一份内容。请查看之前的提交记录。";
   if (
     result.error_code === "request.idempotency_in_progress" ||
-    result.error_code === "system.dependency_unavailable"
+    result.error_code === "system.dependency_unavailable" ||
+    ((action === "submit" ||
+      action === "director.chat" ||
+      action === "director.reply" ||
+      action === "receipt") &&
+      uncertainWrite(result.error_code))
   )
     return single
       ? "暂时无法确认结果。若已有未确认的交稿或问答，请用 receipt 查回，原委托编号和原操作号从标准输入提供。请勿重投。"

@@ -5,16 +5,10 @@
  */
 
 import { z } from "zod";
-import {
-  CliKindSchema,
-  CliExecutorSchema,
-  UuidSchema,
-  ERROR_HTTP_STATUS,
-  type CliReceipt
-} from "@narrative-maestro/shared";
+import { CliKindSchema, CliExecutorSchema, UuidSchema, type CliReceipt } from "@narrative-maestro/shared";
 import type { Action } from "../maestro/results.ts";
 import type { FailureResult } from "../maestro/transport.ts";
-import { expectedReceipt, checkReceipt } from "../maestro/receipts.ts";
+import { expectedReceipt, checkReceipt, uncertainWrite } from "../maestro/receipts.ts";
 import { canonicalJson } from "../../packages/core/src/services/json-semantics.ts";
 import { digest } from "./package.ts";
 import { checksum, type Delegation } from "./delegation.ts";
@@ -86,8 +80,7 @@ export function confirm(ref: Delegation, result: CliReceipt): void {
 // 明确拒绝时才解除对下一笔写入的阻止。404 查无回执、服务异常或超时仍按未知处理。
 export function refused(ref: Delegation, action: Action, error: FailureResult): void {
   if (action.op !== "submit" && action.op !== "director.chat" && action.op !== "director.reply") return;
-  if (ERROR_HTTP_STATUS[error.error_code] >= 500 || error.error_code === "request.idempotency_in_progress")
-    return;
+  if (uncertainWrite(error.error_code)) return;
   ref.current((local, row) => {
     if (row.outstanding === action.operation_id) {
       local.remove(key(action.operation_id));

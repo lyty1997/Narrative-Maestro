@@ -53,6 +53,9 @@ export class Reminder {
   get done(): boolean {
     return this.closed;
   }
+  get deadline(): number {
+    return this.until;
+  }
   get revoked(): boolean {
     return this.invalid;
   }

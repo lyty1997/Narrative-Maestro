@@ -65,7 +65,7 @@ async function data<T>(read: Receive, schema: z.ZodType<T>): Promise<T | Failure
   const envelope = await read(z.strictObject({ data: schema, meta }));
   return "error_code" in envelope ? envelope : envelope.data;
 }
-async function history(read: Receive, query: Extract<Action, { op: "director.history" }>) {
+async function history(read: Receive, query: Extract<Action, { op: "director.history" }>, version: 1 | 2) {
   const result = await read(historyPage);
   if ("error_code" in result) return result;
   const { data, page } = result;
@@ -75,7 +75,8 @@ async function history(read: Receive, query: Extract<Action, { op: "director.his
     page.limit !== Math.min(100, query.limit ?? 20) ||
     count > page.limit ||
     page.has_more !== (page.next_cursor !== null) ||
-    (page.has_more && (page.next_cursor === page.cursor || count !== page.limit))
+    (page.has_more &&
+      (page.next_cursor === page.cursor || count === 0 || (version === 1 && count !== page.limit)))
   )
     throw new Error("历史分页不匹配");
   return { ...data, next_cursor: page.next_cursor };
@@ -115,7 +116,7 @@ export async function readResult(command: Action, version: 1 | 2, read: Receive)
     case "context":
       return data(read, CliContextSchema);
     case "director.history":
-      return history(read, command);
+      return history(read, command, version);
     case "director.chat":
     case "director.reply":
       return turn(read, command);

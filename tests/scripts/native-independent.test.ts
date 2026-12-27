@@ -5,11 +5,14 @@
  */
 
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { closeSync, openSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
-import { createUuidV7 as uuid } from "@narrative-maestro/shared";
+import { CliHistorySchema, createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { invocation, InvalidInput, parseAction } from "../../scripts/native/invocation.ts";
 import { Delegation, clearRetired, LostSession } from "../../scripts/native/delegation.ts";
 import { reserve, refused, confirm } from "../../scripts/native/journal.ts";
@@ -18,6 +21,7 @@ import { VaultUnavailable, type Vault } from "../../scripts/native/vault.ts";
 import { EntryChanged } from "../../scripts/native/files.ts";
 import { targets } from "../../scripts/native/targets.ts";
 import { business } from "../../scripts/native/independent.ts";
+import { explain } from "../../scripts/maestro/display.ts";
 import * as launch from "../../scripts/native/reminder-launch.ts";
 import * as transport from "../../scripts/native/session.ts";
 import { knownHost } from "../../scripts/native/ssh.ts";
@@ -34,6 +38,71 @@ import {
 import { sampleDevice } from "./device-sample.ts";
 
 const roots: string[] = [];
+for (const signal of ["SIGTERM", "SIGINT"] as const)
+  it.skipIf(process.platform === "win32")(
+    "独立命令的" +
+      (signal === "SIGTERM" ? "错误" : "正常") +
+      "输出被堵住后，" +
+      signal +
+      " 不等待读端或重写错误",
+    async () => {
+      // exec 前填满匿名管道。保留读端但绝不消费，避免父进程预读或另一笔 Node 写干扰。
+      const child = spawn(
+        "python3",
+        [
+          "-c",
+          `
+import os, sys
+reader, writer = os.pipe()
+os.set_inheritable(reader, True)
+os.dup2(writer, 1)
+os.close(writer)
+os.set_blocking(1, False)
+try:
+    while True:
+        os.write(1, bytes(4096))
+except BlockingIOError:
+    pass
+os.execv(sys.argv[1], sys.argv[1:])
+  `,
+          process.execPath,
+          "--experimental-strip-types",
+          "--input-type=module",
+          "-e",
+          `
+    import { writeSync } from "node:fs";
+    import { independent } from "./scripts/native/independent.ts";
+    import { readRegistration } from "./scripts/native/files.ts";
+    const json = process.argv[2] === "SIGTERM";
+    const result = independent(readRegistration(process.argv[1]), json ? ["invalid"] : ["remote","list"], json);
+    setTimeout(() => writeSync(2, process.listenerCount("SIGTERM") ? "ready" : "not blocked"), 100);
+    process.exitCode = await result;
+  `,
+          isolated().root,
+          signal
+        ],
+        { env: { NODE_ENV: "test", PATH: process.env["PATH"], NODE_NO_WARNINGS: "1" } }
+      );
+      const exited = once(child, "exit");
+      const closed = once(child, "close");
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 5000);
+      try {
+        child.stderr.setEncoding("utf8");
+        expect((await once(child.stderr, "data", { signal: AbortSignal.timeout(4000) }))[0]).toBe("ready");
+        child.kill(signal);
+        expect(await exited).toEqual([1, null]);
+      } finally {
+        child.stdout.resume();
+        child.stderr.resume();
+        await closed;
+        clearTimeout(timeout);
+      }
+    },
+    10000
+  );
+
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -80,6 +149,133 @@ function isolated(entry_id = uuid()) {
   };
   return { row, switched, choose, root, slots, vault, create };
 }
+
+it.runIf(process.platform === "linux")(
+  "原生前台配对已受理但无法写出首帧，关闭连接并返回失败",
+  async () => {
+    const { choose, row, root } = isolated();
+    let accepted = 0;
+    const server = createServer((req, res) => {
+      let text = "";
+      req.setEncoding("utf8").on("data", (chunk: string) => {
+        text += chunk;
+      });
+      req.on("end", () => {
+        const frame: unknown = JSON.parse(text);
+        if (
+          !frame ||
+          typeof frame !== "object" ||
+          !("session_id" in frame) ||
+          !("payload" in frame) ||
+          !frame.payload ||
+          typeof frame.payload !== "object" ||
+          !("pair_code" in frame.payload)
+        ) {
+          res.destroy();
+          return;
+        }
+        accepted++;
+        const data = {
+          session_id: frame.session_id,
+          pair_code: frame.payload.pair_code,
+          pending_until: new Date(Date.now() + 60000).toISOString()
+        };
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data, meta: { trace_id: uuid(), request_id: uuid() } }));
+      });
+    });
+    const full = openSync("/dev/full", "w");
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("缺少模拟服务");
+      choose({ ...row, entry: { ...row.entry, target: { kind: "local", port: address.port } } });
+      const child = spawn(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--input-type=module",
+          "-e",
+          `
+        import { foreground } from "./scripts/native/foreground.ts";
+        import { readRegistration } from "./scripts/native/files.ts";
+        process.exitCode = await foreground(readRegistration(process.argv[1]), true);
+      `,
+          root
+        ],
+        {
+          stdio: ["pipe", full, "pipe"],
+          timeout: 7000,
+          killSignal: "SIGKILL",
+          env: { NODE_ENV: "test", NODE_NO_WARNINGS: "1" }
+        }
+      );
+      let errors = "";
+      child.stderr?.setEncoding("utf8").on("data", (text: string) => {
+        errors += text;
+      });
+      expect(await once(child, "close")).toEqual([1, null]);
+      expect(errors).toBe("");
+      expect(accepted).toBe(1);
+    } finally {
+      closeSync(full);
+      if (server.listening) {
+        const closed = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await closed;
+      }
+    }
+  },
+  10000
+);
+
+it.each(["project.list", "project.search", "director.history"] as const)(
+  "分次中文 %s 的下一页游标能原样传回同一命令",
+  async (op) => {
+    const session_id = uuid();
+    const query = { op, session_id, ...(op === "project.search" && { q: "渡口" }) };
+    const cursor = "aB01-_x";
+    const id = uuid();
+    const origin = { source: "platform", executor: null };
+    const result =
+      op === "director.history"
+        ? CliHistorySchema.parse({
+            conversation_revision: 4,
+            pending_turn: null,
+            messages: [
+              { ...origin, id, sequence: 3, role: "user", reply_to_message_id: null, content: "在哪？" },
+              {
+                ...origin,
+                id: uuid(),
+                sequence: 4,
+                role: "director",
+                reply_to_message_id: id,
+                content: "渡口。"
+              }
+            ]
+          })
+        : {
+            items: Array.from({ length: 20 }, (_, i) => ({
+              project_id: uuid(),
+              title: "渡口" + String(i),
+              updated_at: new Date().toISOString()
+            }))
+          };
+    const display = (next_cursor: string | null) => explain({ ...result, next_cursor }, op, "independent");
+    const match = /"cursor":"([A-Za-z0-9_-]+)"/u.exec(display(cursor));
+    expect(match?.[1]).toBe(cursor);
+    expect(display(null)).not.toContain('"cursor"');
+    const line = JSON.stringify({ ...query, cursor: match?.[1] });
+    expect(
+      await invocation(op.split("."), false, "antigravity", Readable.from([Buffer.from(line)]), false)
+    ).toEqual({
+      session_id,
+      command: { op, cursor, ...(op === "project.search" && { q: "渡口" }) }
+    });
+  }
+);
 
 it("单次帧保留原文，规范化公开编号，拒绝多帧、覆盖字段、错署名与夹带凭据", async () => {
   const run = (cmd: string, data: string | Buffer, jsonl = true) =>

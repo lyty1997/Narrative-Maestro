@@ -4,11 +4,11 @@
  * 文件摘要：以本地字节流和受控时钟核对 SSH 分帧、取消、超时和回收顺序。
  */
 
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, it, vi } from "vitest";
 import { CLI_FRAME_BYTES, CLI_REQUEST_MS, CLI_SHUTDOWN_MS } from "@narrative-maestro/shared";
-import { exchangeSsh, SshFailure } from "../../scripts/native/ssh.ts";
+import { closeSsh, exchangeSsh, SshFailure } from "../../scripts/native/ssh.ts";
 
 function streams() {
   const child = Object.assign(new ChildProcess(), { stdin: new PassThrough(), stdout: new PassThrough() });
@@ -46,6 +46,45 @@ it("一次只发一条，跨缓冲的多字节响应保真。正常关闭等待�
   expect(stopped).not.toHaveBeenCalled();
   expect(vi.getTimerCount()).toBe(0);
 });
+it("真实管道收到完整回执，关闭输入后单独报告子进程的退出码", async () => {
+  const child = spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout); process.exitCode=255"], {
+    shell: false,
+    stdio: "pipe",
+    env: { NODE_ENV: "test" }
+  });
+  const stopped = vi.fn();
+  const session = exchangeSsh(child, new AbortController().signal, stopped);
+  try {
+    expect((await session.exchange("原回执")).toString()).toBe("原回执");
+  } finally {
+    await expect(session.close()).rejects.toThrow("255");
+  }
+  expect(child.exitCode).toBe(255);
+  expect(stopped).not.toHaveBeenCalled();
+});
+
+it.each(["异常退出", "强制回收"])("已收回执后主动关闭，单独报告%s", async (reason) => {
+  vi.useFakeTimers();
+  const { child, session, finish, stopped, kill, sent } = streams();
+  const response = session.exchange("交稿");
+  child.stdout.write("已收到\n");
+  expect((await response).toString()).toBe("已收到");
+  const closed = session.close();
+  if (reason === "强制回收") {
+    vi.advanceTimersByTime(CLI_SHUTDOWN_MS);
+    expect(kill).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+    finish(0);
+  } else finish(255);
+  await expect(closed).rejects.toThrow(reason);
+  const warning = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  await expect(closeSsh(session)).resolves.toBeUndefined();
+  expect(warning).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining(reason === "异常退出" ? "255" : reason)
+  );
+  expect(stopped).not.toHaveBeenCalled();
+  expect(sent).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
 it.each(["取消", "超时", "半帧", "串帧", "超限"])(
   "%s 时只报告一次失败，等待退出后仅强制回收未结束的进程",
   async (kind) => {
@@ -71,7 +110,7 @@ it.each(["取消", "超时", "半帧", "串帧", "超限"])(
       expect(kill).toHaveBeenCalledExactlyOnceWith("SIGKILL");
       finish(1);
     } else expect(kill).not.toHaveBeenCalled();
-    await closed;
+    await expect(closed).rejects.toBeInstanceOf(SshFailure);
     expect(vi.getTimerCount()).toBe(0);
   }
 );

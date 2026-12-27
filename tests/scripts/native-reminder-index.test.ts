@@ -306,6 +306,69 @@ it.each(["project", "catalog"] as const)(
   "前台 %s 确认授权后只用原连接排队核对，关闭时取消尚未发送的请求",
   checkQueue
 );
+it.each([-500, 0, 2000])("失联后在旧截止点偏移 %i 毫秒核实网页续期，只恢复一份调度", async (delay) => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  const { row } = setup(),
+    screen = windowProbe(),
+    control = new AbortController();
+  const session_id = uuid(),
+    grant_id = uuid();
+  const binding = {
+    session_id,
+    assistant: row.entry.assistant,
+    device_name: "测试",
+    mode: "foreground"
+  } as const;
+  const old = new Date(Date.now() + 3000).toISOString();
+  const renewed = new Date(Date.now() + 200000).toISOString();
+  let online = false;
+  const exchange = vi.fn(() => {
+    if (!online) return Promise.reject(new Error("暂时失联"));
+    return Promise.resolve(
+      Buffer.from(
+        JSON.stringify({
+          data: { grant_id, scope: "catalog", binding, expires_at: renewed },
+          meta: { trace_id: uuid(), request_id: uuid() }
+        })
+      )
+    );
+  });
+  const checks = foregroundChecks(
+    {
+      registration: row,
+      session_id,
+      secret: Buffer.alloc(32, 1),
+      signal: control.signal,
+      ssh: { exchange, close: () => Promise.resolve() }
+    },
+    screen.desk
+  );
+  const status = (expires_at: string) =>
+    checks.run(() => Promise.resolve({ scope: "catalog", binding, expires_at }));
+  try {
+    await status(old);
+    await vi.advanceTimersByTimeAsync(3000 + delay);
+    expect(screen.views[0]).toEqual({ kind: "unknown", until: Date.parse(old) });
+    if (delay >= 0) expect(screen.views.at(-1)).toBeUndefined();
+    expect(exchange).toHaveBeenCalledTimes(1);
+    online = true;
+    await checks.run(() => Promise.resolve({ error_code: "system.dependency_unavailable" }));
+    await checks.run(() => Promise.resolve({ state: "pending", pending_until: renewed }));
+    expect(exchange).toHaveBeenCalledTimes(1);
+    await status(renewed);
+    await status(renewed);
+    await vi.advanceTimersByTimeAsync(70000);
+    expect(exchange).toHaveBeenCalledTimes(3);
+    expect(screen.views.slice(1)).toEqual([undefined, { kind: "offer", until: Date.parse(renewed) }]);
+    expect(vi.getTimerCount()).toBe(1);
+  } finally {
+    control.abort();
+    await checks.close();
+  }
+  expect(vi.getTimerCount()).toBe(0);
+  expect(screen.closed).toBe(true);
+});
+
 it("一台写作机失联不阻塞另一份提醒。终端退出不影响独立模式，注销取消读取并回收持锁进程", async () => {
   const { row, other, index, peer } = setup(),
     a = uuid(),

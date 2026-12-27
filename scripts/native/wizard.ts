@@ -21,7 +21,7 @@ import { apply, plan } from "./install.ts";
 import { keygenProgram, matchAnswer, newRequest, privateDirectory, storedRequest } from "./device-request.ts";
 import { offer, publicInput, type Ask } from "./public-files.ts";
 import { checkedBytes, inspect, requireCurrent, sameFile, verifyFiles } from "./files.ts";
-import { knownHost, testConnection, type SshConnection } from "./ssh.ts";
+import { closeSsh, knownHost, testConnection, type SshConnection } from "./ssh.ts";
 import type { Registration } from "./package.ts";
 
 type Match = ReturnType<typeof matchAnswer>;
@@ -82,7 +82,7 @@ async function activate(row: Registration, match: Match, signal: AbortSignal): P
     try {
       await handshake(match, channel, check);
     } finally {
-      await channel.close();
+      await closeSsh(channel);
     }
     check();
     if (!installed) {

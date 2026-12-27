@@ -6,7 +6,7 @@
 
 import { randomBytes } from "node:crypto";
 import { cliExecutorLabel, createUuidV7, CLI_REQUEST_MS, DEVICE_BYTES } from "@narrative-maestro/shared";
-import { print, explain } from "../maestro/display.ts";
+import { foregroundPrinter, explain } from "../maestro/display.ts";
 import type { FailureResult } from "../maestro/transport.ts";
 import type { Action, Result } from "../maestro/results.ts";
 import { lines } from "../maestro/input.ts";
@@ -139,26 +139,30 @@ async function resume(registration: Registration, { session_id, command }: Selec
   }
 }
 
-async function output(jsonl: boolean, value: unknown, label: string, code: number): Promise<number> {
-  await print(jsonl ? JSON.stringify(value) : label);
-  return code;
-}
-
 export async function independent(
   registration: Registration,
   args: string[],
   jsonl: boolean
 ): Promise<number> {
-  const done = (value: unknown, label: string, code = 0) => output(jsonl, value, label, code);
   const controller = new AbortController();
   const { signal } = controller;
   const stop = () => {
     controller.abort();
     process.stdin.destroy();
   };
+  const { print } = foregroundPrinter(signal, stop);
+  const done = async (value: unknown, label: string, code = 0): Promise<number> => {
+    if (signal.aborted) return 1;
+    try {
+      await print(jsonl ? JSON.stringify(value) : label);
+      return code;
+    } catch {
+      // 输出可能只交付了一部分，不能再向同一管道补写第二个结果。
+      return 1;
+    }
+  };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  process.stdout.once("error", stop);
   const timeout = setTimeout(stop, CLI_REQUEST_MS);
   let writing = false;
   try {
@@ -224,6 +228,7 @@ export async function independent(
     const label = op === "auth.logout" ? localOnly : explain(result, op, "independent");
     return await done(result, label, failed ? 1 : 0);
   } catch (e) {
+    if (signal.aborted) return 1;
     if (e instanceof InvalidInput)
       return await done(
         { error_code: e.large ? "request.body_too_large" : "request.validation_failed" },
@@ -245,6 +250,5 @@ export async function independent(
     stop();
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    process.stdout.off("error", stop);
   }
 }

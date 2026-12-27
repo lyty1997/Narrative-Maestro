@@ -141,34 +141,39 @@ export async function failures(row: Registration, cwd: string, run: RunScenario)
   await stop(submit, () => ({ status: 201, data: { ...receipt, executor: "codex_subagent" } }));
   await stop(submit, () => ({ status: 201, data: { ...receipt, operation_id: createUuidV7() } }));
   await stop(submit, () => "disconnect");
-  const received: string[] = [];
-  const output = await run({
-    row,
-    cwd,
-    input: lines([
-      submit,
-      submit,
-      { ...submit, operation_id: createUuidV7() },
-      { ...check, operation_id: createUuidV7() },
-      check,
-      status
-    ]),
-    handle: (cmd, binding) => {
-      received.push(cmd.op);
-      if (cmd.op === "submit") return { status: 503, error_code: "system.dependency_unavailable" };
-      if (cmd.op === "receipt" && cmd.operation_id === submit.operation_id) return { data: receipt };
-      if (cmd.op === "status") return { data: { ...allowed, binding } };
-      throw new Error("未知结果期间收到了无关请求");
-    }
-  });
-  assert.deepEqual(received, ["submit", "receipt", "status"]);
-  const answers = output.trimEnd().split("\n");
-  assert.ok(
-    answers.length === 7 &&
-      answers[1]?.includes("system.dependency_unavailable") &&
-      answers.slice(2, 5).every((l) => l.includes("request.idempotency_in_progress")) &&
-      answers[5]?.includes(receipt.contribution_id) &&
-      answers[6]?.includes(allowed.grant_id)
-  );
-  console.log("断线、旧协议、声明和操作号失配均停止，结果未知仅按原号核对，未重投");
+  for (const failure of [
+    { status: 500, error_code: "system.unknown" },
+    { status: 503, error_code: "system.dependency_unavailable" }
+  ]) {
+    const received: string[] = [];
+    const output = await run({
+      row,
+      cwd,
+      input: lines([
+        submit,
+        submit,
+        { ...submit, operation_id: createUuidV7() },
+        { ...check, operation_id: createUuidV7() },
+        check,
+        status
+      ]),
+      handle: (cmd, binding) => {
+        received.push(cmd.op);
+        if (cmd.op === "submit") return failure;
+        if (cmd.op === "receipt" && cmd.operation_id === submit.operation_id) return { data: receipt };
+        if (cmd.op === "status") return { data: { ...allowed, binding } };
+        throw new Error("未知结果期间收到了无关请求");
+      }
+    });
+    assert.deepEqual(received, ["submit", "receipt", "status"]);
+    const answers = output.trimEnd().split("\n");
+    assert.ok(
+      answers.length === 7 &&
+        answers[1]?.includes(failure.error_code) &&
+        answers.slice(2, 5).every((l) => l.includes("request.idempotency_in_progress")) &&
+        answers[5]?.includes(receipt.contribution_id) &&
+        answers[6]?.includes(allowed.grant_id)
+    );
+  }
+  console.log("断线、旧协议、声明和操作号失配均停止，500 和 503 仅按原号核对，未重投");
 }

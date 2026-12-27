@@ -8,6 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { foregroundPrinter } from "./maestro/display.ts";
 import { sendLegacy } from "./maestro/transport.ts";
+import { guardWrites } from "./maestro/receipts.ts";
 import { terminal } from "./maestro/terminal.ts";
 
 const Options = z
@@ -30,7 +31,8 @@ async function main(): Promise<number> {
     controller.abort();
     process.stdin.destroy();
   };
-  const print = foregroundPrinter(controller.signal, stop);
+  const output = foregroundPrinter(controller.signal, stop);
+  const { print } = output;
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   try {
@@ -49,22 +51,26 @@ async function main(): Promise<number> {
           ].join("\n")
     );
     const connection = { port, secret, signal: controller.signal };
-    return await terminal({
+    const execute = guardWrites(async (command) => {
+      try {
+        return await sendLegacy(connection, command);
+      } catch (cause) {
+        controller.signal.throwIfAborted();
+        // 旧版回环前台允许在原进程按操作号查回，绝不自动重试。
+        if ("operation_id" in command) return { error_code: "system.dependency_unavailable" };
+        throw cause;
+      }
+    });
+    const result = await terminal({
       print,
       signal: controller.signal,
       jsonl,
-      execute: async (command) => {
-        try {
-          return await sendLegacy(connection, command);
-        } catch (cause) {
-          controller.signal.throwIfAborted();
-          // 旧版回环前台允许在原进程按操作号查回，绝不自动重试。
-          if ("operation_id" in command) return { error_code: "system.dependency_unavailable" };
-          throw cause;
-        }
-      }
+      execute,
+      outstanding: execute.outstanding
     });
+    return output.failed ? 1 : result;
   } catch {
+    if (output.failed) return 1;
     if (controller.signal.aborted) return 0;
     await print(
       jsonl

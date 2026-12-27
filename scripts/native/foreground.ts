@@ -9,7 +9,7 @@ import { cliExecutorLabel, createUuidV7, CLI_IDLE_MS, CLI_LIFETIME_MS } from "@n
 import { foregroundPrinter } from "../maestro/display.ts";
 import { terminal } from "../maestro/terminal.ts";
 import { EntryChanged } from "./files.ts";
-import { connectSsh, type SshConnection } from "./ssh.ts";
+import { closeSsh, connectSsh, type SshConnection } from "./ssh.ts";
 import { begin, actions, CommandDeclined } from "./session.ts";
 import { foregroundChecks } from "./reminder-foreground.ts";
 import { recover } from "./reminder-launch.ts";
@@ -32,7 +32,8 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     controller.abort();
     process.stdin.destroy();
   };
-  const print = foregroundPrinter(controller.signal, stop);
+  const output = foregroundPrinter(controller.signal, stop);
+  const { print } = output;
   const idle = setTimeout(stop, CLI_IDLE_MS);
   const end = setTimeout(stop, CLI_LIFETIME_MS);
   process.once("SIGINT", stop);
@@ -68,6 +69,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
       print,
       jsonl,
       assistant: entry.assistant,
+      outstanding: run.outstanding,
       signal: controller.signal,
       execute: async (command) => {
         state.writing =
@@ -80,11 +82,12 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
         idle.refresh();
       }
     });
+    if (output.failed) return 1;
     if (state.disconnected && !result) throw new Error("连接已经断开");
     return result;
   } catch (cause) {
     if (controller.signal.aborted) {
-      if (!state.writing) return 0;
+      if (!state.writing) return output.failed ? 1 : 0;
       console.error("写入结果未知，请在原网页按操作号核对，勿重复提交。");
       return 1;
     }
@@ -117,7 +120,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
   } finally {
     clearTimeout(idle);
     clearTimeout(end);
-    const finished = ssh?.close();
+    const finished = ssh && closeSsh(ssh);
     stop();
     const closed = await Promise.allSettled([finished, reminders?.close()]);
     credentials.secret.fill(0);

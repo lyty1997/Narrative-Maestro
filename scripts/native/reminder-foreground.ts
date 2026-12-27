@@ -33,13 +33,25 @@ export function foregroundChecks(
   }
   const channel = (signal: AbortSignal) =>
     foregroundRenewal({ ...session, signal: AbortSignal.any([signal, session.signal]) }, turn);
-  let task: Reminder | undefined;
+  // 原前台连接只对应同一份委托。重建调度时仍沿用已提醒的截止点。
+  const prompted = new Set<number>();
+  const closing = new Set<Promise<void>>();
+  let active: { task: Reminder; timer: NodeJS.Timeout } | undefined;
   let starting: Promise<void> | undefined;
-  let timer: NodeJS.Timeout | undefined;
+  const retire = () => {
+    if (!active) return;
+    const { task, timer } = active;
+    active = undefined;
+    clearInterval(timer);
+    task.end();
+    const closed = task.settle().finally(() => {
+      closing.delete(closed);
+    });
+    closing.add(closed);
+  };
   const stop = () => {
     stopped = true;
-    clearInterval(timer);
-    task?.end();
+    retire();
   };
   session.signal.addEventListener("abort", stop, { once: true });
   async function start(result: Result) {
@@ -53,35 +65,40 @@ export function foregroundChecks(
       if (stopped || typeof current === "string") return;
       initial = current;
     }
-    let mark: number | undefined;
     const running = new Reminder(initial, {
       channel,
       display: desk.view(),
       claim(value) {
-        if (mark === value) return false;
-        mark = value;
+        if (prompted.has(value)) return false;
+        prompted.add(value);
         return true;
       },
       deadline: () => undefined,
       failed: unavailable
     });
-    task = running;
     let last = Date.now();
-    timer = setInterval(() => {
-      if (running.done) {
-        clearInterval(timer);
-        return;
-      }
+    const timer = setInterval(() => {
+      if (active?.task !== running) return;
       const now = Date.now();
       running.tick(now < last || now - last > 5000);
       last = now;
+      if (running.done) retire();
     }, 1000);
+    active = { task: running, timer };
     running.tick();
+    if (running.done) retire();
   }
   return {
     async run(send: () => Promise<Result>): Promise<Result> {
       const result = await turn(send);
-      if (!task && !starting && !stopped)
+      // 最小查询也可能在两次 tick 之间结束任务。先收回旧定时器，不能等下一秒再处理本次核实。
+      // 作者可能在离线退避的最后一秒已续期。此时旧任务尚未结束，也要按服务器新截止点重新调度。
+      if (
+        active &&
+        (active.task.done || ("binding" in result && Date.parse(result.expires_at) !== active.task.deadline))
+      )
+        retire();
+      if (!active && !starting && !stopped)
         starting = start(result)
           .catch(unavailable)
           .finally(() => {
@@ -93,7 +110,7 @@ export function foregroundChecks(
       stop();
       session.signal.removeEventListener("abort", stop);
       await Promise.allSettled([tail, starting]);
-      await task?.settle();
+      await Promise.allSettled(closing);
       await desk.close();
     }
   };

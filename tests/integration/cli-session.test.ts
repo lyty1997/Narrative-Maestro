@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { CliPairCodeSchema, createUuidV7, type CliAssistant } from "@narrative-maestro/shared";
 import { actions } from "../../scripts/native/session.ts";
+import { explain } from "../../scripts/maestro/display.ts";
 import {
   client,
   notice,
@@ -81,9 +82,13 @@ async function fixture(assistant: CliAssistant = "codex") {
       }
       sent.push({ op: body.data.op, payload: body.data.payload });
       res.writeHead(next.status ?? 200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      if (next.status === 503) {
+      if (next.status && next.status >= 400) {
         res.end(
-          JSON.stringify({ error_code: "system.dependency_unavailable", request_id: id(), trace_id: id() })
+          JSON.stringify({
+            error_code: next.data ?? "system.dependency_unavailable",
+            request_id: id(),
+            trace_id: id()
+          })
         );
         return;
       }
@@ -123,6 +128,70 @@ async function fixture(assistant: CliAssistant = "codex") {
 }
 const cursor = { cursor: null, next_cursor: null, limit: 20, has_more: false };
 
+it.each([
+  [500, "system.unknown"],
+  [503, "gitea.unavailable"],
+  [409, "request.idempotency_in_progress"]
+] as const)("交稿返回 %i %s 后只核对原号，查无回执时仍不重投", async (status, error_code) => {
+  const { responses, send, sent } = await fixture();
+  const input = {
+    op: "submit",
+    basis_id: id(),
+    operation_id: id(),
+    kind: "discussion",
+    text: "结尾"
+  } as const;
+  const query = { op: "receipt", operation_id: input.operation_id } as const;
+  const receipt = {
+    operation_id: input.operation_id,
+    basis_id: input.basis_id,
+    kind: input.kind,
+    chapter_id: null,
+    contribution_id: id(),
+    project_id: id(),
+    executor: "codex",
+    source: "external_cli",
+    created_at: new Date().toISOString()
+  };
+  responses.push(
+    { status, data: error_code },
+    { status: 404, data: "cli.resource_not_found" },
+    { data: receipt },
+    { status: 403, data: "cli.scope_denied" }
+  );
+  const result = await send(input);
+  expect(result).toEqual({ error_code });
+  expect(send.outstanding()).toBe(input.operation_id);
+  const busy = { error_code: "request.idempotency_in_progress" };
+  expect(await send({ ...input, operation_id: id() })).toEqual(busy);
+  expect(await send({ ...query, operation_id: id() })).toEqual(busy);
+  expect(await send(query)).toEqual({ error_code: "cli.resource_not_found" });
+  expect(await send(input)).toEqual(busy);
+  expect(await send(query)).toEqual(receipt);
+  expect(send.outstanding()).toBeUndefined();
+  expect(await send({ ...input, operation_id: id() })).toEqual({ error_code: "cli.scope_denied" });
+  expect(sent.map((c) => c.op)).toEqual(["submit", "receipt", "receipt", "submit"]);
+  expect(explain(result, "submit")).toMatch(/receipt.*不要重复提交/u);
+});
+
+it("写入已发出但回执损坏，原号在调用抛错后仍然有效", async () => {
+  const { responses, send, sent } = await fixture();
+  const input = {
+    op: "submit",
+    kind: "discussion",
+    basis_id: id(),
+    operation_id: id(),
+    text: "原稿"
+  } as const;
+  responses.push({ status: 201, data: {} });
+  await expect(send(input)).rejects.toThrow();
+  expect(send.outstanding()).toBe(input.operation_id);
+  expect(await send({ ...input, operation_id: id() })).toEqual({
+    error_code: "request.idempotency_in_progress"
+  });
+  expect(sent.map((c) => c.op)).toEqual(["submit"]);
+});
+
 it("书目仅发原查询参数，检索和详情严格核对书名与作品号", async () => {
   const { responses, send, sent } = await fixture("claude_code");
   const book = { project_id: id(), title: "一场雨", updated_at: new Date().toISOString() };
@@ -160,11 +229,15 @@ it("允许分享其他助手的原问答，拒绝更换历史署名和游标", a
   responses.push(
     { data, page: cursor },
     { data: { ...data, messages: [q, { ...a, executor: "antigravity" }] }, page: cursor },
-    { data, page: cursor }
+    { data, page: cursor },
+    { data: { ...data, messages: [] }, page: { ...cursor, has_more: true, next_cursor: "older" } },
+    { data, page: { ...cursor, cursor: "older", has_more: true, next_cursor: "older" } }
   );
   await expect(send({ op: "director.history" })).resolves.toEqual({ ...data, next_cursor: null });
   await expect(send({ op: "director.history" })).rejects.toThrow();
   await expect(send({ op: "director.history", cursor: "elsewhere" })).rejects.toThrow("历史分页不匹配");
+  await expect(send({ op: "director.history" })).rejects.toThrow("历史分页不匹配");
+  await expect(send({ op: "director.history", cursor: "older" })).rejects.toThrow("历史分页不匹配");
 });
 
 it("等待确认只接受原期限，一旦获准不能换回待确认或换设备", async () => {

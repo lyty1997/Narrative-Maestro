@@ -21,13 +21,13 @@ import {
   type CliRenewConfirmPayload,
   type CliReceipt
 } from "@narrative-maestro/shared";
-import { checkReceipt, expectedReceipt, type ExpectedReceipt } from "../maestro/receipts.ts";
+import { guardWrites } from "../maestro/receipts.ts";
 import { checkScope, type Approved } from "./scope.ts";
 import { meta, readResult, type Action, type Result } from "../maestro/results.ts";
 import { sendFrame, readResponse, type FailureResult } from "../maestro/transport.ts";
-import { connectSsh, type SshConnection } from "./ssh.ts";
+import { closeSsh, connectSsh, type SshConnection } from "./ssh.ts";
 import { requireCurrent } from "./files.ts";
-import { digest, type Registration } from "./package.ts";
+import type { Registration } from "./package.ts";
 
 export interface Session {
   readonly registration: Registration;
@@ -45,7 +45,7 @@ export async function single<T>(session: Session, send: (channel: Session) => Pr
   try {
     return await send({ ...session, ssh });
   } finally {
-    await ssh.close();
+    await closeSsh(ssh);
   }
 }
 
@@ -161,15 +161,8 @@ export class CommandDeclined extends Error {}
 
 export function actions(session: Session, pendingUntil: string) {
   const { assistant } = session.registration.entry;
-  // 仅保留本次前台的回执摘要，不能因下一条来自主助手就改写先前子代理的声明。
-  const received = new Map<string, string>();
   let active: Approved | undefined;
-  let uncertain: ExpectedReceipt | undefined;
-  return async (input: Action): Promise<Result> => {
-    if (uncertain && (input.op !== "receipt" || input.operation_id !== uncertain.operation_id))
-      return { error_code: "request.idempotency_in_progress" };
-    const command =
-      input.op === "submit" && input.executor === undefined ? { ...input, executor: assistant } : input;
+  return guardWrites(async (command) => {
     if (
       (command.op === "submit" || command.op === "director.reply") &&
       !cliExecutorMatches(assistant, command.op, command.executor)
@@ -177,18 +170,10 @@ export function actions(session: Session, pendingUntil: string) {
       return { error_code: "request.validation_failed" };
     if (active?.scope === "project" && "basis_id" in command && command.basis_id !== active.basis_id)
       return { error_code: "cli.basis_changed" };
-    const { op } = command;
-    const write = op === "submit" || op === "director.chat" || op === "director.reply";
     const result = await runAction(session, command);
     if ("error_code" in result) {
       if (result.error_code === "request.validation_failed")
         throw new CommandDeclined("写作机不接受新版命令");
-      if (
-        write &&
-        (result.error_code === "system.dependency_unavailable" ||
-          result.error_code === "request.idempotency_in_progress")
-      )
-        uncertain = expectedReceipt(command);
       return result;
     }
     if ("state" in result && result.state === "pending") {
@@ -206,14 +191,8 @@ export function actions(session: Session, pendingUntil: string) {
         throw new Error("委托不符");
       active = result;
     } else if ("operation_id" in result) {
-      if (uncertain) checkReceipt(uncertain, result);
       verifyExecutor(session, result);
-      const checksum = digest(JSON.stringify(result));
-      const original = received.get(result.operation_id);
-      if (original && original !== checksum) throw new Error("原回执已更改");
-      received.set(result.operation_id, checksum);
-      uncertain = undefined;
     }
     return result;
-  };
+  }, assistant);
 }
