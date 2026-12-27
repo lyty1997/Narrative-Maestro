@@ -7,7 +7,7 @@
 import { afterEach, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -54,7 +54,8 @@ interface Answer {
   status?: number;
 }
 async function fixture(assistant: CliAssistant = "codex") {
-  const root = mkdtempSync(join(tmpdir(), "nm-524-"));
+  // Windows 的 TEMP 可为短路径。模拟安装器写入的规范路径。
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "nm-524-")));
   roots.push(root);
   const responses: Answer[] = [];
   const sent: { op: string; payload: Record<string, unknown> }[] = [];

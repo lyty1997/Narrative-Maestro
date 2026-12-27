@@ -12,6 +12,7 @@
  * dev-login 写 session，auth-boundary 每请求读 session 验有效性。
  */
 import type { UserId } from "../context.ts";
+import type { AuthorBinding, AuthorInput, SetupOwner, SetupStatus } from "../services/web-author.ts";
 import type { TenantRecord, UserRecord } from "../domain/records.ts";
 
 // dev-login 首次：按 email upsert user（不存在则插入，存在返回现有、不覆盖 name）。
@@ -35,6 +36,11 @@ export interface SessionUserWithTenant {
 }
 
 export interface AuthRepository {
+  authorSetup?(
+    owner: SetupOwner,
+    issue?: { prior: string | null; digest: string }
+  ): Promise<SetupStatus | null>;
+  verifyWebAuthor?(binding: AuthorBinding, input: AuthorInput): Promise<UserId | null>;
   findUserByEmail(email: string): Promise<UserRecord | null>;
   upsertUserByEmail(input: UserUpsert): Promise<UserRecord>;
   createSession(input: SessionInsert): Promise<void>;

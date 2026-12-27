@@ -47,7 +47,7 @@ function members(raw: string): number {
 
 // JSON.parse 丢掉重复键。语法通过后比较字符串外的成员总数，
 // 包含嵌套入口和转义等价的键。原始字节从不按解析结果重新编码后算摘要。
-function uniqueObject<T>(raw: string, schema: z.ZodType<T>): T {
+export function uniqueObject<T>(raw: string, schema: z.ZodType<T>): T {
   const parsed: unknown = JSON.parse(raw);
   const data = schema.parse(parsed);
   if (members(raw) !== members(JSON.stringify(parsed))) throw new Error("含有重复字段");

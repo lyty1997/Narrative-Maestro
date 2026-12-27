@@ -31,7 +31,11 @@ export function checkCliExecutor(
   op: "submit" | "director.reply",
   executor: CliExecutor | undefined
 ) {
-  if (grant.binding && !cliExecutorMatches(grant.binding.assistant, op, executor))
+  if (
+    grant.binding &&
+    "assistant" in grant.binding &&
+    !cliExecutorMatches(grant.binding.assistant, op, executor)
+  )
     throw new DomainError("request.validation_failed");
 }
 

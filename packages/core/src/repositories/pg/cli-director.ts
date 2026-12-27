@@ -50,7 +50,7 @@ function chatReceipt(row: Row): CliQuestionRecord {
   };
 }
 function replyReceipt(row: Row): CliAnswerRecord {
-  const executor = CliExecutorSchema.safeParse(row.executor);
+  const executor = CliExecutorSchema.nullable().safeParse(row.executor);
   if (!row.replyOperationId || !row.assistantMessageId || !row.answeredAt || !executor.success)
     throw new Error("主会话交回记录不完整");
   return {

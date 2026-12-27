@@ -23,6 +23,7 @@ function correctSource(m: { source: string; executor: string | null }) {
 export const PendingQuestionSchema = CliDirectorChatSchema.extend({ turn_id: UuidSchema });
 export type PendingQuestion = z.infer<typeof PendingQuestionSchema>;
 export const CliListedGrantSchema = CliGrantSchema.extend({
+  period_kind: z.literal("creation").optional(),
   pending_turn: PendingQuestionSchema.optional()
 }).refine((g) => !g.pending_turn || (g.director_chat === true && g.pending_turn.basis_id === g.basis_id));
 export type CliListedGrant = z.infer<typeof CliListedGrantSchema>;

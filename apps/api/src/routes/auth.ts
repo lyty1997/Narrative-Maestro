@@ -10,6 +10,10 @@
  * - /api/v1/auth/me（经 auth-boundary，读 c.var 已挂的 user/tenant）：返回 AuthMeResponse。
  */
 import { randomBytes } from "node:crypto";
+import { webAuthorInput, type ValkeyClient } from "@narrative-maestro/core";
+
+import { consume } from "./cli-preview.ts";
+import { RateLimitError } from "../lib/app-error.ts";
 
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -73,6 +77,7 @@ function deleteAuthCookie(
 
 export interface AuthRouteDeps {
   readonly authService: AuthService;
+  readonly valkeyClient?: Pick<ValkeyClient, "eval">;
   readonly config: Readonly<AppConfig>;
 }
 
@@ -80,6 +85,27 @@ export interface AuthRouteDeps {
 export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<AppEnv> {
   const { authService, config } = deps;
   const routes = new Hono<AppEnv>();
+
+  routes.post("/login", async (c) => {
+    const owner = c.get("webBinding");
+    if (!owner || !authService.startWebSession || !deps.valkeyClient) return c.notFound();
+    if (getCookie(c, config.session.cookieName)) throw new AppError("auth.session_already_active");
+    const limiter = deps.valkeyClient;
+    const attempts = await Promise.all(
+      ["device:" + owner.device, "user:" + owner.account].map(async (key) => {
+        const result = await limiter.eval(consume, ["rl:web-author:" + key], ["5", String(5 / 60)]);
+        return z.tuple([z.int().nonnegative(), z.int().nonnegative()]).parse(result)[1];
+      })
+    );
+    const retry = Math.max(...attempts);
+    if (retry > 0) throw new RateLimitError(5, 0, retry);
+    const input = await parseJsonBody(c, webAuthorInput, { strictUtf8: true });
+    const session = await authService.startWebSession(owner, input);
+    if (!session) throw new AppError("auth.session_expired");
+    setSessionCookie(c, config, session);
+    setCsrfCookie(c, config, mintCsrfToken());
+    return ok(c, { user_id: session.userId });
+  });
 
   routes.post("/dev-login", async (c) => {
     if (!config.devCredentials.enabled) {
@@ -114,6 +140,7 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
   routes.post("/logout", async (c) => {
     const token = getCookie(c, config.session.cookieName);
     if (token !== undefined) {
+      if (token.startsWith("wm.") && !c.get("webBinding")) throw new AppError("auth.session_expired");
       await authService.endSession(token);
     }
     // 有无 session 都幂等双清：共享终端的下一位用户不得继承前一登录 epoch 的 CSRF token。

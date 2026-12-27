@@ -23,18 +23,28 @@ export const CliPairPendingSchema = z.strictObject({
   pair_code: CliPairCodeSchema,
   pending_until: IsoDateSchema
 });
-export const CliBindingSchema = z.strictObject({
+export const CliSharedBeginSchema = z.strictObject({
+  pair_code: CliPairCodeSchema,
+  mode: z.literal("independent")
+});
+const legacyBinding = z.strictObject({
   session_id: z.uuidv7(),
   device_name: z.string().min(1),
   assistant: CliAssistantSchema,
   mode: CliModeSchema
 });
-export type CliBinding = z.infer<typeof CliBindingSchema>;
-export type CliBeginPayload = z.infer<typeof CliBeginPayloadSchema>;
-export const CliPreviewRequestSchema = z.strictObject({ pair_code: CliPairCodeSchema });
-export const CliPreviewSchema = CliBindingSchema.omit({ mode: true }).extend({
-  pending_until: IsoDateSchema
+const sharedBinding = legacyBinding.omit({ assistant: true }).extend({
+  sharing: z.literal("device"),
+  mode: z.literal("independent")
 });
+export const CliBindingSchema = z.union([legacyBinding, sharedBinding]);
+export type CliBinding = z.infer<typeof CliBindingSchema>;
+export type CliBeginPayload = z.infer<typeof CliBeginPayloadSchema> | z.infer<typeof CliSharedBeginSchema>;
+export const CliPreviewRequestSchema = z.strictObject({ pair_code: CliPairCodeSchema });
+export const CliPreviewSchema = z.union([
+  legacyBinding.omit({ mode: true }).extend({ pending_until: IsoDateSchema }),
+  sharedBinding.extend({ pending_until: IsoDateSchema })
+]);
 export type CliPreview = z.infer<typeof CliPreviewSchema>;
 const optionalBinding = { binding: CliBindingSchema.nullable() };
 export const CliBoundGrantSchema = CliListedGrantSchema.safeExtend(optionalBinding);
@@ -45,6 +55,7 @@ const bound = { binding: CliBindingSchema };
 export const CliSessionStatusSchema = z.union([
   z.strictObject({ state: z.literal("pending"), pending_until: IsoDateSchema }),
   CliAccessSchema.options[0].safeExtend(bound),
-  CliAccessSchema.options[1].extend(bound)
+  CliAccessSchema.options[1].extend({ binding: legacyBinding }),
+  CliAccessSchema.options[1].extend({ binding: sharedBinding, grant_id: UuidSchema })
 ]);
 export type CliSessionStatus = z.infer<typeof CliSessionStatusSchema>;

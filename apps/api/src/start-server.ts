@@ -43,13 +43,21 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
     // 不读取宿主 SSH 设置，也不能让真实设备连入临时作者和样书。
     if (config.localCliEnabled && bind === undefined) {
       const { openCliTransport } = await import("./cli/transport.ts");
-      transport = await openCliTransport(container.cliService);
+      // 仅供固定清单在进程内调用，复用真实 API 中间件，不解析外部上游地址。
+      transport = await openCliTransport(
+        container.cliService,
+        Object.assign((request: Request) => app.fetch(request), { session: config.session })
+      );
     }
   } catch {
     await container.close();
     throw new Error("受限连接无法核实，请检查本机准备状态");
   }
+  const devicePairing = transport
+    ? (await import("./cli/pairing.ts")).createDevicePairing(container.cliService)
+    : undefined;
   const app = createApp({
+    ...(devicePairing && { devicePairing }),
     authService: container.authService,
     cliService: container.cliService,
     valkeyClient: container.valkeyClient,
@@ -99,6 +107,7 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
       );
     });
     // HTTP 可能还在排空长连接。立即接管套接字关闭的成败，任一失败仍须关闭数据库。
+    devicePairing?.close();
     const drained = Promise.allSettled([transport?.close(), container.cliService.closeContextReads()]);
     server.close((httpErr) => {
       // server.close 回调里再关 container：此刻已无新连接进来，停止 timer、等待任务并 drain socket。

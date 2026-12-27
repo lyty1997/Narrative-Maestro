@@ -1,0 +1,201 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：将工作台流绑定到单次受信连接，只按发布清单调度并在交付前复核归属。
+ */
+
+import type { IncomingHttpHeaders } from "node:http2";
+import { randomBytes } from "node:crypto";
+import { z } from "zod";
+import {
+  CLI_REQUEST_MS,
+  WEB_STREAMS,
+  workbenchMedia,
+  workbenchApi,
+  writerStream,
+  CliOperationIdSchema
+} from "@narrative-maestro/shared";
+
+export const opening = z.strictObject({
+  operation_id: CliOperationIdSchema,
+  origin_id: z.string().regex(/^[a-f0-9]{32}$/u),
+  local_port: z.int().min(1024).max(65535)
+});
+
+// 只能由固定入口根据实际连接和活跃登记提供。没有归属的旧登记返回空。
+export interface WebBinding {
+  readonly instance: string;
+  readonly device: string;
+  readonly fingerprint: string;
+  readonly account: string;
+  readonly tenant: string;
+  readonly generation: string;
+}
+
+export interface WebExchange {
+  readonly trace: string;
+  readonly binding?: WebBinding;
+  readonly input?: {
+    channel: WebChannel;
+    method: string;
+    path: string;
+    headers: IncomingHttpHeaders;
+    body: Buffer;
+  };
+  respond(status: number, headers: Readonly<Record<string, string>>): void;
+}
+export interface WebRoute {
+  readonly method: "GET" | "POST" | "PATCH";
+  readonly path: string;
+  readonly stream: boolean;
+  // 目标由服务端闭包持有。没有从请求拼装连接参数或透传请求头的入口。
+  readonly read: (signal: AbortSignal, exchange?: WebExchange) => AsyncIterable<Uint8Array>;
+}
+
+const fields = ["instance", "device", "fingerprint", "account", "tenant", "generation"] as const;
+
+function requireValid(valid: boolean): asserts valid {
+  if (!valid) throw new Error("工作台通道不可用");
+}
+
+export interface WebChannel {
+  readonly reply: Readonly<{ channel_id: string }>;
+  readonly origin: string;
+  readonly signal: AbortSignal;
+  accepts(account: string, tenant: string): Promise<boolean>;
+  close(): void;
+  deliver(
+    channel: string,
+    method: string,
+    path: string,
+    cancel: AbortSignal,
+    write: (chunk: Uint8Array, signal: AbortSignal) => Promise<void>,
+    exchange?: WebExchange
+  ): Promise<void>;
+}
+
+export async function openWebChannel(
+  input: unknown,
+  connection: AbortSignal,
+  verify: (signal: AbortSignal) => Promise<WebBinding | undefined>,
+  routes: readonly WebRoute[]
+): Promise<WebChannel> {
+  const parsed = opening.safeParse(input);
+  requireValid(parsed.success);
+  connection.throwIfAborted();
+  const { origin_id, local_port } = parsed.data;
+  const verified = await verify(connection);
+  if (!verified) throw Error("工作台通道不可用");
+  const owner = Object.freeze({ ...verified });
+  connection.throwIfAborted();
+  requireValid(fields.every((k) => !!owner[k].trim()));
+  const channel_id = randomBytes(16).toString("hex");
+  const allowed = new Map<string, WebRoute>();
+  for (const route of routes) {
+    const key = route.method + " " + route.path;
+    const segments = route.path.split("/");
+    requireValid(
+      !allowed.has(key) &&
+        !/^\/(?:admin|api\/(?:auth\/dev-login|cli|(?:v1\/)?(?:admin|cli-device-pairing|device-pairing)))(?:\/|$)/iu.test(
+          route.path
+        ) &&
+        segments[0] === "" &&
+        (route.path === "/" ||
+          workbenchMedia(route.path) !== undefined ||
+          segments.slice(1).every((s) => /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/u.test(s)))
+    );
+    allowed.set(key, { ...route });
+  }
+  const lifetime = new AbortController();
+  const signal = AbortSignal.any([connection, lifetime.signal]);
+  let active = 0,
+    streaming = 0;
+  async function check(request: AbortSignal): Promise<void> {
+    request.throwIfAborted();
+    let valid = false;
+    try {
+      const current = await verify(request);
+      valid = !!current && fields.every((k) => owner[k] === current[k]);
+    } finally {
+      if (!valid && !request.aborted) lifetime.abort();
+    }
+    request.throwIfAborted();
+  }
+  return {
+    reply: Object.freeze({ channel_id }),
+    origin: "http://nm-" + origin_id + ".localhost:" + String(local_port),
+    signal,
+    async accepts(account, tenant) {
+      if (signal.aborted || owner.account !== account || owner.tenant !== tenant) return false;
+      await check(signal);
+      return true;
+    },
+    close() {
+      lifetime.abort();
+    },
+    async deliver(channel, method, path, cancel, write, exchange) {
+      const route =
+        allowed.get(method + " " + path) ??
+        (workbenchApi(method, path) ? allowed.get(method + " /web-api") : undefined);
+      const long = route?.stream === true || writerStream(path);
+      // 长流不能耗尽短请求的槽位。一次只拉一块，等待下游完成后再读。
+      requireValid(
+        channel === channel_id &&
+          !!route &&
+          method === route.method &&
+          (path === route.path ||
+            (route.path === "/web-api" &&
+              exchange?.input?.path === path &&
+              exchange.input.method === method)) &&
+          active < WEB_STREAMS &&
+          (!long || streaming < 4)
+      );
+      const finished = new AbortController();
+      const request = AbortSignal.any([signal, cancel, finished.signal]);
+      const idle = setTimeout(() => {
+        finished.abort();
+      }, CLI_REQUEST_MS);
+      active++;
+      if (long) streaming++;
+      try {
+        await check(request);
+        request.throwIfAborted();
+        let response: Parameters<WebExchange["respond"]> | undefined;
+        const meta = exchange && {
+          ...exchange,
+          binding: owner,
+          trace: exchange.trace,
+          respond(...args: Parameters<WebExchange["respond"]>) {
+            requireValid(!response);
+            response = args;
+          }
+        };
+        let sent = false;
+        // 响应头与首段正文同样要经过归属复核。
+        const publish = () => {
+          if (exchange && !sent) {
+            requireValid(!!response);
+            exchange.respond(...response);
+            sent = true;
+          }
+        };
+        for await (const chunk of route.read(request, meta)) {
+          requireValid(chunk.byteLength > 0 && chunk.byteLength <= 65536);
+          await check(request);
+          request.throwIfAborted();
+          publish();
+          await write(chunk, request);
+          request.throwIfAborted();
+          idle.refresh();
+        }
+        await check(request);
+        publish();
+      } finally {
+        clearTimeout(idle);
+        finished.abort();
+        active--;
+        if (long) streaming--;
+      }
+    }
+  };
+}

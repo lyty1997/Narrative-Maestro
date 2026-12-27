@@ -4,6 +4,7 @@
  * 文件摘要：只在首帧按登记公钥核对公开设备，同一连接上仅允许再激活一次。
  */
 
+import { activateRegistered } from "./activation.ts";
 import type { Context } from "hono";
 import { enrollment, transfer, type CliService } from "@narrative-maestro/core";
 import { DEVICE_BYTES, DeviceCheckSchema, type SshDevice } from "@narrative-maestro/shared";
@@ -70,7 +71,7 @@ export function checkingDevice(service: CliService, lookup: () => SshDevice | un
     if (
       input.op !== "device.activate" ||
       tested !== match ||
-      !(await service.pairing.activateDevice(current)) ||
+      !(await activateRegistered(service, current)) ||
       JSON.stringify(lookup()) !== match
     )
       invalid();

@@ -33,8 +33,12 @@ import { csrfProtection } from "./middleware/csrf.ts";
 import { onError } from "./middleware/error-handler.ts";
 import { dynamicJsonBodyLimit } from "./middleware/json-body-limit.ts";
 import { requestContext } from "./middleware/request-context.ts";
+import { browserBinding } from "./cli/web-adapter.ts";
+import { authorSetupRoutes } from "./routes/author-setup.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
+import { devicePairingRoutes } from "./routes/device-pairing.ts";
+import type { DevicePairing } from "./cli/pairing.ts";
 import { createPreviewRoutes, previewRateLimit } from "./routes/cli-preview.ts";
 import { createCliRoutes } from "./routes/cli.ts";
 import {
@@ -51,6 +55,7 @@ import { createRuleRoutes } from "./routes/rules.ts";
 import type { AppEnv } from "./types.ts";
 
 export interface AppDeps {
+  readonly devicePairing?: DevicePairing;
   readonly cliService?: CliService;
   readonly valkeyClient?: Pick<ValkeyClient, "eval">;
   readonly authService: AuthService;
@@ -71,6 +76,12 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
 
   // 管线第一道（§4.1）：request-context（request_id / trace_id / 请求级 logger）。全路由适用。
   app.use("*", requestContext);
+  // body-limit 会替换原始 Request。仅在入口从进程内对象取一次归属，网络请求无法注入。
+  app.use("*", async (c, next) => {
+    const binding = browserBinding(c.req.raw);
+    if (binding) c.set("webBinding", binding);
+    await next();
+  });
 
   const cliEnabled = !deps.config.isProduction && deps.config.localCliEnabled;
   if (cliEnabled && !deps.cliService) throw new Error("本机协作缺少授权服务");
@@ -83,6 +94,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
       ? [
           CLI_GRANT_ACTIVITY_PATH,
           "/api/v1/cli-pair-previews",
+          "/api/v1/cli-device-pairing",
           "/api/v1/cli-catalog-grants/*",
           "/api/v1/projects/:projectId/cli-grants/*",
           "/api/v1/projects/:projectId/cli-contributions/*"
@@ -108,6 +120,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
     "/api/v1/projects/:projectId/director/writings/*",
     "/api/v1/projects/:projectId/catalog",
     "/api/v1/projects/:projectId/materials/*",
+    "/api/v1/account/author-setup",
     "/api/v1/chapters/:chapterId",
     "/api/v1/chapters/:chapterId/*"
   ]) {
@@ -124,6 +137,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   if (cliEnabled) {
     if (!deps.valkeyClient) throw new Error("本机协作缺少预览频控连接");
     app.use("/api/v1/cli-pair-previews", previewRateLimit(deps.valkeyClient));
+    app.use("/api/v1/cli-device-pairing", previewRateLimit(deps.valkeyClient));
   }
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.use("/api/v1/*", guardCliGrantKeys);
@@ -132,10 +146,12 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   if (deps.cliService) app.route("/api/v1/projects", createAuthorHistoryRoutes(deps.cliService));
   if (cliEnabled && deps.cliService) {
     app.route("/api/v1/cli-pair-previews", createPreviewRoutes(deps.cliService));
-    app.route(CLI_GRANT_ACTIVITY_PATH, createActivityRoutes(deps.cliService, deps.config));
-    app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService, deps.config));
+    app.route("/api/v1/cli-device-pairing", devicePairingRoutes(deps));
+    app.route(CLI_GRANT_ACTIVITY_PATH, createActivityRoutes());
+    app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService));
     app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));
   }
+  if (deps.config.authorSetupAdmin) app.route("/api/v1/account/author-setup", authorSetupRoutes(deps));
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
   app.route("/api/v1/projects", createMaterialRoutes(deps.materialService));

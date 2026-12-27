@@ -14,6 +14,7 @@
 import type { HttpBindings, Http2Bindings } from "@hono/node-server";
 import type { RequestContext, TenantContext, TenantRecord, UserRecord } from "@narrative-maestro/core";
 
+import type { WebBinding } from "./cli/web-channel.ts";
 import type { AppLogger } from "./lib/logger.ts";
 
 // 复用 core 的 RequestContext（§3.1 / m1-api-contract §3.2），供本包 middleware 等模块从这里导入。
@@ -23,6 +24,7 @@ export type { RequestContext };
 export interface AppEnv {
   Bindings: Partial<HttpBindings | Http2Bindings>;
   Variables: {
+    webBinding?: WebBinding;
     requestContext: RequestContext;
     logger: AppLogger;
     // 下列三项仅由 auth-boundary 在 /api/v1/* 上设置（其余路由不设）；只有过了 auth-boundary 的

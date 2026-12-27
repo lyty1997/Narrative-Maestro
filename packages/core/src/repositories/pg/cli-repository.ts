@@ -4,6 +4,7 @@
  * 文件摘要：按摘要引导 CLI 身份，租户事务内锁定授权、检查原登录并保存一次性配对。
  */
 
+import { useShared } from "./cli-channel.ts";
 import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -108,6 +109,7 @@ function mapGrant(row: {
 }): CliGrantRecord {
   const g = row.record;
   return {
+    ...(g.periodKind === "creation" && { periodKind: "creation" as const }),
     id: g.id,
     projectId: g.projectId,
     chapterId: g.chapterId,
@@ -146,7 +148,10 @@ export class PgCliRepository implements CliRepository {
         time: cursorTime(grants.createdAt),
         title: projects.title,
         binding: grantBinding(grants),
-        state: list ? sql<string>`public.cli_list_state(${grants.id})` : grantState(grants),
+        state: list
+          ? sql<string>`public.cli_list_state(${grants.id})`
+          : sql<string>`CASE WHEN ${grants.periodKind}='creation'
+              THEN public.cli_list_state(${grants.id}) ELSE ${grantState(grants)} END`,
         inRange: list?.range ? sql<boolean>`${list.range}` : sql<boolean>`true`
       })
       .from(grants)
@@ -160,6 +165,7 @@ export class PgCliRepository implements CliRepository {
       );
   }
   async endPair(source: CliSessionProof, grant: CliEndPrincipal): Promise<boolean> {
+    await useShared(this.tx, source);
     const [row] = await this.tx.execute(sql`SELECT public.cli_end_pair(
       ${source.sessionId}::uuid, ${source.channel?.deviceId ?? null}::uuid, ${source.pairCode}, ${source.proofDigest},
       ${grant.projectId}::uuid, ${grant.grantId}::uuid) AS ended`);
@@ -180,13 +186,34 @@ export class PgCliRepository implements CliRepository {
     return z.boolean().parse(row?.["updated"]);
   }
   async insert(input: CliGrantInsert): Promise<void> {
+    if (input.period && (!input.shared || !input.pairSessionId)) throw new DomainError("cli.scope_denied");
     await prepareHandoff(this.tx, input);
     const fields = await sessionFields(this.tx, input.sessionDigest);
+    const period = input.period;
+    const clock = period
+      ? await this.tx.execute(sql`SELECT date_trunc('milliseconds',clock_timestamp())::text AS issued`)
+      : [];
+    const issued = clock[0]?.["issued"];
+    if (
+      period &&
+      (typeof issued !== "string" || ("until" in period && Date.parse(period.until) <= Date.parse(issued)))
+    ) {
+      throw new DomainError("request.validation_failed");
+    }
     const [created] = await this.tx
       .insert(grants)
       .values({
         id: input.id,
         ...fields,
+        ...(period && {
+          periodKind: "creation",
+          createdAt: sql`${issued}::timestamptz`,
+          lastAuthorActivityAt: sql`${issued}::timestamptz`,
+          expiresAt:
+            "hours" in period
+              ? sql`${issued}::timestamptz + make_interval(hours => ${period.hours}::integer)`
+              : sql`${period.until}::timestamptz`
+        }),
         projectId: input.projectId,
         chapterId: input.chapterId,
         pairCode: input.pairCode,
@@ -203,6 +230,11 @@ export class PgCliRepository implements CliRepository {
       .returning({ id: grants.id })
       .catch(pairConflict);
     if (!created) throw new DomainError("cli.pair_used");
+  }
+  async extend(projectId: string, id: string, expected: string, expires: string) {
+    const [row] = await this.tx.execute(sql`SELECT public.cli_extend_period(
+      ${projectId}::uuid,${id}::uuid,${expected}::timestamptz,${expires}::timestamptz) AS updated`);
+    return row?.["updated"] === true;
   }
   private byCode(pairCode: string) {
     return this.tx

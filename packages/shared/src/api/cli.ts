@@ -25,8 +25,20 @@ const Question = PostgresTextSchema.refine(
 const HistoryIds = z
   .array(UuidSchema.toLowerCase())
   .refine((ids) => ids.length % 2 === 0 && new Set(ids).size === ids.length);
+// 自定义截止按数据库实际签发时刻判断，浏览器时钟不参与授权裁决。
+const GrantInstant = IsoDateSchema.refine((value) => Number.isFinite(Date.parse(value)));
+export const CliGrantPeriodSchema = z.union([
+  z.strictObject({ hours: z.literal([2, 8, 24]) }),
+  z.strictObject({ until: GrantInstant })
+]);
+export type CliGrantPeriod = z.infer<typeof CliGrantPeriodSchema>;
+export const CliGrantExtendSchema = z
+  .strictObject({ expected_expires_at: GrantInstant, expires_at: GrantInstant })
+  .refine((v) => Date.parse(v.expires_at) > Date.parse(v.expected_expires_at));
+
 export const CliGrantRequestSchema = z
   .strictObject({
+    period: CliGrantPeriodSchema.optional(),
     pair_code: CliPairCodeSchema,
     session_id: z.uuidv7().toLowerCase().optional(),
     expected_grant_id: UuidSchema.toLowerCase().nullable().optional(),
@@ -38,6 +50,7 @@ export const CliGrantRequestSchema = z
     chapter_id: UuidSchema.toLowerCase().optional()
   })
   .refine((input) => {
+    if (input.period && !input.session_id) return false;
     if (!input.chapter_id && input.allow.some((kind) => kind !== "discussion")) return false;
     return (
       !input.allow.includes("review_note") ||
@@ -228,7 +241,7 @@ export const CliChatReceiptSchema = TurnReceipt.extend({
 });
 export const CliReplyReceiptSchema = TurnReceipt.extend({
   operation: z.literal("cli.director.reply"),
-  executor: CliExecutorSchema,
+  executor: CliExecutorSchema.optional(),
   user_message_id: UuidSchema,
   assistant_message_id: UuidSchema,
   user_sequence: Revision.positive(),

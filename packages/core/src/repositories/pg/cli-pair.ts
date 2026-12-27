@@ -17,6 +17,7 @@ import type { TenantContext } from "../../context.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type {
   CliEndPrincipal,
+  DeviceOwner,
   CliIdentityReader,
   DeviceStates,
   CliSessionProof,
@@ -24,6 +25,7 @@ import type {
   CliPreviewRecord
 } from "../cli-pair.ts";
 import { enrollment } from "../../services/cli-device.ts";
+import { checkChannel, useShared } from "./cli-channel.ts";
 import { pairConflict } from "./cli-common.ts";
 
 const instant = z.union([z.date(), z.string()]).pipe(z.coerce.date());
@@ -32,17 +34,13 @@ export class PgCliIdentityReader implements CliIdentityReader {
   constructor(private readonly tx: DbTransaction) {}
   async resolveEnd(source: CliSessionProof, operationId: string): Promise<CliEndPrincipal | null> {
     const { channel } = source;
+    await useShared(this.tx, source);
     const [row] = await this.tx.execute(sql`SELECT * FROM public.cli_end_principal(
         ${source.sessionId}::uuid, ${channel?.deviceId ?? null}::uuid, ${source.pairCode}, ${source.proofDigest}, ${operationId}::uuid)`);
-    if (
-      !row ||
-      (channel &&
-        !channel.entries.some((e) => e.entryId === row["entry_id"] && e.assistant === row["assistant"]))
-    )
-      return null;
+    if (!row || !checkChannel(source, row)) return null;
     return {
       actor: { tenantId: UuidSchema.parse(row["tenant_id"]), userId: UuidSchema.parse(row["user_id"]) },
-      entryId: UuidSchema.parse(row["entry_id"]),
+      entryId: UuidSchema.nullable().parse(row["entry_id"]),
       grantId: UuidSchema.parse(row["grant_id"]),
       projectId: UuidSchema.nullable().parse(row["project_id"])
     };
@@ -90,19 +88,35 @@ export class PgCliIdentityReader implements CliIdentityReader {
     ${device.deviceId}::uuid,${device.fingerprint}) AS cleared`);
     return row?.["cleared"] === true;
   }
-  async activateDevice(device: SshDevice): Promise<boolean> {
+  async activateDevice(device: SshDevice, owner?: DeviceOwner): Promise<boolean> {
     const linked = enrollment(device);
     if (!linked) return false;
     const { device_name, hello_public_key } = linked.request.data;
     const [row] = await this.tx.execute(sql`SELECT public.cli_activate_device(
  ${device.deviceId}::uuid,${device.fingerprint},${device_name},${hello_public_key ?? null}) AS active`);
-    return row?.["active"] === true;
+    if (row?.["active"] !== true) return false;
+    if (owner) {
+      const [bound] = await this.tx.execute(sql`SELECT public.cli_bind_device_account(
+        ${device.deviceId}::uuid,${owner.tenantId}::uuid,${owner.userId}::uuid,${owner.loginDigest}) AS bound`);
+      if (bound?.["bound"] !== true) throw new Error("设备归属未核实");
+    }
+    return true;
   }
   async connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null> {
     const [row] = await this.tx.execute(
       sql`SELECT public.cli_connected_device(${fingerprint},${independentSession}::uuid) AS device`
     );
     return UuidSchema.nullable().parse(row?.["device"]);
+  }
+
+  async webOwner(deviceId: string, fingerprint: string): Promise<TenantContext | null> {
+    const rows = await this.tx.execute(
+      sql`SELECT tenant_id, user_id FROM public.cli_web_owner(${deviceId}::uuid,${fingerprint})`
+    );
+    const row = rows[0];
+    return rows.length === 1 && row
+      ? { tenantId: UuidSchema.parse(row["tenant_id"]), userId: UuidSchema.parse(row["user_id"]) }
+      : null;
   }
 
   async resolve(pairCode: string): Promise<TenantContext | null> {
@@ -114,6 +128,18 @@ export class PgCliIdentityReader implements CliIdentityReader {
   }
 
   async begin(source: CliSessionProof, input: CliBeginPayload) {
+    if (!("entry_id" in input)) {
+      if (!source.shared || !source.channel) return null;
+      await useShared(this.tx, source);
+      const [pair] = await this.tx
+        .execute(
+          sql`SELECT public.cli_begin_shared_pair(
+        ${source.sessionId}::uuid,${source.channel.deviceId}::uuid,${source.pairCode},${source.proofDigest}
+      ) AS deadline`
+        )
+        .catch(pairConflict);
+      return instant.nullable().parse(pair?.["deadline"]);
+    }
     if (
       source.channel &&
       input.mode === "foreground" &&
@@ -138,7 +164,21 @@ export class PgCliIdentityReader implements CliIdentityReader {
     return instant.nullable().parse(row?.["deadline"]);
   }
 
-  async preview(code: string): Promise<CliPreviewRecord | null> {
+  async preview(code: string, actor?: TenantContext): Promise<CliPreviewRecord | null> {
+    if (actor) {
+      await useShared(this.tx, { shared: true });
+      const [shared] = await this.tx.execute(
+        sql`SELECT * FROM public.cli_preview_shared_pair(${code},${actor.tenantId}::uuid,${actor.userId}::uuid)`
+      );
+      if (shared)
+        return {
+          sessionId: UuidSchema.parse(shared["session_id"]),
+          deviceName: z.string().min(1).parse(shared["device_name"]),
+          assistant: null,
+          pendingUntil: instant.parse(shared["pending_until"])
+        };
+      await this.tx.execute(sql`SELECT set_config('app.cli_protocol','2',true)`);
+    }
     const [row] = await this.tx.execute(sql`SELECT * FROM public.cli_preview_pair(${code})`);
     return row
       ? {
@@ -152,15 +192,11 @@ export class PgCliIdentityReader implements CliIdentityReader {
 
   async inspect(source: CliSessionProof): Promise<CliPrincipal | null> {
     const { channel } = source;
+    await useShared(this.tx, source);
     const [row] = await this.tx.execute(sql`SELECT * FROM public.cli_pair_principal(
         ${source.sessionId}::uuid,${channel?.deviceId ?? null}::uuid,${source.pairCode},${source.proofDigest}
       )`);
-    if (!row) return null;
-    if (
-      channel !== null &&
-      !channel.entries.some((e) => e.entryId === row["entry_id"] && e.assistant === row["assistant"])
-    )
-      return null;
+    if (!row || !checkChannel(source, row)) return null;
     if (row["pending_until"] !== null) return { pendingUntil: instant.parse(row["pending_until"]) };
     return {
       actor: { tenantId: UuidSchema.parse(row["tenant_id"]), userId: UuidSchema.parse(row["user_id"]) }

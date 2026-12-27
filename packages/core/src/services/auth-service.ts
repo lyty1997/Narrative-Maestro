@@ -11,7 +11,14 @@
  * ensureDefaultTenant 不走 HTTP Idempotency-Key，但必须数据库幂等——并发首次登录靠唯一索引
  * tenant_members(user_id) WHERE role='owner' 兜底（即契约所称「等价机制」，无需 advisory lock）。
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  webSessionKey,
+  type AuthorBinding,
+  type AuthorInput,
+  type SetupOwner,
+  type SetupStatus
+} from "./web-author.ts";
 
 import { createUuidV7 } from "@narrative-maestro/shared";
 
@@ -41,6 +48,11 @@ export interface ResolvedSession {
 }
 
 export interface AuthService {
+  authorSetup?(
+    owner: SetupOwner,
+    prior?: string | null
+  ): Promise<(SetupStatus & { setup_code?: string }) | null>;
+  startWebSession?(binding: AuthorBinding, input: AuthorInput): Promise<AuthSession | null>;
   // §8.4：保证 user 至少有一个 owner tenant，返回其 owner TenantRecord（TenantContext 由 {id, ownerUserId} 派生）；并发幂等靠唯一索引兜底。
   ensureDefaultTenant(user: AuthUser): Promise<TenantRecord>;
   // dev-login：凭证已由 apps/api 校验，这里 upsert user + 建 session，返回 token。
@@ -106,6 +118,20 @@ export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService 
 
   return {
     ensureDefaultTenant,
+    async authorSetup(owner, prior) {
+      // undefined 表示只读，null 只允许首次签发。事务提交后才能交付一次性明文。
+      const code = prior === undefined ? undefined : randomBytes(16).toString("base64url");
+      const row = await deps.withSystemTransaction(async (sys) => {
+        if (!sys.auth.authorSetup) throw Error("账号管理不可用");
+        return sys.auth.authorSetup(
+          owner,
+          prior !== undefined && code
+            ? { prior, digest: createHash("sha256").update(code, "ascii").digest("hex") }
+            : undefined
+        );
+      });
+      return row && code ? { ...row, setup_code: code } : row;
+    },
 
     async startSession(input) {
       const user = await deps.withSystemTransaction((sys) =>
@@ -124,10 +150,23 @@ export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService 
       return { sessionToken, userId: user.id, expires };
     },
 
+    async startWebSession(binding, input) {
+      return deps.withSystemTransaction(async (sys) => {
+        if (!sys.auth.verifyWebAuthor) throw Error("作者登录不可用");
+        const userId = await sys.auth.verifyWebAuthor(binding, input);
+        if (!userId) return null;
+        const sessionToken = "wm." + defaultSessionToken();
+        const expires = new Date(now().getTime() + deps.sessionTtlMs);
+        await sys.auth.createSession({ sessionToken: webSessionKey(sessionToken), userId, expires });
+        return { sessionToken, userId, expires };
+      });
+    },
+
     async resolveSession(sessionToken) {
+      if (sessionToken.startsWith("wb:")) return null;
       // 单 join 一次取回 user + owner tenant（稳态 1 个系统池事务）。
       const resolution = await deps.withSystemTransaction((sys) =>
-        sys.auth.findSessionUserWithOwnerTenant(sessionToken, now())
+        sys.auth.findSessionUserWithOwnerTenant(webSessionKey(sessionToken), now())
       );
       if (resolution === null) {
         return null; // session 无效 / 过期 / user 已删
@@ -136,6 +175,7 @@ export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService 
       if (resolution.tenant !== null) {
         return { user: resolution.user, tenant: resolution.tenant };
       }
+      if (sessionToken.startsWith("wm.")) return null;
       // 自愈兜底：session 有效但用户尚无 owner tenant（登录前建的老 session / bootstrap 漏跑）
       // → 退回补建，避免把用户锁在 401 之外（不埋雷：暴露并修复缺口，而非静默失败）。
       const tenant = await ensureDefaultTenant({
@@ -147,7 +187,8 @@ export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService 
     },
 
     endSession(sessionToken) {
-      return deps.withSystemTransaction((sys) => sys.auth.deleteSession(sessionToken));
+      if (sessionToken.startsWith("wb:")) return Promise.resolve();
+      return deps.withSystemTransaction((sys) => sys.auth.deleteSession(webSessionKey(sessionToken)));
     }
   };
 }

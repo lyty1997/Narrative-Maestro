@@ -38,4 +38,15 @@ export const CliCommandSchema = z.union([
   z.strictObject({ op: z.literal("receipt"), operation_id: CliOperationIdSchema }),
   CliContributionRequestSchema.extend({ op: z.literal("submit"), operation_id: CliOperationIdSchema })
 ]);
-export type CliCommand = z.infer<typeof CliCommandSchema>;
+// 仅已核验 v3 通道允许省略声明，旧版请求仍严格要求 executor。
+export const CliSharedCommandSchema = z.union([
+  CliCommandSchema,
+  CliDirectorReplySchema.omit({ executor: true })
+    .extend({
+      op: z.literal("director.reply"),
+      operation_id: CliOperationIdSchema,
+      turn_id: UuidSchema.toLowerCase()
+    })
+    .transform((value) => ({ ...value, executor: undefined }))
+]);
+export type CliCommand = z.infer<typeof CliSharedCommandSchema>;

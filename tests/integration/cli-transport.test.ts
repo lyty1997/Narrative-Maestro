@@ -4,6 +4,9 @@
  * 文件摘要：独立运行前台工具与真实 Hono 适配器，核对本机请求次数、凭据边界和进程退出。
  */
 
+import { sampleDevice } from "../scripts/device-sample.ts";
+import { writingConnection } from "../../apps/api/src/cli/connection.ts";
+import { permitActivation } from "../../apps/api/src/cli/activation.ts";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -20,7 +23,7 @@ import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { lines, MAX_LINE_BYTES } from "../../scripts/maestro/input.ts";
-import { withTerminal } from "../../scripts/e2e/cli-terminal.ts";
+import { testCli, withTerminal } from "../../scripts/e2e/cli-terminal.ts";
 import { commands, type Command } from "../../scripts/maestro/commands.ts";
 import type { FailureResult } from "../../scripts/maestro/transport.ts";
 
@@ -57,6 +60,7 @@ const cliService: NonNullable<AppDeps["cliService"]> = {
     disableDevice: () => Promise.reject(new Error("旧 CLI 不应禁用设备")),
     clearDevice: () => Promise.reject(new Error("旧 CLI 不应清理设备")),
     pendingDevices: () => Promise.reject(new Error("旧 CLI 不应检查写作机")),
+    webOwner: () => Promise.reject(new Error("旧 CLI 不应查询工作台归属")),
     connectedDevice: () => Promise.reject(new Error("旧 CLI 不应核对设备")),
     begin: () => Promise.reject(new Error("旧 CLI 不应登记新申请")),
     preview: () => Promise.reject(new Error("旧 CLI 不应预览新申请"))
@@ -94,11 +98,61 @@ const cliService: NonNullable<AppDeps["cliService"]> = {
   create: () => Promise.reject(new Error("unexpected create")),
   list: () => Promise.reject(new Error("unexpected list")),
   detail: () => Promise.reject(new Error("旧 CLI 不应查看网页授权")),
+  extend: () => Promise.reject(new Error("unexpected extension")),
   revoke: () => Promise.reject(new Error("unexpected revoke"))
 };
 const valkeyClient: NonNullable<AppDeps["valkeyClient"]> = {
   eval: () => Promise.reject(new Error("旧 CLI 不使用网页预览"))
 };
+it("同一共享设备回执丢失后可按原申请核对，不凭四个入口自动授权", async () => {
+  const { device, test, activate } = sampleDevice(undefined, true);
+  let pending = true;
+  const activateDevice = vi.fn(() => {
+    pending = false;
+    return Promise.resolve(true);
+  });
+  const connectedDevice = vi.fn(() => Promise.resolve(device.deviceId));
+  const service = {
+    ...cliService,
+    pairing: {
+      ...cliService.pairing,
+      activateDevice,
+      connectedDevice,
+      pendingDevices: () => Promise.resolve(pending ? [device.deviceId] : [])
+    }
+  };
+  const channel = () => writingConnection(service, new AbortController().signal, () => device);
+  const check = async () => {
+    const handle = channel();
+    const result = await handle(Buffer.from(JSON.stringify(test)));
+    expect(result.finish).toBe(false);
+    const final = await handle(Buffer.from(JSON.stringify(activate)));
+    expect(final.finish).toBe(true);
+    return final.body.toString("utf8");
+  };
+  expect(await check()).toContain("cli.grant_invalid");
+  const stop = permitActivation(device.deviceId, () => Promise.resolve(true));
+  try {
+    expect(await check()).toContain('"activated":true');
+  } finally {
+    stop();
+  }
+  expect(await check()).toContain('"activated":true');
+  expect(activateDevice).toHaveBeenCalledTimes(1);
+  const result = await channel()(
+    Buffer.from(
+      JSON.stringify({
+        v: 2,
+        session_id: createUuidV7(),
+        proof: Buffer.alloc(32).toString("base64url"),
+        op: "status",
+        payload: {}
+      })
+    )
+  );
+  expect(result.body.toString("utf8")).toContain("cli.grant_invalid");
+  expect(connectedDevice).not.toHaveBeenCalled();
+});
 function api(env: Record<string, string>): Server {
   // 仅走无登录态的边界，任何业务依赖调用都会让本测试失败。
   const app = createApp({ config: loadAppConfig(env), cliService, valkeyClient } as AppDeps);
@@ -141,8 +195,8 @@ async function cli(
   extra: Record<string, string> = {},
   jsonl = true
 ): Promise<{ code: number | null; out: string; err: string }> {
-  const args = ["--silent", "maestro", "--api", origin, ...(jsonl ? ["--jsonl"] : [])];
-  const child = spawn("pnpm", args, {
+  const args = [...testCli.args, "--api", origin, ...(jsonl ? ["--jsonl"] : [])];
+  const child = spawn(testCli.file, args, {
     shell: false,
     env: { NODE_ENV: "test", PATH: process.env["PATH"], HOME: process.env["HOME"], ...extra }
   });
@@ -834,10 +888,23 @@ describe("#410 本机协作", () => {
       const arrived = once(service, "request", { signal: AbortSignal.timeout(7000) });
       child.stdin.write('{"op":"status"}\n');
       const [request] = (await arrived) as [IncomingMessage];
-      const disconnected = once(request.socket, "close", { signal: AbortSignal.timeout(5000) });
-      child.kill("SIGINT");
-      expect((await closed)[0]).toBe(0);
-      await disconnected;
+      // Windows 强制终止子进程，对端可先收到连接重置。两端都必须等到实际关闭。
+      const win = process.platform === "win32";
+      const disconnected = new Promise<void>((resolve, reject) => {
+        const deadline = setTimeout(() => {
+          reject(new Error("取消后套接字未关闭"));
+        }, 5000);
+        request.socket.once("error", (error: NodeJS.ErrnoException) => {
+          if (!win || error.code !== "ECONNRESET") reject(error);
+        });
+        request.socket.once("close", () => {
+          clearTimeout(deadline);
+          resolve();
+        });
+      });
+      expect(child.kill("SIGINT")).toBe(true);
+      const [status] = await Promise.all([closed, disconnected]);
+      expect(status).toEqual(win ? [null, "SIGINT"] : [0, null]);
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
       await closed;
@@ -951,7 +1018,7 @@ describe("#410 本机协作", () => {
     expect(hits).toBe(1);
     const end = await cli(origin, "", {}, false);
     expect(end.code).toBe(0);
-    expect(end.out).toContain("配对码");
+    expect(end.out).toContain("作品分享码");
     expect(end.out).not.toContain("{");
   }, 30000);
 

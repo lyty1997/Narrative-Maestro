@@ -104,7 +104,7 @@ export function turnReceipt(row: CliTurnReceiptRecord): CliTurnReceipt {
         }
       : {
           ...base,
-          executor: row.executor,
+          ...(row.executor !== null && { executor: row.executor }),
           user_message_id: row.clientMessageId,
           assistant_message_id: row.assistantMessageId,
           conversation_revision: row.expectedRevision + 2,
@@ -126,6 +126,7 @@ function pending(row: CliQuestionRecord) {
 export function listedGrant(row: CliListedGrantRecord) {
   return CliListedGrantSchema.parse({
     ...grantResource(row),
+    ...(row.periodKind && { period_kind: row.periodKind }),
     ...(row.pendingTurn && { pending_turn: pending(row.pendingTurn) })
   });
 }

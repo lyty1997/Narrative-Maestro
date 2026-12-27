@@ -8,7 +8,7 @@ import type { CliRenewActive, CliRenewChallengePayload } from "@narrative-maestr
 import type { CliSessionProof } from "./cli-pair.ts";
 
 export interface RenewalTarget {
-  readonly entryId: string;
+  readonly entryId: string | null;
   readonly status: CliRenewActive;
 }
 

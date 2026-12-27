@@ -58,6 +58,11 @@ interface ResponseData {
   readonly cache: string | null;
 }
 export interface CliFixture {
+  setupFor: (author: CliAuthor) => (req: Request) => Promise<Response> | Response;
+  readonly browser: {
+    fetch: (req: Request) => Promise<Response> | Response;
+    session: AppDeps["config"]["session"];
+  };
   readonly cliService: ReturnType<typeof createCliService>;
   readonly valkeyClient: NonNullable<AppDeps["valkeyClient"]>;
   readonly admin: postgres.Sql;
@@ -165,6 +170,15 @@ export async function openCliFixture(
     const origin = `http://127.0.0.1:${address.port}`;
     return {
       admin,
+      setupFor(author) {
+        const setup = createApp({
+          ...deps,
+          valkeyClient: valkey,
+          config: { ...config, authorSetupAdmin: author.userId + ":" + author.tenantId }
+        });
+        return (req) => setup.fetch(req);
+      },
+      browser: { fetch: (req) => app.fetch(req), session: config.session },
       leaseService,
       cliService,
       valkeyClient: valkey,

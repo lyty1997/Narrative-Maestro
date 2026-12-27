@@ -4,7 +4,14 @@
  * 文件摘要：分离无租户的配对身份核验与限定作者、作品的授权记录。
  */
 
-import type { CliBinding, CliExecutor, CliGrantState, CliKind, CliMaterial } from "@narrative-maestro/shared";
+import type {
+  CliBinding,
+  CliExecutor,
+  CliGrantPeriod,
+  CliGrantState,
+  CliKind,
+  CliMaterial
+} from "@narrative-maestro/shared";
 import type { ConversationMessageRecord } from "../domain/records.ts";
 import type { CliIdentityReader, CliSessionProof, CliEndPrincipal } from "./cli-pair.ts";
 import type { CliRenewalRepository } from "./cli-renewal.ts";
@@ -18,12 +25,14 @@ export interface CliTarget {
   readonly hasDraft: boolean;
 }
 export interface CliGrantInput {
+  readonly period?: CliGrantPeriod;
   readonly projectId: string;
   readonly chapterId: string | null;
   readonly directorChat?: true;
   readonly historyMessageIds?: readonly string[];
   readonly pairCode: string;
   readonly pairSessionId?: string;
+  readonly shared?: true;
   readonly expectedGrantId?: string | null;
   readonly question: string;
   readonly materials: readonly CliMaterial[];
@@ -37,6 +46,7 @@ export interface CliGrantInsert extends CliGrantInput {
 }
 
 export interface CliGrantRecord extends CliGrantInsert {
+  readonly periodKind?: "creation";
   readonly state: CliGrantState;
   readonly binding?: CliBinding | null;
   readonly createdAt: Date;
@@ -77,6 +87,7 @@ export interface CliContributionDetailRecord extends CliReceiptRecord {
 export interface CliCatalogInput {
   readonly pairCode: string;
   readonly pairSessionId?: string;
+  readonly shared?: true;
   readonly projectIds: readonly string[];
 }
 export interface CliCatalogInsert extends CliCatalogInput {
@@ -119,7 +130,7 @@ export interface CliReplyInput {
   readonly expectedRevision: number;
   readonly turnId: string;
   readonly content: string;
-  readonly executor: CliExecutor;
+  readonly executor: CliExecutor | null;
 }
 interface TurnBase {
   readonly id: string;
@@ -193,6 +204,7 @@ export interface CliRepository {
   readonly catalog: CliCatalogRepository;
   lockSource(projectId: string | null, grantId: string): Promise<boolean>;
   insert(grant: CliGrantInsert): Promise<void>;
+  extend(projectId: string, id: string, expected: string, expires: string): Promise<boolean>;
   recordActivity(sessionDigest: string, grantId: string, projectId: string | null): Promise<boolean>;
   lockByCode(
     pairCode: string,

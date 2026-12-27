@@ -7,7 +7,7 @@
 import { observe } from "./cli-lock-wait.ts";
 import * as peer from "../../apps/api/src/cli/peer.ts";
 import { sampleDevice } from "../scripts/device-sample.ts";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmdirSync } from "node:fs";
 import { connect } from "node:net";
@@ -418,22 +418,29 @@ linux("移除只断原机的空闲前台及独立授权，另一台的另一本�
     expect((await f.web(two, two.grants, { ...other.grant, question: "第二本" }, grantKey())).status).toBe(
       201
     );
-    expect(
-      (
-        await f.web(
-          one,
-          "/api/v1/cli-catalog-grants",
-          { pair_code: q.code, session_id: q.identity.session_id, project_ids: [one.project] },
-          catalogKey()
-        )
-      ).status
-    ).toBe(201);
+    const denied = await f.web(
+      one,
+      "/api/v1/cli-catalog-grants",
+      { pair_code: q.code, session_id: q.identity.session_id, project_ids: [one.project] },
+      catalogKey()
+    );
+    expect(denied).toMatchObject({ status: 403, body: { error_code: "cli.scope_denied" } });
+    // 新网页不再签发独立书目。只在隔离库内还原旧记录，保留移除设备时的存量撤权对照。
+    await f.cliService.catalog.authorize(
+      { tenantId: one.tenantId, userId: one.userId },
+      createHash("sha256").update(one.token).digest("hex"),
+      { pairCode: q.code, pairSessionId: q.identity.session_id, projectIds: [one.project] },
+      { operationType: "cli.catalog.authorize", idempotencyKey: catalogKey() }
+    );
     const readOther = async () => {
       expect(await b.send(other.frame("context"))).toMatchObject({ data: { question: "第二本" } });
     };
     expect(await a.send(p.frame("context"))).toHaveProperty("data");
     await readOther();
-    expect(await open().send(q.frame("project.list"))).toHaveProperty("data");
+    // 0052 后存量书目仅供本人核对、撤销。独立连接不得沿旧证明重新枚举。
+    const oldCatalog = await open().send(q.frame("project.list"));
+    expect(oldCatalog).toMatchObject({ error_code: "cli.grant_invalid" });
+    expect(oldCatalog).not.toHaveProperty("data");
     const operation_id = createUuidV7();
     expect(
       await a.send(

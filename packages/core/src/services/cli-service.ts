@@ -81,6 +81,14 @@ export interface CliService {
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
   list(ctx: TenantContext, projectId: string, query: PageQuery): Promise<CliGrantPage<CliListedGrantRecord>>;
+  extend(
+    ctx: TenantContext,
+    projectId: string,
+    id: string,
+    expected: string,
+    expires: string,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<CliGrantRecord>>;
   detail(ctx: TenantContext, projectId: string, id: string): Promise<CliListedGrantRecord>;
   revoke(
     ctx: TenantContext,
@@ -251,6 +259,25 @@ export function createCliService(deps: CliServiceDeps): CliService {
         if (!item) throw new DomainError("cli.resource_not_found");
         return item;
       });
+    },
+    extend(ctx, projectId, id, expected, expires, opts) {
+      return deps.withIdempotentUnitOfWork<CliGrantRecord>(
+        ctx,
+        {
+          ...opts,
+          requestHash: computeRequestHash(opts.operationType, { projectId, id, expected, expires }),
+          successStatus: 200,
+          resourceType: "cli_grant",
+          resourceIdOf: (g) => g.id,
+          toSnapshot: deps.toGrantSnapshot
+        },
+        async (tx) => {
+          await checkProject(tx, projectId, "update");
+          if (!(await tx.cli.extend(projectId, id, expected, expires)))
+            throw new DomainError("cli.handoff_changed");
+          return readGrant(tx, projectId, id);
+        }
+      );
     },
     revoke(ctx, projectId, id, opts) {
       return deps.withIdempotentUnitOfWork<CliGrantRecord>(

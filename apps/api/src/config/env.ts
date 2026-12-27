@@ -29,6 +29,10 @@ const EnvSchema = z
       error:
         "必须显式设置 NODE_ENV=development|test|production（#13：不再默认 development，防生产 fail-open）"
     }),
+    AUTHOR_SETUP_ADMIN: z
+      .string()
+      .regex(/^[0-9a-f-]{36}:[0-9a-f-]{36}$/u)
+      .optional(),
     AUTH_DEV_CREDENTIALS_ENABLED: BoolFromEnv,
     LOCAL_CLI_ENABLED: BoolFromEnv,
     DEV_AUTH_EMAIL: z.email().optional(),
@@ -71,6 +75,7 @@ export type DevCredentials =
   | { readonly enabled: false };
 
 export interface AppConfig {
+  readonly authorSetupAdmin?: string;
   readonly isProduction: boolean;
   readonly localCliEnabled: boolean;
   // HTTP server 监听端口（#46：由 zod 校验后的强类型，server.ts 直接用，不再自读 process.env）。
@@ -89,6 +94,7 @@ const CSRF_COOKIE_NAME = "nm.csrf";
 
 export function loadAppConfig(source: Readonly<Record<string, string | undefined>>): AppConfig {
   const env = EnvSchema.parse({
+    AUTHOR_SETUP_ADMIN: source["AUTHOR_SETUP_ADMIN"],
     NODE_ENV: source["NODE_ENV"],
     LOCAL_CLI_ENABLED: source["LOCAL_CLI_ENABLED"],
     AUTH_DEV_CREDENTIALS_ENABLED: source["AUTH_DEV_CREDENTIALS_ENABLED"],
@@ -112,6 +118,7 @@ export function loadAppConfig(source: Readonly<Record<string, string | undefined
         }
       : { enabled: false };
   return {
+    ...(env.AUTHOR_SETUP_ADMIN ? { authorSetupAdmin: env.AUTHOR_SETUP_ADMIN } : {}),
     isProduction,
     localCliEnabled: !isProduction && env.LOCAL_CLI_ENABLED,
     port: env.PORT,

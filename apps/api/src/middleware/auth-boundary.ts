@@ -12,6 +12,7 @@
  * 无 cookie / 无效 / 过期 / session 指向已删 user → auth.session_expired（401）。业务 handler 不再重复验 session。
  */
 import { getCookie } from "hono/cookie";
+
 import { createMiddleware } from "hono/factory";
 import type { MiddlewareHandler } from "hono";
 
@@ -30,8 +31,13 @@ export function authBoundary(
     if (token === undefined || token.length === 0) {
       throw new AppError("auth.session_expired", { logMessage: "缺少 session cookie" });
     }
+    const binding = c.get("webBinding");
+    if (!!binding !== token.startsWith("wm.")) throw new AppError("auth.session_expired");
     const resolved = await authService.resolveSession(token);
-    if (resolved === null) {
+    if (
+      resolved === null ||
+      (binding && (binding.account !== resolved.user.id || binding.tenant !== resolved.tenant.id))
+    ) {
       throw new AppError("auth.session_expired", { logMessage: "session 无效 / 过期 / user 不存在" });
     }
     c.set("sessionUser", resolved.user);

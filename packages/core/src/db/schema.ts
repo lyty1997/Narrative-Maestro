@@ -160,6 +160,21 @@ export const tenantMembers = pgTable(
   (t) => [primaryKey({ columns: [t.tenantId, t.userId] })]
 );
 
+export const webAuthorCredentials = pgTable(
+  "web_author_credentials",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    userId: uuid("user_id").notNull(),
+    setupDigest: text("setup_digest"),
+    setupVersion: uuid("setup_version"),
+    setupUntil: timestamp("setup_until", { withTimezone: true }),
+    salt: text("salt"),
+    passwordDigest: text("password_digest"),
+    algorithm: text("algorithm")
+  },
+  (t) => [primaryKey({ columns: [t.tenantId, t.userId] })]
+);
+
 export const projects = pgTable("projects", {
   id: uuid("id").primaryKey(),
   // 核心业务链 FK 用 RESTRICT（禁用户请求触发 cascade 物理删除；hard purge 走受控 maintenance）。
@@ -693,6 +708,7 @@ export const idempotencyKeys = pgTable("idempotency_keys", {
 });
 
 export const cliGrants = pgTable("cli_grants", {
+  periodKind: text("period_kind").notNull().default("legacy"),
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id").notNull(),
   userId: uuid("user_id").notNull(),

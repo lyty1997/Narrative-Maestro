@@ -9,6 +9,7 @@ import { z } from "zod";
 import { CliRenewActiveSchema, UuidSchema, type CliRenewChallengePayload } from "@narrative-maestro/shared";
 import type { DbTransaction } from "../../db/transaction.ts";
 import { DomainError } from "../../errors.ts";
+import { checkChannel, useShared } from "./cli-channel.ts";
 import type { CliSessionProof } from "../cli-pair.ts";
 import type { CliRenewalRepository, RenewalRef, RenewalTarget, RenewalMaterial } from "../cli-renewal.ts";
 
@@ -21,12 +22,9 @@ function proof(source: CliSessionProof) {
 export class PgCliRenewalRepository implements CliRenewalRepository {
   constructor(private readonly tx: DbTransaction) {}
   async target(source: CliSessionProof): Promise<RenewalTarget> {
+    await useShared(this.tx, source);
     const [r] = await this.tx.execute(sql`SELECT * FROM public.cli_renewal_status(${proof(source)})`);
-    if (
-      !r ||
-      !source.channel?.entries.some((e) => e.entryId === r["entry_id"] && e.assistant === r["assistant"])
-    )
-      throw new DomainError("cli.grant_invalid");
+    if (!r || !checkChannel(source, r)) throw new DomainError("cli.grant_invalid");
     const status = CliRenewActiveSchema.parse({
       scope: r["scope"],
       grant_id: r["grant_id"],
@@ -34,18 +32,19 @@ export class PgCliRenewalRepository implements CliRenewalRepository {
       binding: {
         session_id: source.sessionId,
         device_name: r["device_name"],
-        assistant: r["assistant"],
+        ...(source.shared ? { sharing: "device" } : { assistant: r["assistant"] }),
         mode: r["mode"]
       },
       ...(r["scope"] === "project" && { title: r["title"] })
     });
-    return { entryId: UuidSchema.parse(r["entry_id"]), status };
+    return { entryId: UuidSchema.nullable().parse(r["entry_id"]), status };
   }
   async challenge(
     source: CliSessionProof,
     input: CliRenewChallengePayload,
     request: { fresh: Buffer } | { id: string }
   ): Promise<RenewalMaterial> {
+    await useShared(this.tx, source);
     const [r] = await this.tx.execute(sql`SELECT allowed,challenge_id,encode(raw_bytes,'hex') AS raw,
     challenge_until,grant_until,public_key FROM public.cli_renewal_challenge(
       ${proof(source)},${input.grant_id}::uuid,${input.operation_id}::uuid,
@@ -68,6 +67,7 @@ export class PgCliRenewalRepository implements CliRenewalRepository {
     };
   }
   async consume(source: CliSessionProof, input: RenewalRef, bytes: Buffer): Promise<Date> {
+    await useShared(this.tx, source);
     const [r] = await this.tx.execute(sql`SELECT extended_until FROM public.cli_consume_renewal(
     ${proof(source)},${input.grant_id}::uuid,${input.operation_id}::uuid,${input.challenge_id}::uuid,decode(${bytes.toString("hex")},'hex')
   )`);

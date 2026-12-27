@@ -8,7 +8,15 @@
  * AuthRepository 的 PG 实现（方案甲）。跑在 withSystemTransaction（system_role，BYPASSRLS）——
  * sessions / users 是全局无 RLS 表，登录期还没 tenantId。Drizzle 带类型查询，schema 镜像见 db/schema.ts。
  */
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
+import {
+  verifyAuthor,
+  type AuthorBinding,
+  type AuthorInput,
+  type SetupOwner,
+  type SetupStatus
+} from "../../services/web-author.ts";
+import { UuidSchema } from "@narrative-maestro/shared";
 
 import { sessions, tenantMembers, tenants, users } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
@@ -17,6 +25,67 @@ import type { AuthRepository, SessionInsert, SessionUserWithTenant, UserUpsert }
 
 export class PgAuthRepository implements AuthRepository {
   constructor(private readonly tx: DbTransaction) {}
+
+  async authorSetup(
+    { tenant, account }: SetupOwner,
+    issue?: { prior: string | null; digest: string }
+  ): Promise<SetupStatus | null> {
+    const result = issue
+      ? await this.tx.execute(sql`SELECT version_id,deadline, false AS expired, false AS configured
+          FROM public.issue_author_setup(${tenant}::uuid,${account}::uuid,${issue.prior}::uuid,${issue.digest})`)
+      : await this.tx.execute(sql`SELECT a.setup_version AS version_id,a.setup_until AS deadline,
+            a.setup_until<=clock_timestamp() AS expired,a.password_digest IS NOT NULL AS configured
+          FROM public.tenant_members m JOIN public.tenants t ON t.id=m.tenant_id
+          LEFT JOIN public.web_author_credentials a USING(tenant_id,user_id)
+          WHERE m.tenant_id=${tenant}::uuid AND m.user_id=${account}::uuid AND m.role='owner' AND t.owner_user_id=m.user_id`);
+    const row = result[0];
+    if (!row) return null;
+    if (row["version_id"] === null)
+      return { state: row["configured"] ? "configured" : "unset", version: null, expires_at: null };
+    return {
+      state: row["expired"] ? "expired" : "pending",
+      version: UuidSchema.parse(row["version_id"]),
+      expires_at: new Date(String(row["deadline"])).toISOString()
+    };
+  }
+
+  async verifyWebAuthor(binding: AuthorBinding, input: AuthorInput) {
+    const { tenant, account, device, fingerprint } = binding;
+    const owner = sql`EXISTS(SELECT FROM public.cli_web_owner(${device}::uuid,${fingerprint}) AS o
+        WHERE o.tenant_id=a.tenant_id AND o.user_id=a.user_id)`;
+    const rows = await this.tx
+      .execute(sql`SELECT a.setup_digest,a.salt,a.password_digest FROM public.web_author_credentials a
+       JOIN public.users u ON u.id=a.user_id JOIN public.tenant_members m USING(tenant_id,user_id)
+       WHERE a.tenant_id=${tenant}::uuid AND a.user_id=${account}::uuid AND u.email=${input.email}
+       AND m.role='owner' AND ${owner} FOR UPDATE OF a FOR SHARE OF m,u`);
+    const row = rows[0];
+    const proof = await verifyAuthor(
+      input,
+      row
+        ? {
+            setup: row["setup_digest"] as string | null,
+            salt: row["salt"] as string | null,
+            digest: row["password_digest"] as string | null
+          }
+        : undefined
+    );
+    if (!proof) return null;
+    if (input.setup_code !== undefined) {
+      const updated = await this.tx.execute(sql`UPDATE public.web_author_credentials AS a
+          SET setup_digest=NULL,setup_until=NULL,setup_version=NULL,salt=${proof.salt},password_digest=${proof.digest},algorithm='argon2id-v19-m19456-t2-p1'
+          WHERE tenant_id=${tenant}::uuid AND user_id=${account}::uuid AND setup_until>clock_timestamp() AND ${owner}
+          RETURNING user_id`);
+      if (updated.length !== 1) return null;
+    } else if (
+      !(
+        await this.tx.execute(
+          sql`SELECT FROM public.cli_web_owner(${device}::uuid,${fingerprint}) WHERE tenant_id=${tenant}::uuid AND user_id=${account}::uuid`
+        )
+      ).length
+    )
+      return null;
+    return UuidSchema.parse(account);
+  }
 
   async findUserByEmail(email: string): Promise<UserRecord | null> {
     const rows = await this.tx.select().from(users).where(eq(users.email, email)).limit(1);
@@ -84,5 +153,7 @@ export class PgAuthRepository implements AuthRepository {
 
   async deleteSession(sessionToken: string): Promise<void> {
     await this.tx.delete(sessions).where(eq(sessions.sessionToken, sessionToken));
+    await this.tx.execute(sql`SELECT public.cli_revoke_login(
+      encode(sha256(convert_to(${sessionToken}::text,'UTF8')),'hex'))`);
   }
 }

@@ -13,6 +13,7 @@
 export * from "./api/common.ts";
 export * from "./cli.ts";
 export * from "./cli-connection.ts";
+export * from "./web-workbench.ts";
 export * from "./api/cli.ts";
 export * from "./api/cli-session.ts";
 export * from "./api/cli-commands.ts";

@@ -53,7 +53,7 @@ it("不同登录中的旧网页不能静默换人，已核对的网页才能交�
         "cli.catalog.authorize:" + createUuidV7()
       )
     ).status
-  ).toBe(400);
+  ).toBe(403);
   const stale = await f.web(b, b.grants, { ...next.grant, expected_grant_id: null }, grantKey());
   const replace = await f.web(b, b.grants, { ...next.grant, expected_grant_id: id }, grantKey());
   const replay = await f.web(a, a.grants, body, key);

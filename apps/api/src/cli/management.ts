@@ -4,6 +4,7 @@
  * 文件摘要：只为本机管理端核对登记，禁用单台设备后切断对应连接，并单独清理委托。
  */
 
+import { inFlight } from "./activation.ts";
 import type { Socket } from "node:net";
 import type { CliService } from "@narrative-maestro/core";
 import {
@@ -14,6 +15,7 @@ import {
 } from "@narrative-maestro/shared";
 
 export async function writerStatus(service: CliService, registry: SshRegistry): Promise<Buffer | undefined> {
+  if (registry.devices.some((d) => inFlight(d.deviceId))) return;
   const states = await service.pairing.deviceStates(registry);
   if (!states) return;
   const { pending, disabled } = states;
