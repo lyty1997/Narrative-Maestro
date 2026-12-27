@@ -145,6 +145,12 @@ revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revisio
 | `graph.patch_merged` | `{ pending_patch_id, merged_entities, cause_event_id → chapter.approved }`（同次送审并明确采纳的路径） |
 | `graph.patch_discarded` | `{ pending_patch_id, reason }` |
 
+#### 外部图谱决定
+
+**#348 M1 已确认设计。** 外部任务提交后由知识图谱服务写 `graph.patch_created`，元数据关联任务、提案、原章和来源版本。另增 `graph.patch_decided`，每次网页决定写一次，载荷为 `{pending_patch_id, decision_id, patch_revision, graph_revision, chapter_revision, items:[{item_id, decision, target_id?}]}`。归属、作者和追踪号由服务端注入。仅记录引用与决定，不写凭据、原文或提示词。与[决定事务](repository-and-transaction-contract.md)共同提交。重放不重复发事件。
+
+外部部分采纳以逐项决定为准，投影按决定和条目去重。仅搁置或拒绝不形成事实，不伪造 `chapter.approved` 或同次审核因果。上表原合并与丢弃事件保留给原流程，不为同一外部决定双发。
+
 [自主定稿与旧作确认](../../frontend/editor-and-author-mode.md)可能没有报告。[图谱候选核对](../agents/graphbuilder-spec.md)须区分原文批准与推断采纳。无同次报告或事后抽取时，合并需追溯本次原件、候选范围和作者选择，不得伪造 `review.user_decided`、报告编号或沿用旧 `chapter.approved` 代签。新增事件、因果引用和事务边界待确认。
 
 ### 4.4 review.* — 审核流程

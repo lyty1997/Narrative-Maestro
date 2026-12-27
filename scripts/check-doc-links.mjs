@@ -86,7 +86,7 @@ function parseHeadings(absFile) {
   const sections = new Set();
   /** @type {Set<string>} */
   const slugs = new Set();
-  const lines = readFileSync(absFile, "utf8").split("\n");
+  const lines = readFileSync(absFile, "utf8").split(/\r?\n/);
   for (const line of lines) {
     const m = /^#{1,6}\s+(.*)$/.exec(line);
     if (m === null) continue;
@@ -136,7 +136,7 @@ const warns = [];
  * @param {string} f
  * @returns {string}
  */
-const rel = (f) => relative(REPO_ROOT, f);
+const rel = (f) => relative(REPO_ROOT, f).replaceAll("\\", "/");
 
 const MD_REF = /([A-Za-z0-9_][\w./-]*\.md)(\s*§\s*(\d+(?:\.\d+)*))?/g;
 const MD_LINK = /\]\(([^)]+)\)/g;
@@ -155,7 +155,7 @@ const isPlaceholder = (base) =>
 for (const file of allDocs) {
   // archive/ 是 append-only 工程历史（README 规定不回写），其引用本就指向已删文件/旧章节号，不参与漂移检查
   if (rel(file).startsWith("docs/archive/")) continue;
-  const lines = readFileSync(file, "utf8").split("\n");
+  const lines = readFileSync(file, "utf8").split(/\r?\n/);
   lines.forEach((line, i) => {
     const ln = i + 1;
     for (const m of line.matchAll(MD_REF)) {

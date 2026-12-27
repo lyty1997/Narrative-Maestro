@@ -97,13 +97,17 @@ Phase 1 的核心目标是：
 | 作者动作 | 允许的行为 | 必须排除的行为 |
 |---|---|---|
 | 在手机上记灵感或添加待办 | 保存、同步、提醒。作者可主动使用平台 AI 或自行打开厂商官方远程入口 | 从笔记、待办、重连或文件变化推断模型调用授权 |
-| [作者主动使用外部 Agent #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) | 作者授权检索书目和阅读材料。当前 Codex 可自行或委派子代理承担 Director，与网页共享主会话、交回候选和审阅建议 | 产品直接启动、反向调度或控制第三方 Agent，代管个人订阅登录态，自动批准，隐性追加平台审核费用 |
+| [作者主动使用外部 Agent #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) | 作者按书授权，助手仅检索有效分享并阅读获准材料。MCP 主入口支持宿主分配角色、共享主会话、取材和交回候选，作者在网页决定 | 产品直接启动、反向调度或控制第三方 Agent，代管个人订阅登录态，自动批准，隐性追加平台审核费用 |
 | [可选本地常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) | 监听作者选定的 Markdown，双向同步、本地缓存与索引、提醒。可配合 Obsidian、VS Code、Typora | 静默覆盖别处新稿、跨账号索引、擅自切换作品、因文件内容执行指令 |
 
 - 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。M1 先验当前 Codex 主动调用项目 CLI 及网页回读。外部建议注明来源，不能替代正式审核、作者批准或真实模型计量。[配对和权限](cross-cutting/security-boundary.md)与[业务接口](backend/api/m1-api-contract.md)分别定义。会员权益另定。
-- **#348 产品和技术契约已确认，按子项验收。** [独立客户端](backend/services/agent-tools-spec.md#35-发现与连接提案)提供持续输入和分次命令。安装时按所选助手登记官方 Skill 与固定工具。客户端经[受限 SSH](cross-cutting/security-boundary.md#22-两台自管机器提案)访问自管 Linux 写作机。业务接口保持回环，作品、登录和最终权限裁决留在写作机。MCP 另议。
-- 设备登记只建立连接。作者在写作机网页决定分享范围。[单书交接](backend/api/m1-api-contract.md#单书交接和委托绑定)成功后旧权限立即失效，失败保留原状。每本书最多一份有效授权，Codex 与其隔离子代理共用，回答和贡献逐条标示声明来源。换书、换助手均不隐式迁移授权。
-- [连续一小时无操作自动收回](cross-cutting/security-boundary.md#作者离开后自动收回授权)按书和书目分别计算。Windows 提醒程序只在协作期间运行，需本人确认才延时，不随系统登录启动。原登录失效、设备移除和手动撤回优先。详见[交付顺序与证据](implementation-plan.md#348-m1-增补验收)。
+- **#348 MCP 主入口（已确认设计）。** [宿主](backend/services/agent-tools-spec.md#mcp-主入口与角色分工)创建子代理。主助手经本地 stdio 调用单份原生程序，程序复用 v2 已配对设备、系统安全存储和 v3 受限业务通道。写作机按[接口](backend/api/m1-api-contract.md#外部写作工具契约)调用原领域服务，网页读取同一组任务、稿件与章节事实。协议进程不持有唯一业务状态。CLI 保留管理及兼容能力，Skill 与角色模板按需安装。M1a 独立安装，M1b 按[同书独占审核](backend/agents/reviewer-spec.md#同书独占审核)交外部整章流程，M1c 正式章节事实由 PostgreSQL 承载，AGE 多跳与可视化仍属 M2。
+- **#348 按书共享，产品方向已确认。** [客户端](backend/services/agent-tools-spec.md#按书共享委托与租户隔离)按系统用户安装一次，Skill 可多选、后装或不装。一个服务实例可有多个租户，一个租户可有多个成员。M1 沿用一用户一租户和自建写作机，固定一个空间时仍从登录解析租户及用户。模型、宿主和助手名称均不作为权限主体。
+- **#348 设备登录体验已确认。** 在[首次登录](backend/services/agent-tools-spec.md#用-auth-登录写作机)期间，拟按作者请求临时开放仅处理设备配对的私网入口，由本机受限组件完成登记。写作业务继续走原有受限 SSH。
+- 设备登记只建立连接。网页按当前工作空间、账号、设备和作品批准材料与操作。同一作者在该租户下对每本书至多一份有效授权。[分次调用](backend/services/agent-tools-spec.md#有效委托期间无感调用)允许更换助手及重启后继续。[交接](backend/api/m1-api-contract.md#单书交接和委托绑定)只在替换授权时发生。逐条保留客户端自报来源，未声明显示“外部助手”。
+- **SaaS 演进边界。** 自建与未来云服务共用租户、成员、单书授权和审计语义，连接与登录适配分开。[公网前置条件](cross-cutting/security-boundary.md#saas-开放前的隔离条件)另验。#348 不开放公网 CLI、不交付团队管理或商业计费。
+- [单次创作授权](cross-cutting/security-boundary.md#作者离开后自动收回授权)按书指定截止，独立于网页会话自然过期。仅本人可延长，取消周期性验证和提醒驻留。 自然到期关闭取材与新工作，已登记的外部任务可[不限时收尾](backend/services/agent-tools-spec.md#创作授权到期时的在途任务)。主动撤权立即终止。
+- **#348 M1a Windows 体验已确认，网关修订已确认。** [轻量托盘](frontend/director-and-author.md#windows-托盘与作品授权管理348-已确认)在默认浏览器打开[完整现有工作台](frontend/m1-frontend-contract.md#windows-跨机工作台验收)或指定申请。[Windows 仅回环 Web 网关](cross-cutting/security-boundary.md#windows-浏览器专用-web-入口)处理网页明文，经配对 SSH 专用通道承载同源页面、资源、API 和事件流。自部署无须域名或证书，云端独立，保留 Linux 回环与禁止通用转发。设备准入、作者登录、单书 MCP 权限分开。工作台连接随管理界面退出而关闭，MCP 独立运行。完整图谱可视化仍属 M2。
 - 后台若要进一步处理手机发起的任务，可另评估按 Token 计费的正式模型 API。尚未确定付费主体、授权和上限。不得自动切换到收费路径。平台调用继续遵守[模型网关](backend/services/llm-gateway-spec.md)与[用量规则](cross-cutting/quota-billing.md)。
 - 本地推理只提供约定接口，用户自备 Ollama 等服务。不承诺安装、托管、逐模型适配、硬件支持或调优。按[Ollama 兼容说明](https://docs.ollama.com/api/openai-compatibility)核对所需能力，缺失时明确提示，禁止静默改用云端。接口细节另行确认。
 
@@ -261,6 +265,8 @@ Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作�
 3. **节奏职责**：Reviewer 统一产出章内 + 跨章节奏信号（带证据指针 + 规则化指标，归属 structural 轮）；Director 做跨时间窗口聚合、独立规则化度量对照、转译给用户。Director 不独立做文本层节奏判断。
 4. **Reviewer 分层两轮**：Phase 1 中一次章节审核 = 一次任务（Layer C 任务边界），任务内部先 textual 轮（3 维）后 structural 轮（6 维）。两轮 context 差异化装配、共享 `task_id`、由 Layer B 运行齿轮管理跨轮 tool_result；Reviewer 合并两轮 issues 产出一份 `ReviewReport`，Director 不感知内部两轮。Phase 2 `NARM-3` 继续从"2 路"拆到"9 路并行"。
 5. **Stylist 在 GraphBuilder 之前介入**：当用户启用 Stylist 扩展时，章节流程为 `Writer DRAFT → Stylist polish → GraphBuilder 抽取 → Reviewer 审核`。Stylist 仅修改文本表达层，不修改剧情结构与实体内容。`post_draft` 是 Stylist 的注册扩展点；其他 4 个扩展点（`pre_draft` / `pre_review` / `post_approval` / `pre_export`）Phase 1 执行管线已建但无实例注册，调用时直接 noop 通过。
+
+   **#348 修订案。** 同书 Reviewer 启动和交回均核对已完成的抽取轮次与版本。其他角色全部结束才可开始，结束后 Director 才能汇总。此条件涵盖所有章节、站内调度和多个外部宿主。作者仍可手动编辑，其他作品继续执行。
 6. **自驱 ReAct 只存在于任务边界内**：Director / Writer / Reviewer / GraphBuilder 可以在自己的 `task_kind` 内自主决定工具调用次数与顺序，但不得跨任务保留隐式状态，不得绕过 Tool Registry 扩权，不得用工具循环直接推进用户确认、正式图谱 merge 或章节状态流转；达到预算、无新增信息或熔断条件时必须停止并产出结构化 `stop_reason`。
 
 专项行为规范见：
@@ -390,12 +396,12 @@ M1 UI 在 BACKLOG 显示首次生成，在 REVISING / `DRAFTING.paused` 显示�
 REVIEWING / USER_REVIEW / APPROVED / BLOCKED 不开放 generate。未知结果沿原幂等 key 对账，明确 failed/cancelled 后的新点击才
 创建新 task。失败 partial 只作临时 preview，durable 版本不变；成功/replay 后以 include_content 重新读取正文。
 
-M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，以及 submit_for_review=true 的 publish/revert，都在同一最终
+原版 M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，以及 submit_for_review=true 的 publish/revert，都在同一最终
 事务追加冻结 chapter/git + Rule/author-intent snapshot 的 `review.auto_requested`。AutoReviewCoordinator 以 request event ID
 派生唯一 Reviewer key，页面只显示 queued/running/retrying/failed。正常/重启/重复唤醒最终至多一份报告；failed-final 不无限
 调用模型，章节保持 REVIEWING 并显示稳定失败。M1 UI 只做最长 5 分钟的 GET-only 观察与错误/request/task 披露，不伪造 trace或
 当前状态机不存在的修改或重试入口。#162 维持该验收边界。#251 负责另行设计终局失败后的操作，#354 验证 M1 作者可以找回已存文字、继续手改并决定是否重试。原自动审核机制见
-`backend/services/auto-review-spec.md`。
+`backend/services/auto-review-spec.md`。 M1b 起[送审请求与执行分离](backend/services/auto-review-spec.md#送审请求与执行分离)。自动请求须等本稿抽取完成和作品空闲，不能直接启动 Reviewer。
 
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
@@ -403,7 +409,7 @@ M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，�
 作者选择重审或 Rule 策略要求重审时进入 REVIEWING。保留状态不能证明替换的正式版已定稿。新增自主定稿、旧作确认与跨卷顺序复核均按[当前定稿判据](frontend/editor-and-author-mode.md)及[接口 §10.4](backend/api/m1-api-contract.md)执行。详见[章节页面](frontend/m1-frontend-contract.md)与[作者编辑](frontend/editor-and-author-mode.md)。
 
 作者临时加入悬念、伏笔或结构调整时，通过编辑器“本章创作意图”侧栏修改当前 Rule 的版本化 `author_intents`。Reviewer 对冻结
-intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量。安排晚于报告时旧发布入口要求重审。作者可另选自主定稿，明确标明“本次未送审”。M1 审核后只保留 Rule/事件事实，正式图谱提升由后续 GraphBuilder #185 承接，不挂 M1 tracker。
+intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量。安排晚于报告时旧发布入口要求重审。作者可另选自主定稿，明确标明“本次未送审”。意图本身的图谱提升归后续 #185。M1b 本章正文候选与 M1c 事实采纳分别验收。
 
 **决定由作者作出。** 旧式自动检查的成功只把 REVIEWING 推向 USER_REVIEW，后续决定核对准确报告。独立检查不切换正式版本。继续手改、停止指定审核、用检查过的稿件定稿和直接定稿分别按[审核恢复](backend/services/auto-review-spec.md)及[章节服务](backend/services/chapter-publish-spec.md)执行。审核与手写可以并行。批准当前准确版本时才允许定稿，并重查作品前序。Director 转述、自动推进、模型判断或请求重放均不具有批准权。
 
@@ -442,7 +448,7 @@ Phase 1 的图谱划分为两层：**核心结构层**包含参与长期一致�
 由此派生的硬约束：
 - **图谱视图 Phase 1 完全只读**：不开放任何手动编辑入口（既不做拖拽编辑器，也不做实体属性表单 PATCH）。任何对图谱内容的"调整诉求"，必须回到大纲 / 细纲 / 章节正文这些**真相源**修改，经授权重新抽取并由作者核对采纳后更新图谱。
 - **不允许"改图谱让正文对齐"**：违背派生方向。如果作者认为图谱里某个人物动机不对，正确的处理是回到角色卡 / 大纲 / 已写章节修改源头描述，而不是直接改图谱节点字段。
-- **图谱表不加并发控制字段**：与 W+ 方案的"图谱实体表暂不加 revision"决议一致（详见 `cross-cutting/concurrency-w-plus.md §1`）——既然图谱不可手动编辑，没有用户级并发问题；GraphBuilder 的 pending 机制（§6.6）已经覆盖机器抽取层的并发。
+- **图谱实体表不加手动编辑用的并发字段**：与 W+ 方案的"图谱实体表暂不加 revision"决议一致（详见 `cross-cutting/concurrency-w-plus.md §1`）——既然图谱不可手动编辑，没有用户级并发问题；GraphBuilder 的 pending 机制（§6.6）已经覆盖机器抽取层的并发。 #348 的作品图快照与候选决定各有修订号，用于读一致性及核对竞争，不提供实体编辑接口。
 
 M2 的只读图谱和多轨时间线支持定位原件。修改在源头工作台完成，候选裁决回核对流程。
 
@@ -631,13 +637,13 @@ Reviewer 的审核结果不是以"自由文本评论"交给 Director，而是以
 
 ### 7.1 Reviewer 的系统角色
 
-Reviewer 对外仍是统一审核角色。M1 只交付文字审核，M2 加入结构审核。两轮各自判断，Director 读取合并后的 `ReviewReport`。子审核器并行化仍归 Phase 2 `NARM-3`。详细分工见 [Reviewer §6.1](backend/agents/reviewer-spec.md)。
+Reviewer 对外仍是统一审核角色。M1b 文字审核须对照本轮候选和证据，M2 加入结构审核。两轮各自判断，Director 读取合并后的 `ReviewReport`。子审核器并行化仍归 Phase 2 `NARM-3`。详细分工见 [Reviewer §6.1](backend/agents/reviewer-spec.md)。
 
 ### 7.2 审核维度（9 维分层）
 
 Reviewer 覆盖 9 个维度，分到两轮：
 
-**textual 轮（3 维）**以本章和近期原文为主，核对冻结的本章安排及作者意图。跳写或补写仅按 [Reviewer §4.2](backend/agents/reviewer-spec.md)另取明确的揭晓约束，不装配完整大纲、图谱或 pending。
+**textual 轮（3 维）**以本章和近期原文为主，核对冻结的本章安排及作者意图。跳写或补写仅按 [Reviewer §4.2](backend/agents/reviewer-spec.md)另取明确的揭晓约束，限定在获准的大纲、细纲、前情和冻结候选差异内。
 
 - `style`（文风）
 - `character_behavior`（角色行为文本层）

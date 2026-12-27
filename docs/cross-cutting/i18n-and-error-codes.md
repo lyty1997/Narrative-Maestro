@@ -176,6 +176,8 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
 | `review.auto_request_not_found` | 404 | 自动审核 durable request 不存在、跨作用域、损坏或与受控 wake 不匹配；合法终态 same-key 仍 replay |
 | `review.intent_requires_review` | 422 | Rule/author intent basis 有未审核 revision，L3 操作必须开启重新审核 |
+| `review.project_busy` | 409 | #348 M1b 已确认设计。同书角色尚未结束，或独占审核中。提示查看进度或由本人停止，不自动重试，不披露其他任务内容 |
+| `review.extraction_required` | 409 | #348 M1b 已确认设计。受审稿尚无有效的本轮完整抽取。提示完成抽取或选自主定稿，不自动调用模型 |
 | `director.turn_in_progress` | 409 | 同一项目唯一主 conversation 已有另一幂等 turn 持有协调 lease；本条 user 未落库 |
 | `director.turn_superseded` | 409 | 持久化 anchor/project fence 未命中，迟到 Director 回复被拒绝落库 |
 | `director.message_id_conflict` | 409 | client message ID 已被不相同的 envelope / task 占用，拒绝覆盖 |
