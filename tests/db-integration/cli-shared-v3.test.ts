@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createUuidV7, CliSessionStatusSchema } from "@narrative-maestro/shared";
 import { openCliFixture, type CliFixture } from "./cli-fixture.ts";
+import { roles } from "./test-roles.ts";
 import {
   entry,
   device,
@@ -37,7 +38,7 @@ it("工作台不依赖委托，只认同一设备和指纹的有效作者", asyn
   expect(await find(createUuidV7(), key)).toBeNull();
   expect(await find(d.deviceId, key + "x")).toBeNull();
   const [acl] =
-    await f.admin`SELECT has_function_privilege('app_user','public.cli_web_owner(uuid,text)','EXECUTE') AS allowed`;
+    await f.admin`SELECT has_function_privilege(${roles.app},'public.cli_web_owner(uuid,text)','EXECUTE') AS allowed`;
   expect(acl?.["allowed"]).toBe(false);
   await f.admin`UPDATE cli_devices SET disabled_at=now() WHERE id=${d.deviceId}`;
   expect(await find(d.deviceId, key)).toBeNull();
