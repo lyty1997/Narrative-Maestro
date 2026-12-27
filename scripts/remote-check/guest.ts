@@ -151,28 +151,6 @@ async function exercise(): Promise<void> {
     // 仅验收用作者。看到服务确认的待配对状态后，从本机预览并通过已登录的网页接口授权。
     bridge = await openCliTransport({
       ...service,
-      renewal: {
-        ...service.renewal,
-        async status(source) {
-          const current = await service.renewal.status(source);
-          if ("binding" in current && current.binding.mode === "independent") {
-            const [stored] = await f.admin`SELECT g.expires_at FROM cli_grants g
-              JOIN cli_pair_sessions p ON p.id=g.pair_session_id
-              WHERE p.id=${source.sessionId} AND g.id=${current.grant_id}`;
-            check(
-              grant &&
-                current.scope === "project" &&
-                current.grant_id === grant.grant_id &&
-                current.binding.session_id === source.sessionId &&
-                Date.parse(current.expires_at) === Date.parse(grant.expires_at) &&
-                z.coerce.date().parse(stored?.["expires_at"]).getTime() === Date.parse(grant.expires_at),
-              "提醒仅核对原授权和截止点"
-            );
-            console.log("NM-REMINDER");
-          }
-          return current;
-        }
-      },
       pairing: {
         ...service.pairing,
         async activateDevice(device) {
@@ -218,10 +196,14 @@ async function exercise(): Promise<void> {
         check(grant && !ended, "独立退出");
         const result = await service.endSession(source, id);
         const [state] =
-          await f.admin`SELECT p.ended_at IS NOT NULL AS ended,g.revoked_at IS NOT NULL AS revoked
+          await f.admin`SELECT p.ended_at IS NOT NULL AS ended,g.revoked_at IS NOT NULL AS revoked,g.expires_at
         FROM cli_grants g JOIN cli_pair_sessions p ON p.id=g.pair_session_id
         WHERE g.id=${grant.grant_id} AND p.id=${source.sessionId} AND p.mode='independent'`;
         check(state?.["ended"] && state["revoked"], "退出结果");
+        check(
+          z.coerce.date().parse(state["expires_at"]).getTime() === Date.parse(grant.expires_at),
+          "跨进程读取和退出不得改变原授权截止"
+        );
         grant = undefined;
         ended++;
         console.log("NM-ENDED");

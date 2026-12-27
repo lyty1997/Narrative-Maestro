@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：使用发布包按文件申请和导入，在无源码目录测试旧目标保全、双端指纹和重试。
+ * 文件摘要：核对发布包的新连接引导，独立回放旧文件向导，使用已安装的客户端检查目标。
  */
 
 import { join } from "node:path";
@@ -15,13 +15,22 @@ import { runChild } from "../native-check/process.ts";
 import type { Seat } from "./client.ts";
 import { check, deviceName, writerName } from "./scenario.ts";
 
+const legacy = join(import.meta.dirname, "legacy-wizard.ts");
+
 export async function application(seat: Seat, dist: string, temp: string) {
   const folder = join(temp, "申请 文件");
   mkdirSync(folder);
-  const ask = await runChild({
+  const guide = await runChild({
     cwd: seat.cwd,
     exe: join(dist, setup),
-    input: ["4", seat.root, "1", deviceName, "CREATE", folder, ""].join("\r\n")
+    input: ["4", seat.root, ""].join("\r\n")
+  });
+  check(guide.includes("narrative-maestro auth") && !guide.includes("CREATE"), "新版安装器引导设备配对");
+  const ask = await runChild({
+    cwd: seat.cwd,
+    exe: process.execPath,
+    args: [legacy],
+    input: ["1", deviceName, "CREATE", folder, ""].join("\r\n")
   });
   const files = readdirSync(folder);
   check(files.length === 1 && files[0], "只传公开申请");
@@ -37,8 +46,9 @@ export async function application(seat: Seat, dist: string, temp: string) {
   check(readRegistration(seat.root)?.entry.target === null, "申请不会切换写作机");
   const again = await runChild({
     cwd: seat.cwd,
-    exe: join(dist, setup),
-    input: ["4", seat.root, "3", request.data.request_id, "", "", ""].join("\n")
+    exe: process.execPath,
+    args: [legacy],
+    input: ["3", request.data.request_id, "", "", ""].join("\n")
   });
   check(again.includes(request.raw) && again.includes(request.sha256), "本人复制与导出一致");
   writeFileSync(join(temp, "seed", "request.json"), request.raw, { flag: "wx" });
@@ -48,12 +58,11 @@ export async function application(seat: Seat, dist: string, temp: string) {
 
 export async function acceptAnswer(
   seat: Seat,
-  dist: string,
   temp: string,
   request: Transfer<DeviceRequest>,
   prior: SshTarget
 ) {
-  const folder = join(temp, "切换 目录");
+  const folder = join(seat.root, "..", "切换 目录");
   mkdirSync(folder);
   const path = join(temp, "answer.json");
   const answer = deviceAnswer(readFileSync(path), request);
@@ -66,9 +75,10 @@ export async function acceptAnswer(
   const apply = (file: string, code: string, decision: string, status = 0) =>
     runChild({
       cwd: folder,
-      exe: join(dist, setup),
+      exe: process.execPath,
+      args: [legacy],
       status,
-      input: ["4", seat.root, "2", file, code.slice(0, 12), decision, ""].join("\r\n")
+      input: ["2", file, code.slice(0, 12), decision, ""].join("\r\n")
     });
   const preserved = () => {
     check(original.equals(readFileSync(join(seat.root, receipt))), "未完成核对不得改变原登记");
