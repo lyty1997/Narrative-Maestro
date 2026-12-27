@@ -6,6 +6,7 @@
 
 import { transaction } from "./cache.ts";
 import { clearRetired, migrationState } from "./delegation.ts";
+import { ReminderIndex } from "./reminder-index.ts";
 import type { CommitHosts } from "./mcp-hosts.ts";
 import { versionInUse } from "./version-use.ts";
 import { changeSkill, type SkillChange } from "./skill-files.ts";
@@ -86,6 +87,13 @@ export function commitUpgrade(job: Plan, publish: () => void): void {
   } catch (cause) {
     if (!state.published) throw cause;
     console.error("程序已切换，原操作索引关闭未核实。请在原网页核对回执，勿重投。");
+  }
+  if (process.platform === "win32" && prior.entry.target?.kind === "ssh") {
+    try {
+      new ReminderIndex().retireInstallation(prior);
+    } catch {
+      console.error("程序已切换，旧版提醒清理未核实。请在原网页核对授权。");
+    }
   }
 }
 
