@@ -4,6 +4,7 @@
  * 文件摘要：独立委托退出只收回本次授权，原证明此后只能重查同一次结束回执。
  */
 
+import { legacyCatalog } from "./cli-legacy-catalog.ts";
 import { observe } from "./cli-lock-wait.ts";
 import { it, expect } from "vitest";
 import { z } from "zod";
@@ -11,59 +12,82 @@ import { createUuidV7, CliGrantSchema } from "@narrative-maestro/shared";
 import { openCliFixture } from "./cli-fixture.ts";
 import { entry, local, device, trusted, catalogKey, grantKey } from "./cli-session-fixture.ts";
 
-it.each(["project", "catalog"] as const)("独立 %s 委托在线退出、同号回查和另一份授权隔离", async (scope) => {
-  const f = await openCliFixture();
-  try {
-    const a = await f.author();
-    const p = entry("antigravity", "independent"),
-      q = entry("codex", "independent");
-    const remote = trusted(f, await device(f, "隔离设备", p, q));
-    const send = scope === "project" ? (frame: object) => local(f, frame) : remote;
-    expect((await send(p.begin)).status).toBe(201);
-    const web =
-      scope === "catalog"
-        ? await f.web(
-            a,
-            "/api/v1/cli-catalog-grants",
-            { pair_code: p.code, session_id: p.identity.session_id, project_ids: [a.project] },
-            catalogKey()
-          )
-        : await f.web(a, a.grants, p.grant, grantKey());
-    expect(web.status).toBe(201);
-    expect((await send(q.begin)).status).toBe(201);
-    const b = await f.author();
-    expect((await f.web(b, b.grants, q.grant, grantKey())).status).toBe(201);
-    const done = p.frame("auth.logout", { operation_id: createUuidV7() });
-    const material = p.frame(scope === "project" ? "context" : "project.list");
-    expect((await send(material)).status).toBe(200);
-    const before = await send(p.frame("status"));
-    const wrong = await send({ ...done, proof: q.identity.proof });
-    const still = await send(p.frame("status"));
-    const result = await send(done);
-    const replay = await send(done);
-    const status = await send(p.frame("status"));
-    const other = await send(q.frame("status"));
-    const late = await send(p.frame("auth.logout", { operation_id: createUuidV7() }));
-    expect.soft((await send(material)).status).toBe(401);
-    const [record] =
-      await f.admin`SELECT ended_at IS NOT NULL AS ended FROM cli_pair_sessions WHERE id=${p.identity.session_id}`;
-    expect.soft(record?.["ended"]).toBe(true);
-    expect([
-      before.status,
-      wrong.status,
-      still.status,
-      result.status,
-      replay.status,
-      status.status,
-      other.status,
-      late.status
-    ]).toEqual([200, 401, 200, 200, 200, 401, 200, 401]);
-    expect(result.body).toMatchObject({ data: { ended: true } });
-    expect(replay.body).toMatchObject({ data: { ended: true } });
-  } finally {
-    await f.close();
+it.each(["project", "catalog"] as const)(
+  "%s 按适用入口退出或撤回、同号回查和另一份授权隔离",
+  async (scope) => {
+    const f = await openCliFixture();
+    try {
+      const a = await f.author();
+      const p = entry("antigravity", "independent"),
+        q = entry("codex", "independent");
+      const remote = trusted(f, await device(f, "隔离设备", p, q));
+      const send = scope === "project" ? (frame: object) => local(f, frame) : remote;
+      expect((await send(p.begin)).status).toBe(201);
+      const web =
+        scope === "catalog"
+          ? await legacyCatalog(
+              f,
+              a,
+              { pair_code: p.code, session_id: p.identity.session_id, project_ids: [a.project] },
+              catalogKey()
+            )
+          : await f.web(a, a.grants, p.grant, grantKey());
+      expect(web.status).toBe(201);
+      expect((await send(q.begin)).status).toBe(201);
+      const b = await f.author();
+      expect((await f.web(b, b.grants, q.grant, grantKey())).status).toBe(201);
+      if (scope === "catalog") {
+        // 历史许可无法提供助手身份，包括调用退出。由原作者在网页撤回。
+        for (const frame of [
+          p.frame("project.list"),
+          p.frame("status"),
+          p.frame("auth.logout", { operation_id: createUuidV7() })
+        ]) {
+          expect(await send(frame)).toMatchObject({ status: 401, body: { error_code: "cli.grant_invalid" } });
+        }
+        const id = z.object({ data: z.object({ grant_id: z.uuid() }) }).parse(web.body).data.grant_id;
+        const revoke = () => f.web(a, "/api/v1/cli-catalog-grants/" + id + "/revoke", {}, key);
+        const key = "cli.catalog.revoke:" + createUuidV7();
+        for (let i = 0; i < 2; i++)
+          expect(await revoke()).toMatchObject({
+            status: 200,
+            body: { data: { grant_id: id, state: "revoked" } }
+          });
+        expect((await send(q.frame("status"))).status).toBe(200);
+        return;
+      }
+      const done = p.frame("auth.logout", { operation_id: createUuidV7() });
+      const material = p.frame("context");
+      expect((await send(material)).status).toBe(200);
+      const before = await send(p.frame("status"));
+      const wrong = await send({ ...done, proof: q.identity.proof });
+      const still = await send(p.frame("status"));
+      const result = await send(done);
+      const replay = await send(done);
+      const status = await send(p.frame("status"));
+      const other = await send(q.frame("status"));
+      const late = await send(p.frame("auth.logout", { operation_id: createUuidV7() }));
+      expect.soft((await send(material)).status).toBe(401);
+      const [record] =
+        await f.admin`SELECT ended_at IS NOT NULL AS ended FROM cli_pair_sessions WHERE id=${p.identity.session_id}`;
+      expect.soft(record?.["ended"]).toBe(true);
+      expect([
+        before.status,
+        wrong.status,
+        still.status,
+        result.status,
+        replay.status,
+        status.status,
+        other.status,
+        late.status
+      ]).toEqual([200, 401, 200, 200, 200, 401, 200, 401]);
+      expect(result.body).toMatchObject({ data: { ended: true } });
+      expect(replay.body).toMatchObject({ data: { ended: true } });
+    } finally {
+      await f.close();
+    }
   }
-});
+);
 
 async function active(
   f: Awaited<ReturnType<typeof openCliFixture>>,

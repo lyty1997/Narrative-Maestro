@@ -15,7 +15,7 @@ import {
 } from "@narrative-maestro/shared";
 import { openCliFixture, type CliFixture } from "./cli-fixture.ts";
 import { anotherLogin, updated, key } from "./cli-activity-fixture.ts";
-import { Challenge, denied, invalid, probe, receipt, result } from "./cli-renew-fixture.ts";
+import { invalid, result } from "./cli-renew-fixture.ts";
 import { workspace, unchanged, type Workspace } from "./cli-collaboration-fixture.ts";
 
 let f: CliFixture;
@@ -106,79 +106,64 @@ async function reply({ B, send }: Workspace) {
 async function stopped({ A, B, C, send }: Workspace, includeB = false) {
   for (const { p } of includeB ? [A, B, C] : [A, C]) {
     expect(await send(p.frame("status"))).toMatchObject(invalid);
-    expect(await send(p.frame("status", probe))).toMatchObject(invalid);
+    expect(await send(p.frame("status", { for_renewal: true }))).toMatchObject({
+      status: 400,
+      body: { error_code: "request.validation_failed" }
+    });
     expect(await send(p.frame("project.search", { q: "同名" }))).toMatchObject(invalid);
     expect(await send(p.frame("context"))).toMatchObject(invalid);
   }
 }
 
-it.each(["不确认", "测试签名"] as const)("同机三份委托只写乙，11:45 只余乙可提示，%s", async (decision) => {
+it.each([false, true])("单书按原截止结束，作者显式延长 %s，旧书目和提醒不可续期", async (extend) => {
   const scene = await workspace(f);
-  const { A, B, C, check, send, state, shift, signer } = scene;
+  const { A, B, C, check, send, state, shift } = scene;
   await unchanged(f, A.who);
   await shift(50);
   const before = await state();
-  expect((await send(C.p.frame("project.search", { q: "同名书" }))).status).toBe(200);
-  expect((await check(C.p)).grant_id).toBe(C.grant.grant_id);
+  expect(await send(C.p.frame("project.search", { q: "同名书" }))).toMatchObject(invalid);
   const saved = await write(scene);
   await reply(scene);
+  expect(await B.touch()).toMatchObject(updated(false));
   expect(await state()).toEqual(before);
-  expect(await B.touch()).toMatchObject(updated(true));
-  expect(await A.state()).toEqual(before.first);
-  expect(await C.state()).toEqual(before.catalog);
-  const next = await B.state();
-  expect(next.full).toBe(true);
-  expect(next.advance).toBeGreaterThanOrEqual(50 * 60);
-  expect(next.advance).toBeLessThan(51 * 60);
-  // 11:00。只剩乙，同一入口的另外两份权限到期。回执和继续读稿都不是作者活动。
   await shift(10);
   await stopped(scene);
-  const live = await B.state();
+  const live = await state();
   for (const { g, read } of saved) expect((await send(read)).status).toBe(g === B ? 200 : 401);
   expect((await send(B.p.frame("context"))).status).toBe(200);
   const grant_id = B.grant.grant_id;
-  expect(await send(B.p.frame("renew.challenge", { operation_id: uuid(), grant_id }))).toMatchObject(denied);
-  expect(await B.state()).toEqual(live);
-  await shift(45);
-  const due = await state();
-  await stopped(scene);
-  const visible = await check(B.p);
-  expect(visible.grant_id).toBe(grant_id);
-  expect(visible.expires_at).toBe(new Date((await B.state()).deadline).toISOString());
-  expect(await state()).toEqual(due);
-
-  if (decision === "测试签名") {
-    await shift(1);
-    const prior = await state();
-    const operation_id = uuid();
-    const challenge = result(await send(B.p.frame("renew.challenge", { operation_id, grant_id })), Challenge);
-    expect(await state()).toEqual(prior);
-    const payload = {
-      operation_id,
-      grant_id,
-      challenge_id: challenge.challenge_id,
-      signature: signer.sign(challenge.challenge)
-    };
-    const confirm = B.p.frame("renew.confirm", payload);
-    expect(await send(A.p.frame("renew.confirm", payload))).toMatchObject(invalid);
-    const updatedAt = result(await send(confirm), receipt);
-    const confirmed = await B.state();
-    expect(confirmed.full).toBe(true);
-    expect(confirmed.advance).toBeGreaterThanOrEqual(106 * 60);
-    expect(confirmed.advance).toBeLessThan(107 * 60);
-    expect(updatedAt.expires_at).toBe(new Date(confirmed.deadline).toISOString());
-    expect(result(await send(confirm), receipt)).toEqual(updatedAt);
-    expect(await B.state()).toEqual(confirmed);
-    expect(await A.state()).toEqual(prior.first);
-    expect(await C.state()).toEqual(prior.catalog);
-    await shift(59);
+  const obsolete = { status: 400, body: { error_code: "request.validation_failed" } };
+  expect(await send(B.p.frame("renew.challenge", { operation_id: uuid(), grant_id }))).toMatchObject(
+    obsolete
+  );
+  expect(await send(B.p.frame("renew.confirm", { operation_id: uuid(), grant_id }))).toMatchObject(obsolete);
+  expect(await state()).toEqual(live);
+  const current = await check(B.p);
+  expect(current.expires_at).toBe(new Date(live.second.deadline).toISOString());
+  if (extend) {
+    const target = new Date(Date.parse(current.expires_at) + 3600000).toISOString();
+    const body = { expected_expires_at: current.expires_at, expires_at: target };
+    const apply = (k: string) => f.web(B.who, B.who.grants + "/" + grant_id + "/extend", body, k);
+    const op = "cli.grant.extend:" + uuid();
+    for (let i = 0; i < 2; i++)
+      expect(await apply(op)).toMatchObject({
+        status: 200,
+        body: { data: { grant_id, expires_at: target } }
+      });
+    expect(await apply("cli.grant.extend:" + uuid())).toMatchObject({
+      status: 409,
+      body: { error_code: "cli.handoff_changed" }
+    });
+    expect((await check(B.p)).expires_at).toBe(target);
+    expect(await A.state()).toEqual(live.first);
+    expect(await C.state()).toEqual(live.catalog);
+  }
+  await shift(419);
+  expect((await check(B.p)).grant_id).toBe(grant_id);
+  await shift(1);
+  if (extend) {
     expect((await check(B.p)).grant_id).toBe(grant_id);
-    await shift(1);
-    expect(await send(confirm)).toMatchObject(invalid);
-  } else {
-    await shift(4);
-    expect((await check(B.p)).grant_id).toBe(grant_id);
-    await shift(1);
+    await shift(60);
   }
   await stopped(scene, true);
   for (const { g, payload, read } of saved) {
@@ -200,12 +185,12 @@ it("同一设备保持写作超过两小时，另一登录不能保活，原登�
   const { A, B, send, check, shift } = scene;
   for (const minutes of [45, 45, 35]) {
     await shift(minutes);
-    expect(await B.touch()).toMatchObject(updated(true));
+    expect(await B.touch()).toMatchObject(updated(false));
     expect((await check(B.p)).grant_id).toBe(B.grant.grant_id);
   }
   await stopped(scene);
   const before = await B.state();
-  expect(before.advance).toBeGreaterThanOrEqual(125 * 60);
+  expect(before.advance).toBe(0);
   const other = await anotherLogin(f, B.who);
   expect(
     await f.web(

@@ -4,21 +4,31 @@
  * 文件摘要：在同一受信测试入口绑定书目和两个单书委托，平移隔离样书时间并核对原稿与用量。
  */
 
+import { createHash } from "node:crypto";
+import { legacyCatalog } from "./cli-legacy-catalog.ts";
 import { expect } from "vitest";
 import { z } from "zod";
 import {
   createUuidV7 as uuid,
   CliCatalogGrantSchema,
-  CliProjectSchema,
-  CliRenewActiveSchema,
+  CliGrantSchema,
+  CliSessionStatusSchema,
   CLI_GRANT_ACTIVITY_PATH,
   type CliGrant
 } from "@narrative-maestro/shared";
 import type { CliAuthor, CliFixture } from "./cli-fixture.ts";
 import { twin, approve } from "./cli-device-books.ts";
-import { entry, catalogKey, grantKey, device, trusted, type Entry } from "./cli-session-fixture.ts";
+import {
+  entry,
+  originHeaders,
+  catalogKey,
+  grantKey,
+  device,
+  trusted,
+  type Entry
+} from "./cli-session-fixture.ts";
 import { key } from "./cli-activity-fixture.ts";
-import { testSigner, probe, denied, grantClock, result } from "./cli-renew-fixture.ts";
+import { invalid, grantClock, result } from "./cli-renew-fixture.ts";
 
 export async function workspace(f: CliFixture) {
   // 同租户的有效标题唯一。另一作者有完全同名的书，本作者用同一关键词找两本近名的书。
@@ -29,34 +39,56 @@ export async function workspace(f: CliFixture) {
   const catalog = entry("antigravity", "independent");
   const open = () => entry("antigravity", "independent", catalog.registration.entry_id);
   const channel = await device(f, "隔离联验", catalog);
-  const signer = testSigner();
-  await f.admin`UPDATE cli_devices SET hello_public_key=${signer.publicKey} WHERE id=${channel.deviceId}`;
+  const digest = createHash("sha256").update(a.token).digest("hex");
+  await f.admin`SELECT public.cli_bind_device_account(${channel.deviceId},${a.tenantId},${a.userId},${digest})`;
   const send = trusted(f, channel);
   expect((await send(catalog.begin)).status).toBe(201);
   const path = "/api/v1/cli-catalog-grants";
   const request = { session_id: catalog.identity.session_id, pair_code: catalog.code };
   const mixed = await f.web(a, path, { ...request, project_ids: [a.project, other.project] }, catalogKey());
-  expect(mixed.status).toBe(404);
-  const answer = await f.web(a, path, { ...request, project_ids: [a.project, b.project] }, catalogKey());
+  expect(mixed).toMatchObject({ status: 403, body: { error_code: "cli.scope_denied" } });
+  const answer = await legacyCatalog(f, a, { ...request, project_ids: [a.project, b.project] }, catalogKey());
   expect(answer.status).toBe(201);
   const list = z.object({ data: CliCatalogGrantSchema }).parse(answer.body).data;
 
   const search = await send(catalog.frame("project.search", { q: "同名书" }));
-  const hits = result(search, z.array(CliProjectSchema));
-  expect(hits.map((x) => x.project_id).sort()).toEqual([a.project, b.project].sort());
-  expect((await send(catalog.frame("project.show", { project_id: other.project }))).status).toBe(404);
-  expect(await send(catalog.frame("context"))).toMatchObject(denied);
+  expect(search).toMatchObject(invalid);
+  expect(await send(catalog.frame("project.show", { project_id: other.project }))).toMatchObject(invalid);
+  expect(await send(catalog.frame("context"))).toMatchObject(invalid);
   // 原书目委托不可直接变成单书，必须分别换码。
   expect(await f.web(a, a.grants, catalog.grant, grantKey())).toMatchObject({
     status: 409,
     body: { error_code: "cli.pair_used" }
   });
+  // 同一台设备，甲保持 v2 原截止，乙显式通过 v3 创建八小时单书授权。
   const left = open(),
-    right = open();
+    raw = open();
+  const right = {
+    ...raw,
+    frame: (op: string, payload: object = {}) => ({ ...raw.frame(op, payload), v: 3 })
+  };
   expect((await send(left.begin)).status).toBe(201);
-  expect((await send(right.begin)).status).toBe(201);
-  const ga = await approve(f, a, left),
-    gb = await approve(f, b, right, true);
+  expect((await send(right.frame("pair.begin", { pair_code: right.code, mode: "independent" }))).status).toBe(
+    201
+  );
+  const ga = await approve(f, a, left);
+  const issued = await f.web(
+    b,
+    b.grants,
+    {
+      ...right.grant,
+      chapter_id: b.chapter,
+      materials: [{ kind: "draft", id: b.chapter, revision: 2 }],
+      allow: ["draft", "discussion", "review_note"],
+      director_chat: true,
+      period: { hours: 8 },
+      expected_grant_id: null
+    },
+    grantKey(),
+    { ...originHeaders, "X-Maestro-Version": "3" }
+  );
+  expect(issued.status).toBe(201);
+  const gb = z.object({ data: CliGrantSchema }).parse(issued.body).data;
   expect(new Set([list.grant_id, ga.grant_id, gb.grant_id]).size).toBe(3);
   const book = (who: CliAuthor, p: Entry, grant: CliGrant) => ({
     who,
@@ -75,8 +107,12 @@ export async function workspace(f: CliFixture) {
     B = book(b, right, gb),
     C = { p: catalog, grant: list, ...grantClock(f, "catalog", list.grant_id) };
   const all = [A, B, C];
-  const check = async (p: Entry) => result(await send(p.frame("status", probe)), CliRenewActiveSchema);
-  for (const g of all) {
+  const check = async (p: Entry) => {
+    const status = result(await send(p.frame("status")), CliSessionStatusSchema);
+    if (!("grant_id" in status) || status.scope !== "project") throw Error("缺少单书状态");
+    return status;
+  };
+  for (const g of [A, B]) {
     const visible = await check(g.p);
     expect(visible).toMatchObject({
       grant_id: g.grant.grant_id,
@@ -84,7 +120,7 @@ export async function workspace(f: CliFixture) {
       binding: {
         session_id: g.p.identity.session_id,
         mode: "independent",
-        assistant: "antigravity",
+        ...(g === A ? { assistant: "antigravity" } : { sharing: "device" }),
         device_name: "隔离联验"
       }
     });
@@ -94,7 +130,7 @@ export async function workspace(f: CliFixture) {
     for (const g of all) await g.shift(minutes);
   };
   const state = async () => ({ first: await A.state(), second: await B.state(), catalog: await C.state() });
-  return { A, B, C, check, open, shift, state, send, signer };
+  return { A, B, C, check, open, shift, state, send };
 }
 export type Workspace = Awaited<ReturnType<typeof workspace>>;
 

@@ -77,7 +77,8 @@ it.each([true, false])("同书两次确认只能签发一份，原来有授权 %
   const remaining =
     await f.admin`SELECT id FROM cli_grants WHERE project_id=${a.project} AND revoked_at IS NULL`;
   expect([...remaining]).toEqual([{ id: grant.parse(later.body).data.grant_id }]);
-  expect((await f.cli(shelf.secret)).status).toBe(200);
+  expect(await f.cli(shelf.secret)).toMatchObject(invalid);
+  expect((await shelf.state()).revoked).toBe(false);
   expect((await f.cli(sibling.secret)).status).toBe(200);
 });
 
