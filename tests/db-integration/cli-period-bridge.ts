@@ -7,6 +7,9 @@ import { connect } from "node:net";
 import { createInterface } from "node:readline";
 import type { SshConnection } from "../../scripts/native/ssh.ts";
 
+// 只替换建连方式，保留生产客户端的关闭及错误处理路径。
+export { closeSsh } from "../../scripts/native/ssh.ts";
+
 export function connectSsh(): SshConnection {
   const path = process.env["FIXSOCK"],
     fingerprint = process.env["FIXDEVICE"];

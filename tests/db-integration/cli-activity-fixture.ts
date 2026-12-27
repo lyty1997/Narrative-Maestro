@@ -13,6 +13,7 @@ import {
   CLI_GRANT_ACTIVITY_PATH as path,
   type CliGrantActivity
 } from "@narrative-maestro/shared";
+import { legacyCatalog } from "./cli-legacy-catalog.ts";
 import { pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
 export const key = () => "cli.grant.activity:" + uuid();
 export const invalid = { status: 401, body: { error_code: "cli.grant_invalid" } };
@@ -27,20 +28,25 @@ export async function issue(
   const single = scope === "project",
     original = single && project === a.project;
   const grants = single ? "/api/v1/projects/" + project + "/cli-grants" : "/api/v1/cli-catalog-grants";
-  const res = await f.web(
-    a,
-    grants,
-    single
-      ? {
+  const res = single
+    ? await f.web(
+        a,
+        grants,
+        {
           pair_code: p.code,
           question: "请看看这一章",
           allow: ["discussion"],
           materials: original ? [{ kind: "draft", id: a.chapter, revision: 2 }] : [],
           ...(original ? { chapter_id: a.chapter, director_chat: true } : {})
-        }
-      : { pair_code: p.code, project_ids: [project] },
-    (single ? "cli.grant.create:" : "cli.catalog.authorize:") + uuid()
-  );
+        },
+        "cli.grant.create:" + uuid()
+      )
+    : await legacyCatalog(
+        f,
+        a,
+        { pair_code: p.code, project_ids: [project] },
+        "cli.catalog.authorize:" + uuid()
+      );
   expect(res.status).toBe(201);
   const grant = z.object({ data: z.union([CliGrantSchema, CliCatalogGrantSchema]) }).parse(res.body).data;
   const id = grant.grant_id;
