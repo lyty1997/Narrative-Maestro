@@ -9,6 +9,8 @@ import { expect } from "vitest";
 import { z } from "zod";
 import { createUuidV7 as uuid, CLI_GRANT_ACTIVITY_PATH } from "@narrative-maestro/shared";
 import { catalogKey, grantKey, entry, device, trusted } from "./cli-session-fixture.ts";
+import { legacyCatalog } from "./cli-legacy-catalog.ts";
+import { legacyActivity, legacyRenewal } from "./cli-renew-legacy.ts";
 import type { CliFixture, CliAuthor } from "./cli-fixture.ts";
 
 // 隔离签名只检验服务端与协议，不能当作 Windows Hello 验收。
@@ -44,24 +46,29 @@ export async function setup(
   const signer = testSigner();
   if (opts.hello !== false)
     await f.admin`UPDATE cli_devices SET hello_public_key=${signer.publicKey} WHERE id=${channel.deviceId}`;
-  const send = trusted(f, channel);
-  expect((await send(p.begin)).status).toBe(201);
-  const pending = await send(p.frame("status", probe));
+  const live = trusted(f, channel);
+  expect((await live(p.begin)).status).toBe(201);
   const catalog = scope === "catalog";
+  const original = legacyRenewal(f, channel, false);
+  expect((await live(p.frame("status", probe))).status).toBe(400);
+  const pending = await original(p.frame("status", probe));
   const grants = catalog ? "/api/v1/cli-catalog-grants" : a.grants;
-  const response = await f.web(
-    a,
-    grants,
-    catalog
-      ? { pair_code: p.code, session_id: p.identity.session_id, project_ids: [a.project] }
-      : { ...p.grant, expected_grant_id: opts.prior ?? null },
-    catalog ? catalogKey() : grantKey()
-  );
+  const response = catalog
+    ? await legacyCatalog(
+        f,
+        a,
+        { pair_code: p.code, session_id: p.identity.session_id, project_ids: [a.project] },
+        catalogKey()
+      )
+    : await f.web(a, grants, { ...p.grant, expected_grant_id: opts.prior ?? null }, grantKey());
   expect(response.status).toBe(201);
   const { grant_id } = z.object({ data: z.object({ grant_id: z.uuid() }) }).parse(response.body).data;
-  const status = () => send(p.frame("status", probe));
-  const ask = (operation_id = uuid()) => send(p.frame("renew.challenge", { grant_id, operation_id }));
-  const confirm = (input: object) => send(p.frame("renew.confirm", input));
+  // 已消费的旧书目在当前身份解析器上必须失效。单独重放旧服务的迁移前行为。
+  if (catalog) expect(await original(p.frame("status", probe))).toMatchObject(invalid);
+  const historical = catalog ? legacyRenewal(f, channel, true) : original;
+  const status = () => historical(p.frame("status", probe));
+  const ask = (operation_id = uuid()) => historical(p.frame("renew.challenge", { grant_id, operation_id }));
+  const confirm = (input: object) => historical(p.frame("renew.confirm", input));
   const prepare = async (operation_id = uuid()) => {
     const challenge = result(await ask(operation_id), Challenge);
     const payload = {
@@ -75,7 +82,9 @@ export async function setup(
   return {
     a,
     p,
-    send,
+    historical,
+    live,
+    legacyTouch: () => legacyActivity(f, a, scope, grant_id),
     ...grantClock(f, scope, grant_id),
     channel,
     signer,

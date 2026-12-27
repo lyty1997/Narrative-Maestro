@@ -9,6 +9,7 @@ import { afterAll, beforeAll, it, expect } from "vitest";
 import { z } from "zod";
 import { createUuidV7 as uuid, CliPairPendingSchema, CliGrantSchema } from "@narrative-maestro/shared";
 import { openCliFixture, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
+import { legacyCatalog } from "./cli-legacy-catalog.ts";
 import { observe } from "./cli-lock-wait.ts";
 import {
   entry,
@@ -40,6 +41,15 @@ const catalog = (a: CliAuthor, p: Entry) =>
     { pair_code: p.code, session_id: p.identity.session_id, project_ids: [a.project] },
     catalogKey()
   );
+const archive = (a: CliAuthor, p: Entry) =>
+  legacyCatalog(
+    f,
+    a,
+    { pair_code: p.code, session_id: p.identity.session_id, project_ids: [a.project] },
+    catalogKey()
+  );
+const retired = { status: 403, body: { error_code: "cli.scope_denied" } };
+const issue = (a: CliAuthor, p: Entry) => f.web(a, a.grants, p.grant, grantKey());
 const used = { status: 409, body: { error_code: "cli.pair_used" } };
 const invalid = { status: 401, body: { error_code: "cli.grant_invalid" } };
 
@@ -94,7 +104,8 @@ it("同码竞争登记与旧签发时唯一预留决定赢家，原路也不能�
   if (begin.status === 201) {
     expect(legacy).toMatchObject(used);
     expect(reserve).toEqual({ session_id: p.identity.session_id, used: false });
-    expect((await catalog(a, p)).status).toBe(201);
+    expect(await catalog(a, p)).toMatchObject(retired);
+    expect((await issue(a, p)).status).toBe(201);
   } else {
     expect(begin).toMatchObject(used);
     expect(reserve).toEqual({ session_id: null, used: true });
@@ -112,7 +123,8 @@ it("同一已登记申请并发授权书目和单书，消费时间与唯一赢�
   const a = await f.author(),
     p = entry();
   await local(f, p.begin);
-  const results = await Promise.all([catalog(a, p), f.web(a, a.grants, p.grant, grantKey())]);
+  const [rejected, ...results] = await Promise.all([catalog(a, p), issue(a, p), issue(a, p)]);
+  expect(rejected).toMatchObject(retired);
   expect(results.map((row) => row.status).sort()).toEqual([201, 409]);
   expect(results.find((row) => row.status === 409)).toMatchObject(used);
   const [fact] = await f.admin`SELECT c.consumed_at=p.bound_at AS consumed,
@@ -124,6 +136,26 @@ it("同一已登记申请并发授权书目和单书，消费时间与唯一赢�
   expect(await preview(a, p)).toMatchObject(invalid);
   expect(await local(f, p.begin)).toMatchObject(used);
   expect(await old(a, p)).toMatchObject(used);
+});
+
+it.each(["catalog", "project"] as const)("迁移前先消费申请的是 %s，另一类授权不得重复绑定", async (first) => {
+  const a = await f.author(),
+    p = entry();
+  expect((await local(f, p.begin)).status).toBe(201);
+  if (first === "catalog") {
+    expect((await archive(a, p)).status).toBe(201);
+    expect(await issue(a, p)).toMatchObject(used);
+    expect(await local(f, p.frame("project.list"))).toMatchObject(invalid);
+  } else {
+    expect((await issue(a, p)).status).toBe(201);
+    await expect(archive(a, p)).rejects.toMatchObject({ code: "cli.pair_used" });
+    expect((await local(f, p.frame("context"))).status).toBe(200);
+  }
+  expect(await catalog(a, p)).toMatchObject(retired);
+  const [counts] = await f.admin`SELECT
+ (SELECT count(*)::int FROM cli_grants WHERE pair_session_id=${p.identity.session_id}) AS project,
+ (SELECT count(*)::int FROM cli_catalog_grants WHERE pair_session_id=${p.identity.session_id}) AS catalog`;
+  expect(counts).toEqual({ project: Number(first === "project"), catalog: Number(first === "catalog") });
 });
 
 it("签发在取锁前有效，等到持锁时已过期便不能消费，清理后旧码仍然无效", async () => {
@@ -153,7 +185,8 @@ it("签发在取锁前有效，等到持锁时已过期便不能消费，清理�
   expect(await local(f, p.begin)).toMatchObject(invalid);
   expect(await local(f, { ...entry().begin, session_id: p.identity.session_id })).toMatchObject(invalid);
   expect(await old(a, p)).toMatchObject(used);
-  expect(await catalog(a, p)).toMatchObject(invalid);
+  expect(await catalog(a, p)).toMatchObject(retired);
+  expect(await issue(a, p)).toMatchObject(invalid);
   expect((await f.web(a, a.grants)).body).toMatchObject({ data: [] });
 });
 
@@ -164,10 +197,10 @@ it("设备在预览之后失效，排队的同一申请不能再消费或取得�
   const send = trusted(f, d);
   expect((await send(p.begin)).status).toBe(201);
   expect((await preview(a, p)).status).toBe(200);
-  let issued: ReturnType<typeof catalog> | undefined;
+  let issued: ReturnType<typeof issue> | undefined;
   await f.admin.begin(async (tx) => {
     await tx`UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=${d.deviceId}`;
-    issued = catalog(a, p);
+    issued = issue(a, p);
     await observe(tx);
   });
   expect(await issued).toMatchObject(invalid);
@@ -215,7 +248,10 @@ it("原登录退出后不能通过委托查询书目、读稿或取回历史", a
     q = entry();
   for (const i of [p, q]) await local(f, i.begin);
   expect((await f.web(a, a.grants, p.grant, grantKey())).status).toBe(201);
-  expect((await catalog(a, q)).status).toBe(201);
+  expect(await catalog(a, q)).toMatchObject(retired);
+  expect((await archive(a, q)).status).toBe(201);
+  expect(await local(f, q.frame("project.list"))).toMatchObject(invalid);
+  expect((await local(f, p.frame("context"))).status).toBe(200);
   await f.logout(a.token);
   for (const frame of [
     p.frame("status"),

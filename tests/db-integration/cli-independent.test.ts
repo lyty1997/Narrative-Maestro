@@ -18,6 +18,7 @@ import {
   CliContributionReceiptSchema
 } from "@narrative-maestro/shared";
 import { openCliFixture } from "./cli-fixture.ts";
+import { legacyCatalog } from "./cli-legacy-catalog.ts";
 import { book } from "./cli-activity-fixture.ts";
 import { grantKey, catalogKey } from "./cli-session-fixture.ts";
 import { readRegistration, fileHash } from "../../scripts/native/files.ts";
@@ -79,35 +80,17 @@ it.runIf(process.platform === "linux" && !!release)(
         expect(calls).toBe(beforeInput);
         const catalog = await c.login();
         expect(await c.status(catalog.session_id)).toHaveProperty("state", "pending");
-        expect(
-          (
-            await f.web(
-              a,
-              "/api/v1/cli-catalog-grants",
-              { pair_code: catalog.pair_code, session_id: catalog.session_id, project_ids: [a.project] },
-              catalogKey()
-            )
-          ).status
-        ).toBe(201);
+        const request = {
+          pair_code: catalog.pair_code,
+          session_id: catalog.session_id,
+          project_ids: [a.project]
+        };
+        expect(await f.web(a, "/api/v1/cli-catalog-grants", request, catalogKey())).toMatchObject({
+          status: 403,
+          body: { error_code: "cli.scope_denied" }
+        });
         await c.restart();
-        const session = { session_id: catalog.session_id };
-        const listed = await c.run("project list", { ...session, op: "project.list" }, 0, undefined, second);
-        expect(
-          z.object({ items: z.tuple([z.object({ project_id: z.literal(a.project) })]) }).safeParse(listed)
-            .success
-        ).toBe(true);
-        const found = await c.run("project search", { ...session, op: "project.search", q: "雾里" });
-        expect(JSON.stringify(found) === JSON.stringify(listed)).toBe(true);
-        const item = await c.run("project show", { ...session, op: "project.show", project_id: a.project });
-        expect(
-          z.object({ project_id: z.literal(a.project), title: z.literal("雾里来信") }).safeParse(item).success
-        ).toBe(true);
-        await c.error(
-          "project show",
-          { ...session, op: "project.show", project_id: uuid() },
-          "cli.resource_not_found"
-        );
-        await c.error("context", { ...session, op: "context" }, "cli.scope_denied");
+        expect(await c.status(catalog.session_id)).toHaveProperty("state", "pending");
         const p = await c.login();
         expect(p.session_id !== catalog.session_id && p.pair_code !== catalog.pair_code).toBe(true);
         const session_id = p.session_id;
@@ -131,12 +114,29 @@ it.runIf(process.platform === "linux" && !!release)(
         const { basis_id, grant_id } = z.object({ data: CliGrantSchema }).parse(grant.body).data;
         const priorStatus = await c.status(session_id);
         expect(priorStatus).toHaveProperty("scope", "project");
-        // 先用两个不同范围的委托，再在原入口补装 Skill。向导不应访问委托或改写已登记的连接。
+        const session = { session_id };
+        const listed = await c.run("project list", { ...session, op: "project.list" }, 0, undefined, second);
+        expect(
+          z.object({ items: z.tuple([z.object({ project_id: z.literal(a.project) })]) }).safeParse(listed)
+            .success
+        ).toBe(true);
+        const found = await c.run("project search", { ...session, op: "project.search", q: "雾里" });
+        expect(JSON.stringify(found) === JSON.stringify(listed)).toBe(true);
+        const item = await c.run("project show", { ...session, op: "project.show", project_id: a.project });
+        expect(
+          z.object({ project_id: z.literal(a.project), title: z.literal("雾里来信") }).safeParse(item).success
+        ).toBe(true);
+        await c.error(
+          "project show",
+          { ...session, op: "project.show", project_id: uuid() },
+          "cli.resource_not_found"
+        );
+        // 保留未消费的申请和已生效的单书委托，再在原入口补装 Skill。向导不应访问委托或改写已登记的连接。
         const beforeInstall = calls;
         await runChild({
           exe: join(dir, "maestro-setup"),
           cwd,
-          input: ["5", home, "YES", ""].join("\n")
+          input: ["5", home, "1", "YES", ""].join("\n")
         });
         const bound = readRegistration(home);
         const skill = skillPath(cwd, "antigravity");
@@ -155,7 +155,7 @@ it.runIf(process.platform === "linux" && !!release)(
           expect(installed.includes(hidden)).toBe(false);
         await c.restart();
         expect(JSON.stringify(await c.status(session_id)) === JSON.stringify(priorStatus)).toBe(true);
-        expect(await c.status(catalog.session_id)).toHaveProperty("scope", "catalog");
+        expect(await c.status(catalog.session_id)).toHaveProperty("state", "pending");
         const context = await c.run("context", { op: "context", session_id });
         expect(
           z
@@ -222,10 +222,12 @@ it.runIf(process.platform === "linux" && !!release)(
         await c.error("submit draft", submit, "system.dependency_unavailable");
         expect(missed).toBe(1);
         await c.restart();
-        for (const id of [operation_id, uuid()])
-          await c.error("submit draft", { ...submit, operation_id: id }, "request.idempotency_in_progress");
+        await c.error("submit draft", { ...submit, operation_id: uuid() }, "request.idempotency_in_progress");
+        await c.error("submit draft", { ...submit, text: "不同的投稿" }, "request.idempotency_conflict");
+        const recovered = CliContributionReceiptSchema.parse(await c.run("submit draft", submit));
         const receipt = { op: "receipt", session_id, operation_id };
         const original = CliContributionReceiptSchema.parse(await c.run("receipt", receipt));
+        expect(recovered).toEqual(original);
         expect(original.operation_id === operation_id && original.executor === "antigravity").toBe(true);
         expect(JSON.stringify(await c.run("submit draft", submit)) === JSON.stringify(original)).toBe(true);
         const explicit = await c.run("submit draft", { ...submit, executor: "antigravity" });
@@ -255,8 +257,20 @@ it.runIf(process.platform === "linux" && !!release)(
           expect(index.includes(hidden)).toBe(false);
         expect(await c.logout(session_id)).toEqual({ ended: true });
         await c.error("receipt", receipt, "cli.grant_invalid");
-        expect(await c.status(catalog.session_id)).toHaveProperty("scope", "catalog");
-        expect(await c.logout(catalog.session_id)).toEqual({ ended: true });
+        expect(await c.status(catalog.session_id)).toHaveProperty("state", "pending");
+        // 旧书目只供作者查阅和撤销，不能经原客户端取得书目身份。
+        const archived = await legacyCatalog(f, a, request, catalogKey());
+        expect(archived.status).toBe(201);
+        const id = z.object({ data: z.object({ grant_id: z.uuid() }) }).parse(archived.body).data.grant_id;
+        const prior = { session_id: catalog.session_id };
+        await c.error("project list", { ...prior, op: "project.list" }, "cli.grant_invalid");
+        await c.error("context", { ...prior, op: "context" }, "cli.grant_invalid");
+        const archive = "/api/v1/cli-catalog-grants";
+        expect((await f.web(a, archive)).body).toMatchObject({ data: [{ grant_id: id }] });
+        expect(
+          (await f.web(a, archive + "/" + id + "/revoke", {}, "cli.catalog.revoke:" + uuid())).status
+        ).toBe(200);
+        expect((await f.web(a, archive)).body).toMatchObject({ data: [{ grant_id: id, state: "revoked" }] });
         const [revoked] =
           await f.admin`SELECT revoked_at IS NOT NULL AS ok FROM cli_grants WHERE id=${grant_id}`;
         expect(revoked?.["ok"]).toBe(true);

@@ -10,7 +10,8 @@ import { openCliFixture, type CliFixture } from "./cli-fixture.ts";
 import { observe } from "./cli-lock-wait.ts";
 import { ephemeral } from "../scripts/device-sample.ts";
 import { sshFingerprint } from "../../packages/core/src/services/cli-device.ts";
-import { trusted, device } from "./cli-session-fixture.ts";
+import { legacyRenewal } from "./cli-renew-legacy.ts";
+import { device } from "./cli-session-fixture.ts";
 import { denied, invalid, Challenge, result, receipt, setup, testSigner } from "./cli-renew-fixture.ts";
 
 let f: CliFixture;
@@ -50,12 +51,14 @@ it.each(both)("%s 不接受助手的自报、其他密钥、另一设备、其�
   await g.shift();
   const before = await g.state();
   const c = await g.prepare();
-  const other = trusted(f, await device(f, "不同设备", g.p));
+  const other = legacyRenewal(f, await device(f, "不同设备", g.p), scope === "catalog");
   const frame = g.p.frame("renew.confirm", c.payload);
   expect(await other(frame)).toMatchObject(invalid);
-  expect(await trusted(f, { ...g.channel, entries: [] })(frame)).toMatchObject(invalid);
-  expect(await g.send({ ...frame, session_id: uuid() })).toMatchObject(invalid);
-  expect(await g.send({ ...frame, proof: "A".repeat(43) })).toMatchObject(invalid);
+  expect(await legacyRenewal(f, { ...g.channel, entries: [] }, scope === "catalog")(frame)).toMatchObject(
+    invalid
+  );
+  expect(await g.historical({ ...frame, session_id: uuid() })).toMatchObject(invalid);
+  expect(await g.historical({ ...frame, proof: "A".repeat(43) })).toMatchObject(invalid);
   for (const extra of [
     { confirmed: true },
     { public_key: g.signer.publicKey },
@@ -86,7 +89,8 @@ it.each(both)("%s 网页抢先操作后旧挑战失效，原号不可再发，�
   const g = await setup(f, scope);
   await g.shift();
   const c = await g.prepare();
-  expect(await g.touch()).toMatchObject({ status: 200, body: { data: { updated: true } } });
+  expect(await g.touch()).toMatchObject({ status: 200, body: { data: { updated: false } } });
+  expect(await g.legacyTouch()).toEqual({ updated: true });
   const touched = await g.state();
   expect(await c.finish()).toMatchObject(denied);
   expect(await g.state()).toEqual(touched);
@@ -101,7 +105,8 @@ it.each(both)("%s 无本人验证公钥时只许网页操作，原登录更早�
   const no = await setup(f, scope, { hello: false });
   await no.shift();
   expect(await no.ask()).toMatchObject(denied);
-  expect(await no.touch()).toMatchObject({ status: 200, body: { data: { updated: true } } });
+  expect(await no.touch()).toMatchObject({ status: 200, body: { data: { updated: false } } });
+  expect(await no.legacyTouch()).toEqual({ updated: true });
   const g = await setup(f, scope);
   await g.shift();
   await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '4 minutes' WHERE session_token=${g.a.token}`;

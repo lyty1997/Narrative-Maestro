@@ -63,6 +63,7 @@ export interface CliFixture {
     fetch: (req: Request) => Promise<Response> | Response;
     session: AppDeps["config"]["session"];
   };
+  readonly cliDeps: Parameters<typeof createCliService>[0];
   readonly cliService: ReturnType<typeof createCliService>;
   readonly valkeyClient: NonNullable<AppDeps["valkeyClient"]>;
   readonly admin: postgres.Sql;
@@ -127,7 +128,7 @@ export async function openCliFixture(
     disposers.push(() => valkey.close());
     const leaseService = createDirectorMainTurnLeaseService({ client: valkey });
     disposers.push(() => leaseService.close());
-    const cliService = createCliService({
+    const cliDeps: Parameters<typeof createCliService>[0] = {
       leaseService,
       toTurnSnapshot: turnReceipt,
       ...tx,
@@ -139,7 +140,8 @@ export async function openCliFixture(
       withIdempotentUnitOfWork,
       toCatalogSnapshot: catalogResource,
       toGrantSnapshot: grantResource
-    });
+    };
+    const cliService = createCliService(cliDeps);
     disposers.push(() => cliService.closeContextReads());
     const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: String(localCliEnabled) });
     const deps = { config, authService, cliService } as AppDeps;
@@ -181,6 +183,7 @@ export async function openCliFixture(
       browser: { fetch: (req) => app.fetch(req), session: config.session },
       leaseService,
       cliService,
+      cliDeps,
       valkeyClient: valkey,
       origin,
       close,
