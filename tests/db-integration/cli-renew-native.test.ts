@@ -35,7 +35,7 @@ afterAll(async () => {
 });
 
 it.each(["project", "catalog"] as const)(
-  "%s 以原生帧和真实数据库核对取消、旧截止、回执丢失与签名保真",
+  "%s 以历史原生帧和真实数据库核对取消、旧截止、回执丢失与签名保真",
   async (scope) => {
     const g = await setup(f, scope, { mode: "foreground" });
     await g.shift();
@@ -90,7 +90,8 @@ it.each(["project", "catalog"] as const)(
             expect(frame.proof === g.p.identity.proof).toBe(true);
             if (frame.op === "status") expect(frame.payload).toEqual({ for_renewal: true });
             calls.push(frame.op);
-            const result = await g.send(frame);
+            expect((await g.live(frame)).status).toBe(400);
+            const result = await g.historical(frame);
             if (lose && frame.op === "renew.confirm" && result.status === 200) throw new Error("回执丢失");
             return Buffer.from(JSON.stringify(result.body));
           },
