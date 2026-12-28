@@ -85,6 +85,7 @@ import type {
 } from "@narrative-maestro/core";
 import {
   createLlmGateway,
+  LOCAL_PROVIDER_ID,
   LlmGatewayError,
   loadLlmConfigFromEnv,
   MockLlmProvider
@@ -480,6 +481,7 @@ export async function buildContainer(
     }
   };
 
+  const configuredLlm = loadLlmConfigFromEnv(envSource);
   const dbPoolConfig = loadDbPoolConfigFromEnv(envSource);
   const dbClient = await createDbClient(dbPoolConfig, { logger: dbLogger });
   let valkeyClient: ValkeyClient | undefined;
@@ -625,21 +627,25 @@ export async function buildContainer(
       toRuleConflictCurrent: ruleRecordToResource
     });
 
-    // #101 先交付可验收的 Mock 垂直切片。#17（真实 provider 配置/熔断）与 #38（生产 quota）完成前，
-    // 组合根不注册 DeepSeek，即使环境里误放了 key 也不会产生真实调用；生产请求再由 quota gate 明确拒绝。
-    const configuredLlm = loadLlmConfigFromEnv(envSource);
-    const mockProvider = new MockLlmProvider("mock_writer", deterministicMockResult);
+    // 工作台只注册管理员显式选择的本机模型或默认模拟渠道。仅提供云端密钥不会外呼。
+    // 本机模式保留既有生产配额门禁，实际 token 仍按原计量路径入账。
+    const mockProvider = configuredLlm.local
+      ? undefined
+      : new MockLlmProvider("mock_writer", deterministicMockResult);
+    const allowedProvider = mockProvider?.providerId ?? LOCAL_PROVIDER_ID;
     const llmGateway = createLlmGateway({
-      config: { deepseek: null, defaultModel: configuredLlm.defaultModel },
-      mockProvider,
+      config: configuredLlm.local
+        ? configuredLlm
+        : { deepseek: null, defaultModel: configuredLlm.defaultModel },
+      ...(mockProvider ? { mockProvider } : {}),
       metering: {
         withTenantTransaction: tx.withTenantTransaction,
         pricing: {
           [configuredLlm.defaultModel]: { inputPerToken: 0, outputPerToken: 0 }
         },
         providerCostMultiplier: (providerId) => {
-          if (providerId !== mockProvider.providerId) {
-            throw new Error(`Writer Mock Gateway 收到未配置 provider：${providerId}`);
+          if (providerId !== allowedProvider) {
+            throw new Error(`模型网关收到未配置 provider：${providerId}`);
           }
           return 1;
         },
