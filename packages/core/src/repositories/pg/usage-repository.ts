@@ -13,10 +13,15 @@ import { and, asc, eq, isNull, sql } from "drizzle-orm";
 
 import { createUuidV7 } from "@narrative-maestro/shared";
 
-import { llmUsageEvents, quotaMonthlyBuckets } from "../../db/schema.ts";
+import { llmGatewayAttempts as attempts, llmUsageEvents, quotaMonthlyBuckets } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { LlmUsageEventRecord, QuotaMonthlyBucketRecord } from "../../domain/records.ts";
-import type { LlmUsageEventInput, UsageDelta, UsageRepository } from "../usage-repository.ts";
+import type {
+  GatewayAttemptStore,
+  LlmUsageEventInput,
+  UsageDelta,
+  UsageRepository
+} from "../usage-repository.ts";
 import { requireRow, toLlmUsageEventRecord } from "./mappers.ts";
 
 // 零 UUID：与 migration 唯一索引 coalesce(project_id, '00..0'::uuid) 对齐，user-scope 桶 project_id 为 NULL 时的占位。
@@ -24,6 +29,44 @@ const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
 
 export class PgUsageRepository implements UsageRepository {
   constructor(private readonly tx: DbTransaction) {}
+
+  private async queryGatewayAttempts(condition: ReturnType<typeof eq>) {
+    const rows = await this.tx
+      .select({ attempt: attempts, event: llmUsageEvents })
+      .from(attempts)
+      .leftJoin(llmUsageEvents, eq(attempts.usageId, llmUsageEvents.id))
+      .where(condition)
+      .orderBy(asc(attempts.attemptNo));
+    return rows.map((row) => ({
+      ...row.attempt,
+      usage: row.event ? toLlmUsageEventRecord(row.event) : null
+    }));
+  }
+  readonly gatewayAttempts: GatewayAttemptStore = {
+    reserve: async (input) => {
+      // Drizzle 的 insert 会为终态列补 DEFAULT，要求额外列权限。只写冻结列。
+      const r = input;
+      const [row] = await this.tx.execute<{ callId: string }>(sql`insert into ${attempts}
+        (call_id,tenant_id,user_id,project_id,chapter_id,request_id,attempt_no,task_id,task_kind,
+        trace_id,provider,model_requested,model_planned,requested_at,period_month,tariff_version,band,currency,
+        input_rate,hit_rate,output_rate,multiplier)
+        values(${r.callId},${r.tenantId},${r.userId},${r.projectId},${r.chapterId},${r.requestId},${r.attemptNo},
+        ${r.taskId},${r.taskKind},${r.traceId},${r.provider},${r.modelRequested},${r.modelPlanned},${r.requestedAt.toISOString()},
+        ${r.periodMonth},${r.tariffVersion},${r.band},${r.currency},${r.inputRate},${r.hitRate},${r.outputRate},${r.multiplier})
+        returning call_id as "callId"`);
+      if (row?.callId !== input.callId) throw new Error("网关外呼登记失败");
+    },
+    finish: async (callId, outcome) => {
+      const [row] = await this.tx
+        .update(attempts)
+        .set(outcome)
+        .where(and(eq(attempts.callId, callId), isNull(attempts.usageId), isNull(attempts.rejection)))
+        .returning({ callId: attempts.callId });
+      if (!row) throw new Error("网关尝试已结束或不可见");
+    },
+    listByRequest: (requestId) => this.queryGatewayAttempts(eq(attempts.requestId, requestId)),
+    read: async (callId) => (await this.queryGatewayAttempts(eq(attempts.callId, callId)))[0] ?? null
+  };
 
   async appendUsageEvent(input: LlmUsageEventInput): Promise<LlmUsageEventRecord> {
     const rows = await this.tx

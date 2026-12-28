@@ -92,9 +92,13 @@ export class PgWritingAttemptRepository implements WritingAttemptRepository {
     return rows.length === 1;
   }
   async register(owner: WritingOwner, r: WritingReservation) {
-    await this.tx
+    const [row] = await this.tx
       .execute(sql`insert into ${a} (call_id,tenant_id,user_id,project_id,writer_task_id,generation,attempt_no,provider,model,period_month,max_input_tokens,max_output_tokens)
-   values (${r.callId},${r.tenantId},${r.userId},${r.projectId},${owner.writerTaskId},${owner.generation},${r.attemptNo},${r.provider},${r.model},${r.periodMonth},${r.maxInputTokens},${r.maxOutputTokens})`);
+   values (${r.callId},${r.tenantId},${r.userId},${r.projectId},${owner.writerTaskId},${owner.generation},${r.attemptNo},${r.provider},${r.model},${r.periodMonth},${r.maxInputTokens},${r.maxOutputTokens})
+   returning pricing->>'mode' as mode`);
+    // 旧库会写入 mock 默认值。当前事务必须回滚，不能持错误计价发出请求。
+    if (row?.["mode"] !== (r.provider === "local_openai" ? "local" : "mock"))
+      throw new Error("候选稿计价快照与渠道不符，请核对写作机迁移版本");
   }
   async observe(owner: WritingOwner, callId: string) {
     const rows = await this.tx

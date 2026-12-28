@@ -42,6 +42,8 @@ import {
   customType,
   date,
   integer,
+  smallint,
+  numeric,
   jsonb,
   pgEnum,
   pgTable,
@@ -624,6 +626,33 @@ export const legacyReviewUnresolved = pgTable("legacy_review_unresolved", {
   chapterRevision: integer("chapter_revision").notNull(),
   gitRef: text("git_ref"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const llmGatewayAttempts = pgTable("llm_gateway_attempts", {
+  callId: uuid("call_id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id"),
+  chapterId: uuid("chapter_id"),
+  requestId: uuid("request_id").notNull(),
+  attemptNo: smallint("attempt_no").notNull(),
+  taskId: uuid("task_id").notNull(),
+  taskKind: text("task_kind").notNull(),
+  traceId: uuid("trace_id").notNull(),
+  provider: text("provider").notNull(),
+  modelRequested: text("model_requested").notNull(),
+  modelPlanned: text("model_planned").notNull(),
+  requestedAt: timestamp("requested_at", { withTimezone: true, precision: 3 }).notNull(),
+  periodMonth: date("period_month").notNull(),
+  tariffVersion: text("tariff_version").notNull(),
+  band: text("band").notNull(),
+  currency: text("currency").notNull(),
+  inputRate: numeric("input_rate").notNull(),
+  hitRate: numeric("hit_rate").notNull(),
+  outputRate: numeric("output_rate").notNull(),
+  multiplier: numeric("multiplier").notNull(),
+  rejection: text("rejection"),
+  usageId: uuid("usage_id")
 });
 
 export const llmUsageEvents = pgTable("llm_usage_events", {
