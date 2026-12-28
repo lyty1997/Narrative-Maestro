@@ -17,7 +17,9 @@ import {
   linkSync,
   appendFileSync
 } from "node:fs";
+import { once } from "node:events";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { afterEach, it, expect } from "vitest";
 import { CliCommandSchema, createUuidV7 as uuid, type CliAssistant } from "@narrative-maestro/shared";
@@ -37,6 +39,7 @@ import {
 import { stageFile, plan } from "../../scripts/native/install.ts";
 import { requireCurrent } from "../../scripts/native/files.ts";
 import { parseAction } from "../../scripts/native/invocation.ts";
+import { stdio } from "../../scripts/native/mcp.ts";
 
 const homes: string[] = [];
 afterEach(() => {
@@ -187,6 +190,75 @@ it("只装客户端的登记没有技能归属，遇到手动复制的同名文�
   edit(file, officialSkill(old).toString());
   expect(skillState(home, old)).toBe("conflict");
   expect(await change(old, undefined)).toBeUndefined();
+});
+it("将随包 Skill 的查书、核对、读稿与申请示例逐条送进真实 MCP 参数校验", async () => {
+  const { row } = temp();
+  const guide = officialSkill(row).toString().split("## 先核对本机入口")[0] ?? "";
+  const project_id = uuid(),
+    session_id = uuid();
+  const examples = [...guide.matchAll(/`(maestro_\w+)` `(\{[^\n]*?\})`/gu)];
+  const input = new PassThrough(),
+    output = new PassThrough();
+  const calls: unknown[] = [];
+  const running = stdio(
+    row.package.version,
+    (tool, args) => {
+      calls.push([tool, args]);
+      return Promise.resolve({ error_code: "cli.grant_invalid" });
+    },
+    input,
+    output
+  );
+  try {
+    for (const [id, [, name, raw]] of examples.entries()) {
+      const args: unknown = JSON.parse(
+        (raw ?? "").replace("作品编号", project_id).replace("申请编号", session_id)
+      );
+      const params = {
+        name,
+        arguments: args,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      };
+      const answer = once(output, "data", { signal: AbortSignal.timeout(3000) });
+      input.write(JSON.stringify({ jsonrpc: "2.0", id: id + 1, method: "tools/call", params }) + "\n");
+      expect(String((await answer)[0]), name).toContain("cli.grant_invalid");
+    }
+    expect(calls).toEqual([
+      ["project_list", {}],
+      ["project_search", { q: "书名片段" }],
+      ["project_show", { project_id }],
+      ["status", { scope: "project", project_id }],
+      ["context", { project_id }],
+      ["request_access", { scope: "project" }],
+      ["status", { session_id }]
+    ]);
+    expect(officialSkill(row).toString()).not.toMatch(/书目另行授权|另取新码|catalog/u);
+    for (const tool of ["director_history", "director_chat", "director_reply", "submit", "receipt"])
+      expect(guide).toContain("maestro_" + tool);
+  } finally {
+    input.end();
+    await running;
+    output.destroy();
+  }
+});
+it("兼容命令用原委托和作品编号核对单书，不能用选择器取代原委托", () => {
+  const session_id = uuid(),
+    project_id = uuid();
+  const command = { op: "project.show", project_id };
+  const parse = (selector: object) =>
+    parseAction(
+      JSON.stringify({ ...command, ...selector }),
+      command.op,
+      undefined,
+      "antigravity",
+      true,
+      () => session_id
+    );
+  expect(parse({ session_id })).toEqual({ session_id, command });
+  expect(() => parse({ scope: "project" })).toThrow();
 });
 it("接话指引分清授权状态的待答编号和历史中的原问题", () => {
   const { row } = temp();
