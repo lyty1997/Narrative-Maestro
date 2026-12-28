@@ -49,6 +49,10 @@ internal sealed class Desktop : Form {
             Flags=7,Callback=TrayEvent,Icon=Icon.Handle,Tip=Product};
         return Shell_NotifyIcon(action,ref data);
     }
+    // DPI 变化也会广播 TaskbarCreated。原图标仍在时，重复添加会失败。
+    bool EnsureTray() {
+        return Tray(1) || Tray(0);
+    }
     [DllImport("user32.dll")]
     static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")]
@@ -144,8 +148,8 @@ internal sealed class Desktop : Form {
             BeginInvoke(new Action(()=>{if(!IsDisposed && WindowState==FormWindowState.Normal)
                 FitWindow(WindowDpi(),Bounds,false);}));
         }
-        if(!setup && recreated!=0 && m.Msg==recreated) {
-            registered=Tray(0);
+        if(!setup && !quitting && recreated!=0 && m.Msg==recreated) {
+            registered=EnsureTray();
             if(!registered){Reveal();Note("通知区域暂不可用，请保留管理窗口。",true);}
         }
         if(!setup && m.Msg==TrayEvent && registered && !locked && m.WParam.ToInt64()==1){
@@ -159,6 +163,7 @@ internal sealed class Desktop : Form {
     readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer();
     readonly EventWaitHandle focus;
     bool busy, locked, quitting, pairing, suspend, opened;
+    bool sessionLocked, disconnected, asleep;
     DateTime refreshAt = DateTime.MaxValue;
     TextBox path;
     CheckBox[] skills;
@@ -182,7 +187,12 @@ internal sealed class Desktop : Form {
             Application.Run(new Desktop(true,null));
             return 0;
         }
+        // 升级期间旧程序可继续持有原版本。只有重复打开同一个安装版本才唤醒旧窗。
         string id=@"Local\NarrativeMaestro."+WindowsIdentity.GetCurrent().User.Value;
+        using(var hash=System.Security.Cryptography.SHA256.Create()) {
+            byte[] path=Encoding.UTF8.GetBytes(Application.ExecutablePath.ToUpperInvariant());
+            id+="."+BitConverter.ToString(hash.ComputeHash(path));
+        }
         bool first;
         using (var wake = new EventWaitHandle(false,EventResetMode.AutoReset,id,out first)) {
             if (!first) { wake.Set(); return 0; }
@@ -264,7 +274,7 @@ internal sealed class Desktop : Form {
         message.Text=text;
     }
     async Task<string[]> Ask(params string[] values) {
-        if(busy || locked)return null;
+        if(busy || (locked && values[0]!="close"))return null;
         busy=true;
         page.Enabled=false;
         UseWaitCursor=true;
@@ -490,16 +500,44 @@ internal sealed class Desktop : Form {
         Activate();
     }
     void Session(object sender,SessionSwitchEventArgs e) {
-        bool resume=e.Reason==SessionSwitchReason.SessionUnlock || e.Reason==SessionSwitchReason.RemoteConnect || e.Reason==SessionSwitchReason.ConsoleConnect;
-        if(resume || e.Reason==SessionSwitchReason.SessionLock || e.Reason==SessionSwitchReason.RemoteDisconnect || e.Reason==SessionSwitchReason.ConsoleDisconnect)
-            BeginInvoke(new MethodInvoker(()=>Privacy(!resume)));
+        PostPrivacy(()=>{
+            switch(e.Reason) {
+                case SessionSwitchReason.SessionLock: sessionLocked=true;break;
+                case SessionSwitchReason.SessionUnlock: sessionLocked=false;break;
+                case SessionSwitchReason.RemoteDisconnect:
+                case SessionSwitchReason.ConsoleDisconnect: disconnected=true;break;
+                case SessionSwitchReason.RemoteConnect:
+                case SessionSwitchReason.ConsoleConnect: disconnected=false;break;
+                default: return;
+            }
+            Privacy();
+        });
     }
     void Power(object sender,PowerModeChangedEventArgs e) {
-        if(e.Mode!=PowerModes.StatusChange)BeginInvoke(new MethodInvoker(()=>Privacy(e.Mode==PowerModes.Suspend)));
+        if(e.Mode!=PowerModes.StatusChange)PostPrivacy(()=>{
+            asleep=e.Mode==PowerModes.Suspend;
+            Privacy();
+        });
     }
-    void Privacy(bool hide) {
-        if(!hide){ locked=false; if(!busy && !suspend)Seal(); return; }
-        locked=true;
+    void PostPrivacy(MethodInvoker action) {
+        // SystemEvents 可能在窗口退订前已经发出回调。
+        try {
+            BeginInvoke(new MethodInvoker(()=>{if(!IsDisposed && !quitting)action();}));
+        } catch(InvalidOperationException) {
+            if(IsHandleCreated && !Disposing && !IsDisposed)throw;
+        }
+    }
+    void Privacy() {
+        // 恢复电源或重连桌面都不能单独解除会话锁。
+        bool hide=sessionLocked || disconnected || asleep;
+        if(locked==hide)return;
+        locked=hide;
+        if(!hide){
+            if(!registered)Reveal();
+            if(!busy && !suspend)Seal();
+            return;
+        }
+        menu.Close();
         Hide();
         Title("已暂停显示","");
         Note("");
@@ -509,12 +547,8 @@ internal sealed class Desktop : Form {
     }
     async void Seal() {
         suspend=false;
-        bool wasLocked=locked;
-        locked=false;
         pairing=false;
-        var close=Ask("close");
-        locked=wasLocked;
-        await close;
+        await Ask("close");
         opened=false;
         if(!locked && !IsDisposed)await RefreshStatus();
     }
@@ -527,7 +561,7 @@ internal sealed class Desktop : Form {
         if((e.CloseReason==CloseReason.UserClosing || e.CloseReason==CloseReason.None) && !quitting) {
             if(!setup){
                 e.Cancel=true;
-                registered=(registered && Tray(1)) || Tray(0);
+                registered=EnsureTray();
                 if(registered)Hide();
                 else Note("托盘登记失败，已保留窗口。可使用「退出管理」。",true);
                 return;
