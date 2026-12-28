@@ -14,6 +14,17 @@ import { z } from "zod";
 
 import { UuidSchema } from "./common.ts";
 
+const originCode = z.string().regex(/^[A-Za-z0-9_-]{22}$/u);
+export const OriginLoginSchema = z.strictObject({
+  email: z.email().max(254),
+  password: z
+    .string()
+    .max(256)
+    .refine((s) => !/\p{Cs}/u.test(s) && Array.from(s).length >= 15 && Array.from(s).length <= 128)
+});
+export const OriginRegisterSchema = OriginLoginSchema.extend({ invite_code: originCode });
+export const OriginActivateSchema = OriginLoginSchema.extend({ activation_code: originCode });
+
 // 前端通过 GET /api/v1/auth/me 拿当前 user / tenant / feature flags（不解析 session cookie）。
 export const AuthMeResponseSchema = z.object({
   user: z.object({

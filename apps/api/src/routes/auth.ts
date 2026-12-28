@@ -9,11 +9,12 @@
  * - /api/auth/*（lifecycle，不经 auth-boundary，登录前无 session）：dev-login / logout / csrf。
  * - /api/v1/auth/me（经 auth-boundary，读 c.var 已挂的 user/tenant）：返回 AuthMeResponse。
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { OriginActivateSchema, OriginLoginSchema, OriginRegisterSchema } from "@narrative-maestro/shared";
 import { webAuthorInput, type ValkeyClient } from "@narrative-maestro/core";
 
 import { consume } from "./cli-preview.ts";
-import { RateLimitError } from "../lib/app-error.ts";
+import { matchesSessionEntry } from "../middleware/auth-boundary.ts";
 
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -23,7 +24,7 @@ import type { AuthService, AuthSession } from "@narrative-maestro/core";
 import type { AuthMeResponse } from "@narrative-maestro/shared";
 
 import type { AppConfig } from "../config/env.ts";
-import { AppError } from "../lib/app-error.ts";
+import { AppError, RateLimitError } from "../lib/app-error.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { ok } from "../lib/response.ts";
 import type { AppEnv } from "../types.ts";
@@ -86,6 +87,60 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
   const { authService, config } = deps;
   const routes = new Hono<AppEnv>();
 
+  const origin = config.selfHostedOrigin;
+  if (origin) {
+    routes.use("*", async (c, next) => {
+      if (
+        !c.get("webBinding") &&
+        (c.req.header("Sec-Fetch-Site") !== "same-origin" ||
+          ((c.req.method !== "GET" || c.req.header("Origin") !== undefined) &&
+            c.req.header("Origin") !== origin))
+      )
+        throw new AppError("auth.csrf_invalid");
+      await next();
+    });
+    for (const [path, schema] of [
+      ["/register", OriginRegisterSchema],
+      ["/origin-activate", OriginActivateSchema],
+      ["/origin-login", OriginLoginSchema]
+    ] as const) {
+      routes.post(path, async (c) => {
+        if (c.get("webBinding") || !authService.startOriginSession || !deps.valkeyClient) return c.notFound();
+        if (
+          new URL(c.req.url).search ||
+          c.req.header("Idempotency-Key") !== undefined ||
+          c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json"
+        )
+          throw new AppError("request.validation_failed");
+        const token = getCookie(c, config.session.cookieName);
+        if (token && matchesSessionEntry(token, config, false) && (await authService.resolveSession(token)))
+          throw new AppError("auth.session_already_active");
+        const limiter = deps.valkeyClient;
+        // 只接收固定回环站点。请求方无法借助转发头选择限流桶。
+        const debit = async (key: string): Promise<void> => {
+          const result = await limiter.eval(consume, ["rl:origin:" + key], ["5", String(5 / 60)]);
+          const [, retry] = z.tuple([z.int().nonnegative(), z.int().nonnegative()]).parse(result);
+          if (retry > 0) throw new RateLimitError(5, 0, retry);
+        };
+        await debit("site:" + origin);
+        const input = await parseJsonBody(c, schema, { strictUtf8: true });
+        await debit("user:" + createHash("sha256").update(input.email.toLowerCase()).digest("hex"));
+        const session = await authService.startOriginSession(input, config.authorSetupAdmin);
+        if (!session) {
+          c.get("logger").warn({ event: "auth.login_failed", method: path }, "原站认证失败");
+          throw new AppError(path === "/register" ? "auth.invite_invalid" : "auth.session_expired");
+        }
+        c.get("logger").info(
+          { event: "auth.login_succeeded", method: path, account: session.userId },
+          "原站认证成功"
+        );
+        setSessionCookie(c, config, session);
+        setCsrfCookie(c, config, mintCsrfToken());
+        return ok(c, { user_id: session.userId });
+      });
+    }
+  }
+
   routes.post("/login", async (c) => {
     const owner = c.get("webBinding");
     if (!owner || !authService.startWebSession || !deps.valkeyClient) return c.notFound();
@@ -115,6 +170,7 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
     if (
       existingSessionToken !== undefined &&
       existingSessionToken.length > 0 &&
+      matchesSessionEntry(existingSessionToken, config, false) &&
       (await authService.resolveSession(existingSessionToken)) !== null
     ) {
       // M1 不做账号热切换：必须先全局 logout，不能让旧 tab 的 operation 跨身份继承。
@@ -139,8 +195,9 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
 
   routes.post("/logout", async (c) => {
     const token = getCookie(c, config.session.cookieName);
-    if (token !== undefined) {
-      if (token.startsWith("wm.") && !c.get("webBinding")) throw new AppError("auth.session_expired");
+    if (token !== undefined && token.startsWith("wm.") !== !!c.get("webBinding"))
+      throw new AppError("auth.session_expired");
+    if (token !== undefined && matchesSessionEntry(token, config, !!c.get("webBinding"))) {
       await authService.endSession(token);
     }
     // 有无 session 都幂等双清：共享终端的下一位用户不得继承前一登录 epoch 的 CSRF token。

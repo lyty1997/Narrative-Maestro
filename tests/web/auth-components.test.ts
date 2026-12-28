@@ -186,6 +186,32 @@ afterEach(() => {
 });
 
 describe("Auth components", () => {
+  it("原站切换用途清空密码和短码，只向对应登录入口交付本次输入", async () => {
+    const controller = fakeController(anonymousState());
+    renderWithAuth(controller, createElement(LoginScreen, { origin: true }));
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const fill = (label: string | RegExp, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    await screen.findByRole("heading", { name: "登录写作机" });
+    click("受邀新建账号");
+    fill("邮箱", "author@example.test");
+    fill("邀请码", "a".repeat(22));
+    fill(/设置原站密码/u, "x".repeat(16));
+    click("激活已有账号");
+    for (const name of ["原站激活码", /设置原站密码/u])
+      expect(screen.getByLabelText(name)).toHaveProperty("value", "");
+    fill("原站激活码", "b".repeat(22));
+    fill(/设置原站密码/u, "y".repeat(16));
+    click("激活已有账号");
+    expect(controller.loginMock).toHaveBeenCalledExactlyOnceWith({
+      email: "author@example.test",
+      origin: "activate",
+      password: "y".repeat(16),
+      activation_code: "b".repeat(22)
+    });
+    for (const name of ["原站激活码", /设置原站密码/u])
+      expect(screen.getByLabelText(name)).toHaveProperty("value", "");
+  });
   it("Provider 建立 controller 前挂载的 descendant cleanup consumer 会被缓冲并绑定", async () => {
     const controller = fakeController(anonymousState());
     const unregisterCheckpoint = vi.fn();

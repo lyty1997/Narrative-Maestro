@@ -12,6 +12,7 @@
  * dev-login 写 session，auth-boundary 每请求读 session 验有效性。
  */
 import type { UserId } from "../context.ts";
+import type { OriginInput } from "../services/origin-auth.ts";
 import type { AuthorBinding, AuthorInput, SetupOwner, SetupStatus } from "../services/web-author.ts";
 import type { TenantRecord, UserRecord } from "../domain/records.ts";
 
@@ -36,6 +37,12 @@ export interface SessionUserWithTenant {
 }
 
 export interface AuthRepository {
+  authenticateOrigin?(
+    input: OriginInput,
+    newUser: UserId,
+    newSpace: string,
+    admin?: string
+  ): Promise<UserId | null>;
   authorSetup?(
     owner: SetupOwner,
     issue?: { prior: string | null; digest: string }

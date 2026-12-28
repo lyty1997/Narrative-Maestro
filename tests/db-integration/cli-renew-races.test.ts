@@ -4,6 +4,7 @@
  * 文件摘要：检验挑战归属、并发、原登录封顶、网页和交接抢先以及等锁跨过截止的真实结果。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { openCliFixture, type CliFixture } from "./cli-fixture.ts";
@@ -109,14 +110,14 @@ it.each(both)("%s 无本人验证公钥时只许网页操作，原登录更早�
   expect(await no.legacyTouch()).toEqual({ updated: true });
   const g = await setup(f, scope);
   await g.shift();
-  await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '4 minutes' WHERE session_token=${g.a.token}`;
+  await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '4 minutes' WHERE session_token=${originKey(g.a.token)}`;
   expect(await g.ask()).toMatchObject(denied);
-  await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '8 minutes' WHERE session_token=${g.a.token}`;
+  await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '8 minutes' WHERE session_token=${originKey(g.a.token)}`;
   const c = await g.prepare();
   const ack = result(await c.finish(), receipt);
   const [cap] =
     await f.admin`SELECT g.expires_at=s.expires AS matched FROM ${g.table} g JOIN sessions s ON s.user_id=g.user_id
- WHERE g.id=${g.grant_id} AND s.session_token=${g.a.token}`;
+ WHERE g.id=${g.grant_id} AND s.session_token=${originKey(g.a.token)}`;
   expect(cap?.["matched"]).toBe(true);
   expect(ack.expires_at).toBe(new Date((await g.state()).deadline).toISOString());
   await f.logout(g.a.token);

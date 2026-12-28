@@ -167,12 +167,17 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
   }
 }
 
-export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>): React.ReactNode {
+export function LoginScreen({
+  nextPath,
+  origin = false
+}: Readonly<{ nextPath?: string | null; origin?: boolean }>): React.ReactNode {
   const auth = useAuthSession();
   const router = useAppRouter();
   const destination = resolveAuthNextPath(nextPath);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [mode, setMode] = useState<"login" | "register" | "activate">("login");
+  const [code, setCode] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -194,15 +199,44 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
       setLocalError("请输入邮箱和密码。");
       return;
     }
+    if (origin) {
+      if (Array.from(password).length < 15 || Array.from(password).length > 128) {
+        setLocalError("原站密码应为 15 到 128 个字符。");
+        return;
+      }
+      if (mode !== "login" && !/^[a-zA-Z0-9_-]{22}$/u.test(code)) {
+        setLocalError(mode === "activate" ? "请填写完整的原站激活码。" : "请填写完整的邀请码。");
+        return;
+      }
+      const input = {
+        email: email.trim(),
+        password,
+        origin: mode,
+        ...(mode === "login" ? {} : mode === "register" ? { invite_code: code } : { activation_code: code })
+      };
+      setPassword("");
+      setCode("");
+      invoke(() => auth.login(input));
+      return;
+    }
     invoke(() => auth.login({ email, password }));
   };
 
+  const title = { login: "登录写作机", activate: "激活已有账号", register: "受邀新建账号" } as const;
   return (
     <main className={styles["page"]}>
       <section className={styles["loginCard"]} aria-labelledby="login-title">
         <p className={styles["brand"]}>Narrative Maestro</p>
-        <h1 id="login-title">登录创作工作台</h1>
-        <p className={styles["lead"]}>使用试用账号的邮箱和密码登录。</p>
+        <h1 id="login-title">{origin ? title[mode] : "登录创作工作台"}</h1>
+        <p className={styles["lead"]}>
+          {!origin
+            ? "使用试用账号的邮箱和密码登录。"
+            : mode === "login"
+              ? "使用邮箱和本机原站密码登录。"
+              : mode === "activate"
+                ? "填写部署者为当前账号签发的原站激活码。"
+                : "使用收到邀请的邮箱创建写作空间。"}
+        </p>
         <form className={styles["form"]} onSubmit={submit} noValidate>
           <label className={styles["field"]}>
             邮箱
@@ -216,12 +250,25 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
               }}
             />
           </label>
+          {origin && mode !== "login" && (
+            <label className={styles["field"]}>
+              {mode === "activate" ? "原站激活码" : "邀请码"}
+              <input
+                type="password"
+                autoComplete="off"
+                value={code}
+                onChange={(event) => {
+                  setCode(event.currentTarget.value.trim());
+                }}
+              />
+            </label>
+          )}
           <label className={styles["field"]}>
-            密码
+            {origin ? (mode === "login" ? "原站密码" : "设置原站密码（15–128 个字符）") : "密码"}
             <input
               name="password"
               type="password"
-              autoComplete="current-password"
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
               value={password}
               onChange={(event) => {
                 setPassword(event.currentTarget.value);
@@ -235,9 +282,29 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
             </div>
           )}
           <button className={styles["submit"]} type="submit">
-            登录
+            {origin && mode !== "login" ? title[mode] : "登录"}
           </button>
         </form>
+        {origin && (
+          <div className={styles["options"]}>
+            {(["login", "register", "activate"] as const)
+              .filter((x) => x !== mode)
+              .map((x) => (
+                <button
+                  type="button"
+                  key={x}
+                  onClick={() => {
+                    setLocalError(null);
+                    setPassword("");
+                    setCode("");
+                    setMode(x);
+                  }}
+                >
+                  {title[x]}
+                </button>
+              ))}
+          </div>
+        )}
       </section>
     </main>
   );

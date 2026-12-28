@@ -11,7 +11,9 @@ import { ConnectedProject } from "../../src/features/projects/connected-project.
 import { ProjectsHub } from "../../src/features/projects/projects-hub.tsx";
 import { ComputerGuide } from "../../src/features/cli/computer-guide.tsx";
 import { CatalogAssistant } from "../../src/features/cli/catalog-assistant.tsx";
-import { showLocalCli } from "../../src/server/local-cli.ts";
+import { showLocalCli, showOrigin } from "../../src/server/local-cli.ts";
+
+export const dynamic = "force-dynamic";
 
 export default function ProjectsPage(): React.ReactElement {
   return (
@@ -19,12 +21,8 @@ export default function ProjectsPage(): React.ReactElement {
       <ProjectsHub
         accountAction={
           <>
-            {showLocalCli() ? (
-              <>
-                <CatalogAssistant />
-                <ComputerGuide />
-              </>
-            ) : null}
+            {showLocalCli() ? <CatalogAssistant /> : null}
+            {showLocalCli() || showOrigin() ? <ComputerGuide pairing={showLocalCli()} /> : null}
             <LogoutButton />
           </>
         }

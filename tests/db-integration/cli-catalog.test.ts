@@ -99,7 +99,7 @@ describe("#512 授权书目", () => {
     const p = await authorize(a, [a.project]);
     const [proof] = await f.admin`SELECT
       g.expires_at=s.expires AS capped,
-      position(s.session_token in row_to_json(g)::text)=0 AND position(${p.secret} in row_to_json(g)::text)=0 AS clean,
+      position(${a.token} in row_to_json(g)::text)=0 AND position(${p.secret} in row_to_json(g)::text)=0 AS clean,
       has_column_privilege(${roles.app},'cli_catalog_grants','project_ids','UPDATE') AS expand,
       has_table_privilege(${roles.system},'cli_catalog_grants','SELECT') AS scan,
       has_table_privilege(${roles.app},'cli_pair_codes','SELECT') AS codes

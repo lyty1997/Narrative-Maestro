@@ -43,9 +43,8 @@ export function webSessionKey(token: string) {
   if (token.startsWith("wb:")) throw Error("invalid session");
   return token.startsWith("wm.") ? "wb:" + createHash("sha256").update(token).digest("hex") : token;
 }
-export async function verifyAuthor(input: AuthorInput, row: PasswordRecord | undefined) {
-  const salt = row?.salt ?? randomBytes(16).toString("hex");
-  const message = Buffer.from(input.password);
+export async function derivePassword(password: string, salt = randomBytes(16).toString("hex")) {
+  const message = Buffer.from(password);
   try {
     const value = await new Promise<Buffer>((resolve, reject) => {
       crypto.argon2(
@@ -57,14 +56,20 @@ export async function verifyAuthor(input: AuthorInput, row: PasswordRecord | und
         }
       );
     });
-    if (input.setup_code !== undefined) {
-      const check = createHash("sha256").update(input.setup_code, "ascii").digest();
-      if (!row?.setup || !timingSafeEqual(check, Buffer.from(row.setup, "hex"))) return;
-      return { salt, digest: value.toString("hex") };
-    }
-    if (!row?.digest || !timingSafeEqual(value, Buffer.from(row.digest, "hex"))) return;
-    return { salt, digest: row.digest };
+    return { salt, digest: value.toString("hex") };
   } finally {
     message.fill(0);
   }
+}
+
+export async function verifyAuthor(input: AuthorInput, row: PasswordRecord | undefined) {
+  const proof = await derivePassword(input.password, row?.salt ?? undefined);
+  if (input.setup_code !== undefined) {
+    const check = createHash("sha256").update(input.setup_code, "ascii").digest();
+    if (!row?.setup || !timingSafeEqual(check, Buffer.from(row.setup, "hex"))) return;
+    return proof;
+  }
+  if (!row?.digest || !timingSafeEqual(Buffer.from(proof.digest, "hex"), Buffer.from(row.digest, "hex")))
+    return;
+  return proof;
 }

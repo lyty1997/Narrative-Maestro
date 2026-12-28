@@ -137,6 +137,25 @@ export const sessions = pgTable("sessions", {
   expires: timestamp("expires", { withTimezone: true }).notNull()
 });
 
+export const inviteCodes = pgTable("invite_codes", {
+  digest: text("digest").primaryKey(),
+  email: citext("email").notNull(),
+  purpose: text("purpose").notNull(),
+  targetUser: uuid("target_user"),
+  targetSpace: uuid("target_space"),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  usedBy: uuid("used_by"),
+  usedAt: timestamp("used_at", { withTimezone: true })
+});
+
+export const originCredentials = pgTable("origin_credentials", {
+  userId: uuid("user_id").primaryKey(),
+  ownerSpace: uuid("owner_space").notNull(),
+  salt: text("salt").notNull(),
+  passwordDigest: text("password_digest").notNull(),
+  algorithm: text("algorithm").notNull()
+});
+
 export const tenants = pgTable("tenants", {
   id: uuid("id").primaryKey(),
   name: text("name").notNull(),

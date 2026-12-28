@@ -4,6 +4,7 @@
  * 文件摘要：从真实登录及 CLI 跟踪原授权的存量截止、活动上报退役、重放与显式注销。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { z } from "zod";
 import { CLI_GRANT_ACTIVITY_PATH as path, createUuidV7 as uuid } from "@narrative-maestro/shared";
@@ -119,7 +120,7 @@ it.each(["project", "catalog"] as const)(
     const a = await book(f);
     const g = await issue(f, a, scope);
     await g.shift(50);
-    await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '25 minutes' WHERE session_token=${a.token}`;
+    await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '25 minutes' WHERE session_token=${originKey(a.token)}`;
     const old = await g.state();
     expect(await g.touch()).toMatchObject(updated(false));
     expect(await g.state()).toEqual(old);

@@ -22,6 +22,13 @@ import type { AppConfig } from "../config/env.ts";
 import { AppError } from "../lib/app-error.ts";
 import type { AppEnv } from "../types.ts";
 
+// 用户升级时浏览器可能仍有同名开发 Cookie。登录判断、鉴权和退出必须使用同一入口。
+export function matchesSessionEntry(token: string, config: Readonly<AppConfig>, bound: boolean) {
+  if (bound) return token.startsWith("wm.");
+  if (config.selfHostedOrigin) return token.startsWith("or.");
+  return !token.startsWith("or.") && !token.startsWith("wm.");
+}
+
 export function authBoundary(
   authService: AuthService,
   config: Readonly<AppConfig>
@@ -32,7 +39,15 @@ export function authBoundary(
       throw new AppError("auth.session_expired", { logMessage: "缺少 session cookie" });
     }
     const binding = c.get("webBinding");
-    if (!!binding !== token.startsWith("wm.")) throw new AppError("auth.session_expired");
+    if (!matchesSessionEntry(token, config, !!binding)) throw new AppError("auth.session_expired");
+    if (!binding && config.selfHostedOrigin) {
+      if (
+        c.req.header("Sec-Fetch-Site") !== "same-origin" ||
+        (c.req.method !== "GET" && c.req.header("Origin") !== config.selfHostedOrigin) ||
+        (c.req.header("Origin") !== undefined && c.req.header("Origin") !== config.selfHostedOrigin)
+      )
+        throw new AppError("auth.csrf_invalid");
+    }
     const resolved = await authService.resolveSession(token);
     if (
       resolved === null ||

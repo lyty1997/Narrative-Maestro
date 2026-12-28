@@ -83,9 +83,10 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
     await next();
   });
 
-  const cliEnabled = !deps.config.isProduction && deps.config.localCliEnabled;
+  const localTools = !deps.config.isProduction && deps.config.localCliEnabled;
+  const cliEnabled = localTools || !!(deps.config.selfHostedOrigin && deps.config.selfHostedPairing);
   if (cliEnabled && !deps.cliService) throw new Error("本机协作缺少授权服务");
-  if (cliEnabled && deps.cliService) app.route("/api/cli/v1", createCliRoutes(deps.cliService));
+  if (localTools && deps.cliService) app.route("/api/cli/v1", createCliRoutes(deps.cliService));
 
   // 授权材料不可缓存，含认证、CSRF 和输入限制提前返回的失败。
   for (const scopedPath of [
@@ -111,6 +112,11 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   }
 
   // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
+  app.use("/api/auth/*", async (c, next) => {
+    await next();
+    // 拒绝或异常会替换原始 Response。对最终响应统一禁止缓存，包括限流和体积检查失败。
+    c.res.headers.set("Cache-Control", "no-store");
+  });
   app.use("/api/auth/*", guardCliGrantKeys);
   app.use("/api/auth/*", dynamicJsonBodyLimit);
   app.route("/api/auth", createAuthLifecycleRoutes(deps));
@@ -151,7 +157,8 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
     app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService));
     app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));
   }
-  if (deps.config.authorSetupAdmin) app.route("/api/v1/account/author-setup", authorSetupRoutes(deps));
+  if (deps.config.authorSetupAdmin && (!deps.config.isProduction || deps.config.selfHostedOrigin))
+    app.route("/api/v1/account/author-setup", authorSetupRoutes(deps));
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
   app.route("/api/v1/projects", createMaterialRoutes(deps.materialService));

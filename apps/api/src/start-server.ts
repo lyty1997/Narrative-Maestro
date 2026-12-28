@@ -7,6 +7,7 @@
 /**
  * 生产/dev 启动入口：校验配置（生产硬断言失败即退出）→ 装配 container（真 PG）→ createApp → serve。
  */
+import crypto from "node:crypto";
 import { serve } from "@hono/node-server";
 import { databaseErrorDiagnostic } from "@narrative-maestro/core";
 import { ZodError } from "zod";
@@ -33,7 +34,13 @@ function loadConfigOrExit(): AppConfig {
 
 export async function startApiServer(bind?: { port: number; hostname: string }): Promise<void> {
   const config = loadConfigOrExit();
-  if (config.localCliEnabled && bind !== undefined && bind.hostname !== "127.0.0.1") {
+  if (config.selfHostedOrigin && typeof crypto.argon2 !== "function")
+    throw new Error("原站登录需要支持 Argon2 的 Node.js 运行时");
+  if (
+    (config.localCliEnabled || config.selfHostedOrigin) &&
+    bind !== undefined &&
+    bind.hostname !== "127.0.0.1"
+  ) {
     throw new Error("本机协作只能绑定 127.0.0.1");
   }
   const container = await buildContainer(config, process.env);
@@ -41,7 +48,7 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
   try {
     // 只有常规写作机入口能接管系统登记。指定临时监听地址的受管演练只启用自身回环，
     // 不读取宿主 SSH 设置，也不能让真实设备连入临时作者和样书。
-    if (config.localCliEnabled && bind === undefined) {
+    if ((config.localCliEnabled || config.selfHostedPairing) && bind === undefined) {
       const { openCliTransport } = await import("./cli/transport.ts");
       // 仅供固定清单在进程内调用，复用真实 API 中间件，不解析外部上游地址。
       transport = await openCliTransport(
@@ -73,7 +80,10 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
     config
   });
   // 端口由 loadAppConfig 经 zod 校验后给出（#46：不再自读 process.env['PORT']，越界/非法在配置校验阶段已 fail-fast）。
-  const listener = bind ?? { port: config.port, ...(config.isProduction ? {} : { hostname: "127.0.0.1" }) };
+  const listener = bind ?? {
+    port: config.port,
+    ...(config.isProduction && !config.selfHostedOrigin ? {} : { hostname: "127.0.0.1" })
+  };
   const server = serve({ fetch: app.fetch, ...listener }, (info) => {
     const host = info.family === "IPv6" ? `[${info.address}]` : info.address;
     console.log(`API listening on http://${host}:${info.port}`);

@@ -4,6 +4,7 @@
  * 文件摘要：通过 PostgreSQL 实际锁等待、写入故障与重放检查交接的唯一性和事务边界。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { CliGrantSchema, createUuidV7 as uuid, CLI_GRANT_ACTIVITY_PATH } from "@narrative-maestro/shared";
 import { z } from "zod";
@@ -131,7 +132,7 @@ it("原登录锁等待期间旧权到期，旧确认失效，重新确认空位�
   await f.admin`UPDATE cli_grants SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=${old.id}`;
   let pending: ReturnType<typeof f.web> | undefined;
   await f.admin.begin(async (tx) => {
-    await tx`SELECT 1 FROM sessions WHERE session_token=${a.token} FOR UPDATE`;
+    await tx`SELECT 1 FROM sessions WHERE session_token=${originKey(a.token)} FOR UPDATE`;
     pending = f.web(b, b.grants, { ...p.grant, expected_grant_id: old.id }, grantKey());
     await observe(tx);
     await tx`SELECT pg_sleep_until(expires_at+interval '5 milliseconds') FROM cli_grants WHERE id=${old.id}`;

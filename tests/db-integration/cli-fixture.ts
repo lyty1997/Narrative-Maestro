@@ -58,6 +58,7 @@ interface ResponseData {
   readonly cache: string | null;
 }
 export interface CliFixture {
+  readonly authService: AppDeps["authService"];
   setupFor: (author: CliAuthor) => (req: Request) => Promise<Response> | Response;
   readonly browser: {
     fetch: (req: Request) => Promise<Response> | Response;
@@ -181,6 +182,7 @@ export async function openCliFixture(
         return (req) => setup.fetch(req);
       },
       browser: { fetch: (req) => app.fetch(req), session: config.session },
+      authService,
       leaseService,
       cliService,
       cliDeps,

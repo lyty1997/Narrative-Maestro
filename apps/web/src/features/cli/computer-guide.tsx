@@ -235,7 +235,7 @@ function PairPanel() {
   );
 }
 
-export function ComputerGuide(): React.ReactElement {
+export function ComputerGuide({ pairing = true }: Readonly<{ pairing?: boolean }> = {}): React.ReactElement {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [open, setOpen] = React.useState(false);
   return (
@@ -271,7 +271,11 @@ export function ComputerGuide(): React.ReactElement {
         <div className={styles["body"]}>
           {open && (
             <SetupSection>
-              <PairPanel />
+              {pairing ? (
+                <PairPanel />
+              ) : (
+                <p>本机尚未启用设备连接。已指定的管理员可在「账号管理」中准备设置码。</p>
+              )}
             </SetupSection>
           )}
         </div>

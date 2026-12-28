@@ -4,6 +4,7 @@
  * 文件摘要：从隔离登录申请两类授权，在专用测试库内平移授权时间，保持机器时钟不变。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { z } from "zod";
 import { expect } from "vitest";
 import {
@@ -98,7 +99,7 @@ export async function book(f: CliFixture) {
 }
 export async function anotherLogin(f: CliFixture, a: CliAuthor) {
   const token = uuid();
-  await f.admin`INSERT INTO sessions(session_token,user_id,expires) VALUES(${token},${a.userId},clock_timestamp()+interval '12 hours')`;
+  await f.admin`INSERT INTO sessions(session_token,user_id,expires) VALUES(${originKey(token)},${a.userId},clock_timestamp()+interval '12 hours')`;
   return { ...a, token, cookie: "nm.session=" + token + "; nm.csrf=fixture" };
 }
 export function updated(value: boolean) {

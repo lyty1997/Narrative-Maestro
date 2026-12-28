@@ -27,7 +27,7 @@ import { ApiClientContractError, ApiError, type RequestContext } from "../../api
 import { qk } from "../../api/query-keys.ts";
 import type { SessionQueryClientOwner } from "../../api/session-query-client.ts";
 import {
-  DevCredentialsSchema,
+  LocalLoginSchema,
   BrowserCredentialsSchema,
   fetchCurrentAuthSession,
   reconcileCurrentAuthSession,
@@ -580,7 +580,7 @@ export function createAuthSessionController(
 
     login(credentials): Promise<void> {
       if (state.kind !== "anonymous" || stopped) return Promise.resolve();
-      const parsed = (isWorkbench() ? BrowserCredentialsSchema : DevCredentialsSchema).safeParse(credentials);
+      const parsed = (isWorkbench() ? BrowserCredentialsSchema : LocalLoginSchema).safeParse(credentials);
       if (!parsed.success) {
         transition({
           type: "login_validation_failed",

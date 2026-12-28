@@ -1186,7 +1186,14 @@ export async function requestAuthLifecycleJson<
   if (
     prepared.method !== "POST" ||
     (capability.kind === "login"
-      ? prepared.pathname !== (isWorkbench() ? "/api/auth/login" : "/api/auth/dev-login")
+      ? isWorkbench()
+        ? prepared.pathname !== "/api/auth/login"
+        : ![
+            "/api/auth/dev-login",
+            "/api/auth/register",
+            "/api/auth/origin-activate",
+            "/api/auth/origin-login"
+          ].includes(prepared.pathname)
       : prepared.pathname !== "/api/auth/logout")
   ) {
     throw contractError(

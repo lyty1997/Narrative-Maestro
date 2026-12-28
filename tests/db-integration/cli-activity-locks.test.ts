@@ -4,6 +4,7 @@
  * 文件摘要：观测 PostgreSQL 的真实阻塞关系，检验授权跨过截止、撤权和原登录竞态。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { createHash } from "node:crypto";
 import { webSessionKey } from "@narrative-maestro/core";
 import { z } from "zod";
@@ -59,7 +60,7 @@ it("原登录行在授权行之后等待，锁后必须再取当前时间", asyn
   await f.admin`UPDATE cli_grants SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=${g.id}`;
   let pending: ReturnType<typeof g.legacyTouch> | undefined;
   await f.admin.begin(async (tx) => {
-    await tx`SELECT 1 FROM sessions WHERE session_token=${a.token} FOR UPDATE`;
+    await tx`SELECT 1 FROM sessions WHERE session_token=${originKey(a.token)} FOR UPDATE`;
     pending = g.legacyTouch();
     await observe(tx);
     await tx`SELECT pg_sleep_until(expires_at+interval '3 milliseconds') FROM cli_grants WHERE id=${g.id}`;
@@ -89,7 +90,7 @@ it("活动已锁定授权时网页撤权排队，撤权落库后成功回执绝�
   const k = key();
   let pending: ReturnType<typeof g.legacyTouch> | undefined, revoke: ReturnType<typeof g.revoke> | undefined;
   await f.admin.begin(async (tx) => {
-    await tx`SELECT 1 FROM sessions WHERE session_token=${a.token} FOR UPDATE`;
+    await tx`SELECT 1 FROM sessions WHERE session_token=${originKey(a.token)} FOR UPDATE`;
     pending = g.legacyTouch(k);
     await observe(tx);
     revoke = g.revoke();
@@ -131,7 +132,7 @@ it.each(["project", "catalog"] as const)(
     const initial = await g.state();
     let pending: ReturnType<typeof g.legacyTouch> | undefined;
     await f.admin.begin(async (tx) => {
-      await tx`DELETE FROM sessions WHERE session_token=${a.token}`;
+      await tx`DELETE FROM sessions WHERE session_token=${originKey(a.token)}`;
       pending = g.legacyTouch();
       await observe(tx);
     });
@@ -165,7 +166,7 @@ it.each(["contribution", "question"])(
     }
     let result: Promise<unknown> | undefined;
     await f.admin.begin(async (tx) => {
-      await tx`SELECT 1 FROM sessions WHERE session_token=${a.token} FOR UPDATE`;
+      await tx`SELECT 1 FROM sessions WHERE session_token=${originKey(a.token)} FOR UPDATE`;
       result = write().then(
         () => "inserted",
         (e: unknown) => e

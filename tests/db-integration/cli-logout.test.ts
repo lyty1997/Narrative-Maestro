@@ -4,6 +4,7 @@
  * 文件摘要：独立委托退出只收回本次授权，原证明此后只能重查同一次结束回执。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { legacyCatalog } from "./cli-legacy-catalog.ts";
 import { observe } from "./cli-lock-wait.ts";
 import { it, expect } from "vitest";
@@ -167,7 +168,7 @@ it("等待原登录锁期间过期，页面后续同书授权不会被迟到退�
     await f.admin`UPDATE cli_grants SET expires_at=clock_timestamp()+interval '2 seconds' WHERE pair_session_id=${ref}`;
     let pending: ReturnType<typeof send> | undefined;
     await f.admin.begin(async (tx) => {
-      await tx`SELECT 1 FROM sessions WHERE session_token=${a.token} FOR UPDATE`;
+      await tx`SELECT 1 FROM sessions WHERE session_token=${originKey(a.token)} FOR UPDATE`;
       pending = send(end);
       await observe(tx);
       await tx`SELECT pg_sleep_until(expires_at+interval '3 milliseconds') FROM cli_grants WHERE pair_session_id=${ref}`;

@@ -20,6 +20,7 @@ export const ERROR_MESSAGES = {
   "auth.session_already_active": "此浏览器已登录。要切换账号，请先退出。",
   "auth.csrf_invalid": "页面已过期，请刷新后重试。",
   "auth.dev_provider_disabled": "暂时无法使用试用账号登录。",
+  "auth.invite_invalid": "无法完成注册。请核对邮箱和邀请码。",
   "auth.author_setup_unavailable": "当前账号无法管理设置码。",
   "auth.author_setup_changed": "账号或设置码状态已变化，请刷新后核对。",
   "cli.grant_invalid": "外部助手尚未获得授权或授权已失效，请在「外部助手」中核对作品授权。",

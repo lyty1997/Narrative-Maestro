@@ -4,6 +4,7 @@
  * 文件摘要：用真实授权竞争、失效登录和数据库回读核实一次配对始终限定本人本书。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import { z } from "zod";
@@ -143,7 +144,7 @@ describe("#411 单书授权", () => {
       });
       if (reason === "logout") {
         await f.logout(a.token);
-        await f.admin`INSERT INTO sessions(session_token,user_id,expires) VALUES (${createUuidV7()},${a.userId},now()+interval '10 minutes')`;
+        await f.admin`INSERT INTO sessions(session_token,user_id,expires) VALUES (${originKey(createUuidV7())},${a.userId},now()+interval '10 minutes')`;
       }
       if (reason === "session")
         await f.admin`UPDATE sessions SET expires=now()-interval '1 second' WHERE user_id=${a.userId}`;

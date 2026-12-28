@@ -6,6 +6,7 @@
 
 import { AuthMeResponseSchema, UuidSchema, type AuthMeResponse } from "@narrative-maestro/shared";
 import { z } from "zod";
+import { OriginActivateSchema, OriginLoginSchema, OriginRegisterSchema } from "@narrative-maestro/shared";
 import { isWorkbench } from "../../api/workbench.ts";
 
 import {
@@ -30,7 +31,15 @@ export const BrowserCredentialsSchema = DevCredentialsSchema.extend({
     .regex(/^[a-zA-Z0-9_-]{22}$/u)
     .optional()
 });
-export type DevCredentials = Readonly<z.infer<typeof BrowserCredentialsSchema>>;
+export const LocalLoginSchema = z.union([
+  DevCredentialsSchema,
+  OriginLoginSchema.extend({ origin: z.literal("login") }),
+  OriginRegisterSchema.extend({ origin: z.literal("register") }),
+  OriginActivateSchema.extend({ origin: z.literal("activate") })
+]);
+export type DevCredentials = Readonly<
+  z.infer<typeof BrowserCredentialsSchema> | z.infer<typeof LocalLoginSchema>
+>;
 
 const EmptyRequestSchema = z.object({}).strict();
 const DevLoginResponseSchema = z.object({ user_id: UuidSchema }).strict();
@@ -53,6 +62,19 @@ export const devLoginEndpoint = defineEndpoint({
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
 });
 
+const originEndpoint = defineEndpoint({
+  method: "POST",
+  path: (input) =>
+    "invite_code" in input
+      ? "/api/auth/register"
+      : "activation_code" in input
+        ? "/api/auth/origin-activate"
+        : "/api/auth/origin-login",
+  requestSchema: z.union([OriginLoginSchema, OriginRegisterSchema, OriginActivateSchema]),
+  body: (input) => input,
+  responseSchema: DevLoginResponseSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
 const workbenchLoginEndpoint = defineEndpoint({
   method: "POST",
   path: () => "/api/auth/login",
@@ -80,7 +102,16 @@ export async function submitDevLogin(
   context: RequestContext,
   capability: AuthTransitionCapability
 ): Promise<void> {
-  if (isWorkbench())
+  if ("origin" in credentials) {
+    const { origin: mode, ...input } = credentials;
+    if (
+      isWorkbench() ||
+      (mode === "register") !== "invite_code" in input ||
+      (mode === "activate") !== "activation_code" in input
+    )
+      throw Error("原站登录入口不可用");
+    await requestAuthLifecycleJson(originEndpoint, { input, context }, capability);
+  } else if (isWorkbench())
     await requestAuthLifecycleJson(workbenchLoginEndpoint, { input: credentials, context }, capability);
   else await requestAuthLifecycleJson(devLoginEndpoint, { input: credentials, context }, capability);
 }

@@ -8,7 +8,10 @@
  * AuthRepository 的 PG 实现（方案甲）。跑在 withSystemTransaction（system_role，BYPASSRLS）——
  * sessions / users 是全局无 RLS 表，登录期还没 tenantId。Drizzle 带类型查询，schema 镜像见 db/schema.ts。
  */
+import { createHash } from "node:crypto";
 import { and, eq, gt, sql } from "drizzle-orm";
+import { authenticateOrigin } from "./origin-credentials.ts";
+import type { OriginInput } from "../../services/origin-auth.ts";
 import {
   verifyAuthor,
   type AuthorBinding,
@@ -23,8 +26,22 @@ import type { DbTransaction } from "../../db/transaction.ts";
 import type { UserRecord } from "../../domain/records.ts";
 import type { AuthRepository, SessionInsert, SessionUserWithTenant, UserUpsert } from "../auth-repository.ts";
 
+// 跨机入口已在 AuthService 把浏览器会话换成内部键。原站只接收原令牌，
+// 即使输入长得像 os: 摘要，也不能用它直接匹配持久化键。
+function loginDigest(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+function sessionKey(token: string): string {
+  return token.startsWith("wb:") ? token : "os:" + loginDigest(token);
+}
+
 export class PgAuthRepository implements AuthRepository {
   constructor(private readonly tx: DbTransaction) {}
+
+  authenticateOrigin(input: OriginInput, newUser: UserUpsert["id"], newSpace: string, admin?: string) {
+    return authenticateOrigin(this.tx, input, newUser, newSpace, admin);
+  }
 
   async authorSetup(
     { tenant, account }: SetupOwner,
@@ -119,7 +136,7 @@ export class PgAuthRepository implements AuthRepository {
 
   async createSession(input: SessionInsert): Promise<void> {
     await this.tx.insert(sessions).values({
-      sessionToken: input.sessionToken,
+      sessionToken: sessionKey(input.sessionToken),
       userId: input.userId,
       expires: input.expires
     });
@@ -142,7 +159,17 @@ export class PgAuthRepository implements AuthRepository {
       .innerJoin(users, eq(users.id, sessions.userId))
       .leftJoin(tenantMembers, and(eq(tenantMembers.userId, users.id), eq(tenantMembers.role, "owner")))
       .leftJoin(tenants, eq(tenants.id, tenantMembers.tenantId))
-      .where(and(eq(sessions.sessionToken, sessionToken), gt(sessions.expires, now)))
+      .where(
+        and(
+          eq(sessions.sessionToken, sessionKey(sessionToken)),
+          gt(sessions.expires, now),
+          sessionToken.startsWith("or.")
+            ? sql`EXISTS (SELECT 1 FROM public.origin_credentials oc
+              WHERE oc.user_id=${users.id} AND oc.owner_space=${tenants.id}
+              AND ${tenants.ownerUserId}=${users.id})`
+            : undefined
+        )
+      )
       .limit(1);
     const row = rows[0];
     if (row === undefined) {
@@ -152,8 +179,7 @@ export class PgAuthRepository implements AuthRepository {
   }
 
   async deleteSession(sessionToken: string): Promise<void> {
-    await this.tx.delete(sessions).where(eq(sessions.sessionToken, sessionToken));
-    await this.tx.execute(sql`SELECT public.cli_revoke_login(
-      encode(sha256(convert_to(${sessionToken}::text,'UTF8')),'hex'))`);
+    await this.tx.delete(sessions).where(eq(sessions.sessionToken, sessionKey(sessionToken)));
+    await this.tx.execute(sql`SELECT public.cli_revoke_login(${loginDigest(sessionToken)})`);
   }
 }

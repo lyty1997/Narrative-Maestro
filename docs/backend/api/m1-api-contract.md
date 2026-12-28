@@ -2843,6 +2843,18 @@ M1 API 相关任务完成时必须满足：
 - 写作机以受管登记的设备号及实际公钥指纹调用仅授予 system_role 的定向查询 `cli_web_owner(uuid,text)`。同时检查启用状态、不可变账号映射与当前 owner 成员关系。缺失返回空，不读取委托，不开表权限，不把账号或空间放进握手。每流及持续交付复核；实例与代次来自服务进程和当前连接。
 - H01 自部署已有作者用 `POST /api/auth/login` 提交严格的 `{email,password}`，首次在同一路由另带 `setup_code`。仅在受限 Web 应用中提供。参见[自设密码](../../cross-cutting/security-boundary.md#自部署已有作者登录)。先校验匿名上下文、CSRF、限流、现有作者和登记归属，再签发会话并轮换引用。成功沿用 `{user_id}` 封套，失败复用未认证、CSRF、会话已激活及限流语义。不得注册或覆盖用户。首条真实路径覆盖生产构建的登录页、工作台、必要静态资源、CSRF、本人信息、作品列表、打开样书及退出。后续 H02、H03 按清单扩展编辑与实时业务。
 
+##### Linux 原站认证增量（#599 已确认）
+
+依[生产首登方案](../../cross-cutting/security-boundary.md#linux-原站生产首登599-已确认)，仅自部署原站启用以下同源 POST，严格 JSON，拒绝多余字段、查询参数、跨机绑定和不符的来源。原站从服务端配置识别，不由请求声明。
+
+| 路径 | 请求字段 | 作用 |
+|---|---|---|
+| `/api/auth/register` | `email, invite_code, password` | 仅新户，原子创建用户、默认空间、原站凭据与会话 |
+| `/api/auth/origin-activate` | `email, activation_code, password` | 仅匹配部署者指定的存量账号、空间与未设密状态 |
+| `/api/auth/origin-login` | `email, password` | 原站重登，不接受上述一次性凭据 |
+
+成功沿用 `{ user_id }` 和新会话、CSRF Cookie。有效会话按 §1.3a 返回 409，超限按 §5 的 429 和 Retry-After 处理。邀请失败统一 `403 auth.invite_invalid`，激活或登录失败沿用 `401 auth.session_expired`，不区分账号存在、已设密、错码、错空间或已过期。无状态变更时不下发 Cookie。所有结果禁止缓存。与 Windows 的 `/api/auth/login`、原站发码接口分离。
+
 ##### 写作机原站设置码接口
 
 **H05 #599、H06 #600 已确认。** 仅挂载于[自部署写作机原站](../../cross-cutting/security-boundary.md#写作机本机签发设置码)，绑定当前已认证账号和空间。Windows 专用流、MCP 和设备协议均不增加路由。未启用或无管理资格时不暴露目标状态。

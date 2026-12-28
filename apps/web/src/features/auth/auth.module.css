@@ -38,6 +38,26 @@
   margin: 12px 0 26px;
 }
 
+.options {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+}
+.options button {
+  color: #1d4ed8;
+  font: inherit;
+  font-size: 14px;
+  background: transparent;
+  border: 0;
+  padding: 8px 0;
+  cursor: pointer;
+}
+.options button:hover {
+  text-decoration: underline;
+}
+
 .form {
   display: grid;
   gap: 18px;
