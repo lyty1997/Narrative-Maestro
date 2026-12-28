@@ -18,7 +18,7 @@ async function probe(action: string, secret = false) {
       "-e",
       `
       import { auditExternalCliRun } from "./scripts/lib/cli-api-audit.ts";
-      import { LlmGateway, MockLlmProvider } from "@narrative-maestro/llm";
+      import { LlmGateway, MockLlmProvider, DeepSeekProvider, LocalLlmProvider } from "@narrative-maestro/llm";
       import { spawn } from "node:child_process";
       auditExternalCliRun();
       ${action}
@@ -61,9 +61,12 @@ it("#415 吞掉异常也不能把尝试调用或启动进程报成零", async ()
   const result = await probe(`
     try { LlmGateway.prototype.planCall({}); } catch {}
     try { await MockLlmProvider.prototype.call({}); } catch {}
+    try { await DeepSeekProvider.prototype.callStream({}); } catch {}
+    try { await LocalLlmProvider.prototype.call({}); } catch {}
+    try { await LocalLlmProvider.prototype.callStream({}); } catch {}
     try { spawn(process.execPath,["--version"]); } catch(error) {
       if(error.code!=="ERR_ACCESS_DENIED")throw error;
     }
   `);
-  expect(result).toEqual({ code: 1, report: "ready\nmodel=2 child=1\n" });
+  expect(result).toEqual({ code: 1, report: "ready\nmodel=5 child=1\n" });
 }, 15000);

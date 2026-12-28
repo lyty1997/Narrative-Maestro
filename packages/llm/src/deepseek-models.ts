@@ -7,8 +7,13 @@
 import type { ModelId } from "./contract.ts";
 
 export const DEFAULT_M1_DEEPSEEK_MODEL: ModelId = "deepseek-v4-flash";
+export const FLASH_MODEL = "deepseek-flash";
+export function isFlashModel(name: string): boolean {
+  return name === FLASH_MODEL || name === DEFAULT_M1_DEEPSEEK_MODEL;
+}
 export const DEEPSEEK_M1_CONTEXT_LIMIT = 1_000_000;
 
 export const DEFAULT_DEEPSEEK_CONTEXT_LIMITS: Readonly<Record<ModelId, number>> = {
+  [FLASH_MODEL]: DEEPSEEK_M1_CONTEXT_LIMIT,
   [DEFAULT_M1_DEEPSEEK_MODEL]: DEEPSEEK_M1_CONTEXT_LIMIT
 };

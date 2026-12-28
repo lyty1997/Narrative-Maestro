@@ -250,7 +250,7 @@ describe("LlmGateway.callStream", () => {
     expect(chunks.map((event) => event.text).join("")).toBe(text);
   });
 
-  it("输出前 network error 只 retry 一次，且章节归因/用户时区 resolver 在 request 内各查一次", async () => {
+  it("首字前断线不能推断未执行，且章节归因/用户时区 resolver 在 request 内各查一次", async () => {
     const store = makeUsageTestStore();
     let providerCalls = 0;
     const provider = new MockLlmProvider(
@@ -300,22 +300,23 @@ describe("LlmGateway.callStream", () => {
     const ctx: MeteringContext = { ...METER_CTX, chapterId: IDS.chapter };
     const events: LlmGatewayStreamEvent[] = [];
 
-    const result = await gateway.callStream(ctx, REQUEST, {
-      onEvent: (event) => {
-        events.push(event);
-      }
+    await expect(
+      gateway.callStream(ctx, REQUEST, {
+        onEvent: (event) => {
+          events.push(event);
+        }
+      })
+    ).rejects.toMatchObject({
+      code: "llm.network_error",
+      retryable: false,
+      attempts: [{ callId: IDS.call1, outcome: "failed", usageEventId: null }]
     });
-
-    expect(providerCalls).toBe(2);
-    expect(sleeps).toEqual([1_000]);
+    expect(providerCalls).toBe(1);
+    expect(sleeps).toEqual([]);
     expect(chapterResolverCalls).toBe(1);
     expect(timezoneResolverCalls).toBe(1);
-    expect(store.events).toHaveLength(1);
-    expect(result.attempts).toMatchObject([
-      { callId: IDS.call1, outcome: "retriable_error", usageEventId: null },
-      { callId: IDS.call2, outcome: "succeeded" }
-    ]);
-    expect(events.filter((event) => event.type === "usage")).toHaveLength(1);
+    expect(store.events).toHaveLength(0);
+    expect(events.filter((e) => e.type === "usage")).toHaveLength(0);
   });
 
   it("Retry-After 超过 M1 等待上限时不透明 retry", async () => {
@@ -344,7 +345,7 @@ describe("LlmGateway.callStream", () => {
 
     await expect(gateway.callStream(METER_CTX, REQUEST, { onEvent: () => undefined })).rejects.toMatchObject({
       code: "llm.rate_limited",
-      retryable: true,
+      retryable: false,
       attempts: [{ outcome: "failed" }]
     });
     expect(providerCalls).toBe(1);
@@ -426,7 +427,7 @@ describe("LlmGateway.callStream", () => {
     });
     await expect(outcome).rejects.toMatchObject({
       code: "llm.network_error",
-      retryable: true,
+      retryable: false,
       attempts: [{ outcome: "partial_failed" }]
     });
     expect(providerCalls).toBe(1);
@@ -435,7 +436,7 @@ describe("LlmGateway.callStream", () => {
     expect(store.events).toHaveLength(0);
   });
 
-  it("失败 attempt 有准确 usage 时先落账并发 usage，再 retry 成功", async () => {
+  it("已有失败用量时结算一次，不以重试覆盖失败", async () => {
     const store = makeUsageTestStore();
     let providerCalls = 0;
     const provider = new MockLlmProvider(
@@ -473,19 +474,19 @@ describe("LlmGateway.callStream", () => {
     });
     const events: LlmGatewayStreamEvent[] = [];
 
-    const result = await gateway.callStream(METER_CTX, REQUEST, {
-      onEvent: (event) => {
-        events.push(event);
-      }
-    });
-
-    expect(store.events).toHaveLength(2);
-    expect(store.events.map((event) => event.status)).toEqual(["failed", "succeeded"]);
-    expect(events.filter((event) => event.type === "usage")).toHaveLength(2);
-    expect(result.usageEventIds).toEqual(store.events.map((event) => event.id));
+    await expect(
+      gateway.callStream(METER_CTX, REQUEST, {
+        onEvent: (event) => {
+          events.push(event);
+        }
+      })
+    ).rejects.toMatchObject({ code: "llm.network_error", retryable: false });
+    expect(providerCalls).toBe(1);
+    expect(store.events.map((e) => e.status)).toEqual(["failed"]);
+    expect(events.filter((e) => e.type === "usage")).toHaveLength(1);
   });
 
-  it("重试最终失败时保留并返回前序已落账的全部 usage_event_ids", async () => {
+  it("准确归还已落账的失败 usage_event_ids", async () => {
     const store = makeUsageTestStore();
     let providerCalls = 0;
     const provider = new MockLlmProvider(
@@ -540,13 +541,10 @@ describe("LlmGateway.callStream", () => {
     if (usageEvent === undefined) throw new Error("expected metered first attempt");
     expect(error).toMatchObject({
       code: "llm.network_error",
-      attempts: [
-        { callId: IDS.call1, outcome: "retriable_error", usageEventId: usageEvent.id },
-        { callId: IDS.call2, outcome: "failed", usageEventId: null }
-      ],
+      attempts: [{ callId: IDS.call1, outcome: "failed", usageEventId: usageEvent.id }],
       usageEventIds: [usageEvent.id]
     });
-    expect(providerCalls).toBe(2);
+    expect(providerCalls).toBe(1);
     expect(events.filter((event) => event.type === "usage")).toHaveLength(1);
   });
 

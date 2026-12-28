@@ -4,20 +4,10 @@
  * 文件摘要：计算 LLM token 用量对应的成本与计费单位。
  */
 
-/**
- * 计量成本计算（A.04）。系数表来自 `docs/cross-cutting/quota-billing.md §1`；
- * 模型单价是配置数据（由 caller / A.12 路由层供给正式价），本文件只持有「公式」，不内置假价。
- *
- * 公式：cost_microunits = round( Σ(tokenᵢ × 系数ᵢ × 单价ᵢ) × provider_cost_multiplier )
- *   - 金额整数化：¥1 = 1_000_000 microunits，禁止 float 落库（中间用 number 计算，末尾 round 取整）。
- *   - cache_hit / cache_creation 都是 input 侧 token，单价走 inputPerToken，仅系数不同。
- *   - 关键不变量：inputTokens / cacheHitTokens / cacheCreationTokens 三者**互不相交**（契约见 contract.ts TokenUsage）。
- *     公式按三笔独立线项相加，故 provider adapter 必须保证 inputTokens 已剔除缓存命中部分（DeepSeek 取 prompt_cache_miss_tokens，
- *     而非 prompt_tokens 总量），否则命中 token 会被同时按 ×1.0 与 ×0.1 计两遍 → 超额计费。
- */
+import { isFlashModel } from "./deepseek-models.ts";
 import type { ModelId, TokenUsage } from "./contract.ts";
 
-// token 计费系数（quota-billing §1）。cache_hit 仅 DeepSeek 命中时 < 1；cache_creation 预留 × 1.0。
+// 只供旧模拟价格使用。Flash 每类 token 独立计价。
 export const TOKEN_COST_COEFFICIENTS = {
   input: 1.0,
   output: 1.0,
@@ -27,7 +17,8 @@ export const TOKEN_COST_COEFFICIENTS = {
 
 // 单模型官方单价：微元/token（可为小数，末尾再 round）。
 export interface ModelPricing {
-  readonly inputPerToken: number; // input 类 token（含 cache_hit / cache_creation）单价
+  readonly inputPerToken: number;
+  readonly cacheHitPerToken?: number;
   readonly outputPerToken: number; // output token 单价
 }
 
@@ -70,30 +61,94 @@ export function resolveModelPricing(model: ModelId, pricing: ModelPricingTable):
     throw new UnknownModelPricingError(model);
   }
 
-  const fields = ["inputPerToken", "outputPerToken"] as const;
+  const fields: ModelPricingField[] = ["inputPerToken", "outputPerToken"];
+  if (price.cacheHitPerToken !== undefined) fields.push("cacheHitPerToken");
   for (const field of fields) {
     const value = price[field];
-    if (!Number.isFinite(value) || value < 0) {
-      throw new InvalidModelPricingError(model, field, value);
+    if (value === undefined || !Number.isFinite(value) || value < 0) {
+      throw new InvalidModelPricingError(model, field, value ?? NaN);
     }
   }
 
   return {
+    ...(price.cacheHitPerToken === undefined ? {} : { cacheHitPerToken: price.cacheHitPerToken }),
     inputPerToken: price.inputPerToken,
     outputPerToken: price.outputPerToken
   };
 }
 
-/** 按 token 系数 × 模型单价 × provider 加价系数折算整数微货币成本。 */
+export interface FlashRates extends ModelPricing {
+  readonly cacheHitPerToken: number;
+}
+export interface FlashTariff {
+  readonly version: string;
+  /** 北京自然日，缺日拒绝计费。周末即使调休也不按工作日高峰计。 */
+  readonly calendar: Readonly<Record<string, "regular" | "holiday">>;
+  readonly peak: FlashRates;
+  readonly standard: FlashRates;
+}
+
+export function resolveFlashPricing(model: ModelId, at: Date, tariff?: FlashTariff) {
+  if (!isFlashModel(model) || !tariff || !/^[a-zA-Z0-9._-]{1,64}$/u.test(tariff.version))
+    throw new UnknownModelPricingError(model);
+  const local = new Date(at.getTime() + 8 * 3_600_000);
+  const day = local.toISOString().slice(0, 10);
+  const kind = tariff.calendar[day];
+  if (kind !== "regular" && kind !== "holiday") throw new UnknownModelPricingError(model);
+  const hour = local.getUTCHours();
+  const peak =
+    kind === "regular" &&
+    local.getUTCDay() % 6 !== 0 &&
+    ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18));
+  const band = peak ? "peak" : "standard";
+  const rate = tariff[band];
+  if (!Object.hasOwn(tariff, band)) throw new UnknownModelPricingError(model);
+  for (const key of ["inputPerToken", "outputPerToken", "cacheHitPerToken"] as const) {
+    if (!Number.isFinite(rate[key]) || rate[key] <= 0)
+      throw new InvalidModelPricingError(model, key, rate[key]);
+  }
+  return {
+    version: tariff.version,
+    band,
+    inputPerToken: rate.inputPerToken,
+    outputPerToken: rate.outputPerToken,
+    cacheHitPerToken: rate.cacheHitPerToken
+  } as const;
+}
+
+// 以十进制配置的有效位计算，三类用量合计乘倍率后才舍入到微元。
+function decimal(value: number) {
+  if (!Number.isFinite(value) || value < 0) throw new RangeError("非法计价数值");
+  const [mantissa = "", exp = "0"] = String(value).split("e");
+  const [whole = "", fraction = ""] = mantissa.split(".");
+  return { n: BigInt(whole + fraction), scale: fraction.length - Number(exp) };
+}
+
 export function computeCostMicrounits(
   usage: Readonly<TokenUsage>,
   pricing: Readonly<ModelPricing>,
   providerCostMultiplier: number
 ): number {
-  const base =
-    usage.inputTokens * TOKEN_COST_COEFFICIENTS.input * pricing.inputPerToken +
-    usage.outputTokens * TOKEN_COST_COEFFICIENTS.output * pricing.outputPerToken +
-    usage.cacheHitTokens * TOKEN_COST_COEFFICIENTS.cacheHit * pricing.inputPerToken +
-    usage.cacheCreationTokens * TOKEN_COST_COEFFICIENTS.cacheCreation * pricing.inputPerToken;
-  return Math.round(base * providerCostMultiplier);
+  const input = decimal(pricing.inputPerToken);
+  const hit =
+    pricing.cacheHitPerToken === undefined
+      ? { n: input.n, scale: input.scale + 1 }
+      : decimal(pricing.cacheHitPerToken);
+  const output = decimal(pricing.outputPerToken);
+  const multiplier = decimal(providerCostMultiplier);
+  const scale = Math.max(0, input.scale, hit.scale, output.scale);
+  function line(count: number, rate: ReturnType<typeof decimal>) {
+    if (!Number.isSafeInteger(count) || count < 0) throw new RangeError("非法 token 计数");
+    return BigInt(count) * rate.n * 10n ** BigInt(scale - rate.scale);
+  }
+  const sum =
+    line(usage.inputTokens, input) +
+    line(usage.cacheCreationTokens, input) +
+    line(usage.outputTokens, output) +
+    line(usage.cacheHitTokens, hit);
+  const shift = scale + multiplier.scale;
+  const divisor = 10n ** BigInt(Math.max(0, shift));
+  const total = (sum * multiplier.n * 10n ** BigInt(Math.max(0, -shift)) + divisor / 2n) / divisor;
+  if (total > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError("计价金额超出安全范围");
+  return Number(total);
 }

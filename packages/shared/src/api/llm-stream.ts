@@ -32,7 +32,7 @@ export const WRITER_SSE_FRAMING_LIMITS: Readonly<SseFramingLimits> = Object.free
 export const LlmCallStatusSchema = z.enum(["succeeded", "failed", "partial_failed"]);
 export type LlmCallStatus = z.infer<typeof LlmCallStatusSchema>;
 
-export const LlmProviderFamilySchema = z.enum(["mock", "deepseek", "kimi", "glm"]);
+export const LlmProviderFamilySchema = z.enum(["mock", "local", "deepseek", "kimi", "glm"]);
 export type LlmProviderFamily = z.infer<typeof LlmProviderFamilySchema>;
 
 export const LLM_STREAM_ERROR_CODES = [

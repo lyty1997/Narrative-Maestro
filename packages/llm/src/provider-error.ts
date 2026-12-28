@@ -29,3 +29,6 @@ export class LlmProviderError extends Error {
     this.retryAfterMs = options.retryAfterMs ?? null;
   }
 }
+
+/** 适配器已验证明确未受理的回执。仍须先提交尝试终态才允许重试。 */
+export class NotAcceptedError extends LlmProviderError {}

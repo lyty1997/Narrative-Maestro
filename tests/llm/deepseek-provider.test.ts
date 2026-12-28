@@ -332,3 +332,75 @@ describe("DeepSeekProvider streaming", () => {
     });
   });
 });
+
+describe("#417 终帧与证据", () => {
+  const usage = {
+    ...TERMINAL_USAGE,
+    prompt_tokens: 7,
+    prompt_cache_hit_tokens: 2,
+    prompt_cache_miss_tokens: 5,
+    completion_tokens: 11,
+    total_tokens: 18
+  };
+  const done = "data: [DONE]\r\n\r\n";
+  const head = Array.from("雾港来信写明潮汐时刻表", (content) => data(chunk({ content })));
+  function replay(frames: string[]) {
+    const provider = new DeepSeekProvider({
+      apiKey: "fixture-only",
+      fetchImpl: () => Promise.resolve(sseResponse([...frames, done], 13))
+    });
+    return provider.call(REQUEST);
+  }
+  it("12 个选择帧，末帧携带用量和独立用量等价", async () => {
+    expect(head).toHaveLength(11);
+    const together = await replay([...head, data(chunk({ finishReason: "stop", usage }))]);
+    expect(together).toEqual(
+      await replay([
+        ...head,
+        data(chunk({ finishReason: "stop" })),
+        data(chunk({ emptyChoices: true, usage }))
+      ])
+    );
+    expect(together).toMatchObject({
+      content: "雾港来信写明潮汐时刻表",
+      status: "succeeded",
+      usage: { inputTokens: 5, cacheHitTokens: 2, outputTokens: 11 }
+    });
+  });
+  it.each(["aborted", "length"] as const)(
+    "有用量的 %s 保留已输出内容的费用但拒绝交稿",
+    async (finishReason) => {
+      const result = await replay([...head, data(chunk({ finishReason, usage }))]);
+      expect(result).toMatchObject({ status: "partial_failed", finishReason, usage: { outputTokens: 11 } });
+    }
+  );
+  it.each([
+    [
+      "重复结束",
+      [chunk({ finishReason: "stop" }), chunk({ finishReason: "stop" }), chunk({ emptyChoices: true, usage })]
+    ],
+    [
+      "终态后附文",
+      [chunk({ finishReason: "stop" }), chunk({ content: "新" }), chunk({ emptyChoices: true, usage })]
+    ],
+    ["重复用量", [chunk({ finishReason: "stop", usage }), chunk({ emptyChoices: true, usage })]],
+    ["未结束却有用量", [chunk({ usage })]],
+    ["中断后无用量", [chunk({ finishReason: "aborted" })]],
+    [
+      "错误与结束并存",
+      [
+        {
+          error: { message: "private" },
+          id: "deepseek-request-1",
+          model: REQUEST.model,
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage
+        }
+      ]
+    ]
+  ] as const)("拒绝%s", async (_name, frames) => {
+    await expect(replay([...head, ...frames.map(data)])).rejects.toMatchObject({
+      code: "llm.provider_protocol_error"
+    });
+  });
+});
