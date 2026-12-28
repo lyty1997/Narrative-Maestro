@@ -65,6 +65,8 @@ M1 只实现月度 period：`period_month = 用户 timezone 对齐后的当月 1
 
 ### 3.1 M1 调用前保护与结算
 
+> [本地推理](../backend/services/llm-gateway-spec.md#101-自部署本地推理已确认)在自部署实例显式登记本地渠道和模型的零外部费用。按现有租户、用户、作品、任务和物理尝试记录真实用量，保留配额与事务边界。零外部费用不表示零消耗，未知模型、云端试调或账本不可用不能套用本地定价。
+
 [#368](https://github.com/lyty1997/Narrative-Maestro/issues/368) 从 [#38](https://github.com/lyty1997/Narrative-Maestro/issues/38) 拆出独立验收。实际网页接入和隔离条件见[网关 §10](../backend/services/llm-gateway-spec.md)。本节覆盖 Director、Writer、Reviewer、分批阅读以及所有重试。已确认的试用规则如下。
 
 [外部协作 #348](../backend/services/agent-tools-spec.md#mcp-主入口与角色分工)检索书目、取回获准材料与历史，通过 MCP 或兼容入口由宿主及其子代理完成对话、写作、审核建议、润色和候选事实交回。平台没有发出模型请求，不创建模型预留、用量或零价结算记录。外部助手自身的额度与费用由其客户端处理。作者以后明确发起站内模型操作，仍按下列规则独立核对。

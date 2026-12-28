@@ -665,7 +665,8 @@ interface UsagePayload {
   usage_event_id: UUIDv7;          // 对应已提交的 llm_usage_events.id
   attempt_no: number;              // 单次 Gateway 逻辑调用内从 1 递增；同 task 的 same-key reclaim 可重新从 1 开始
   attempt_status: "succeeded" | "failed" | "partial_failed";
-  provider: "mock" | "deepseek" | "kimi" | "glm";
+  // local 表示写作机上的本机推理，保留实际模型和用量。
+  provider: "mock" | "local" | "deepseek" | "kimi" | "glm";
   model_used: string;
   input_tokens: number;
   output_tokens: number;

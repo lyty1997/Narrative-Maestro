@@ -109,7 +109,7 @@ Phase 1 的核心目标是：
 - [单次创作授权](cross-cutting/security-boundary.md#作者离开后自动收回授权)按书指定截止，独立于网页会话自然过期。仅本人可延长，取消周期性验证和提醒驻留。 自然到期关闭取材与新工作，已登记的外部任务可[不限时收尾](backend/services/agent-tools-spec.md#创作授权到期时的在途任务)。主动撤权立即终止。
 - **#348 M1a Windows 体验已确认，网关修订已确认。** [轻量托盘](frontend/director-and-author.md#windows-托盘与作品授权管理348-已确认)在默认浏览器打开[完整现有工作台](frontend/m1-frontend-contract.md#windows-跨机工作台验收)或指定申请。[Windows 仅回环 Web 网关](cross-cutting/security-boundary.md#windows-浏览器专用-web-入口)处理网页明文，经配对 SSH 专用通道承载同源页面、资源、API 和事件流。自部署无须域名或证书，云端独立，保留 Linux 回环与禁止通用转发。设备准入、作者登录、单书 MCP 权限分开。工作台连接随管理界面退出而关闭，MCP 独立运行。完整图谱可视化仍属 M2。
 - 后台若要进一步处理手机发起的任务，可另评估按 Token 计费的正式模型 API。尚未确定付费主体、授权和上限。不得自动切换到收费路径。平台调用继续遵守[模型网关](backend/services/llm-gateway-spec.md)与[用量规则](cross-cutting/quota-billing.md)。
-- 本地推理只提供约定接口，用户自备 Ollama 等服务。不承诺安装、托管、逐模型适配、硬件支持或调优。按[Ollama 兼容说明](https://docs.ollama.com/api/openai-compatibility)核对所需能力，缺失时明确提示，禁止静默改用云端。接口细节另行确认。
+- 本地推理由用户自备服务，写作机经同一模型网关调用。首个目标为 llama.cpp 的 OpenAI 兼容接口，见[网关 §10.1](backend/services/llm-gateway-spec.md#101-自部署本地推理已确认)。能力缺失时明确提示，禁止静默改用云端。不承诺安装、托管、逐模型适配、硬件支持或调优。
 
 补充：Phase 1 的模板与引导能力优先服务于通用长篇创作场景；中文网文相关能力在第一阶段主要以可扩展接口与少量兼容性结构预留为主，而不作为独立主模式完整落地。
 
