@@ -31,7 +31,8 @@ import { receive } from "./origin-control.ts";
 import { paired, requireStopped, type Proof } from "./batch-policy.ts";
 
 const root = join(homedir(), "nm348-e02-ff2");
-const apps = join(root, "runtime164/apps");
+const apps = join(root, "runtime59/apps");
+const site = "http://localhost:13480";
 const loopback = "http://127.0.0.1:";
 const webPort = 13480;
 const apiPort = 13481;
@@ -47,6 +48,10 @@ const input = z.strictObject({
   prior: references.optional(),
   run: z.string().regex(/^[a-f0-9]{24}$/u),
   data: dataset,
+  activation: z.strictObject({
+    a: z.string().regex(/^[a-zA-Z0-9_-]{22}$/u),
+    b: z.string().regex(/^[a-zA-Z0-9_-]{22}$/u)
+  }),
   appUrl: z.string(),
   systemUrl: z.string(),
   token: z.string().regex(/^[0-9a-f]{40}$/u),
@@ -85,7 +90,7 @@ async function service(dir: "api" | "web", extra: Record<string, string>) {
     process.execPath,
     api
       ? ["--import", "tsx", "src/server.ts"]
-      : ["node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", String(port)],
+      : ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", String(port)],
     {
       cwd: join(apps, dir),
       detached: true,
@@ -94,8 +99,8 @@ async function service(dir: "api" | "web", extra: Record<string, string>) {
         PATH: join(root, "node-v26.15.1-linux-x64/bin") + ":/usr/bin:/bin",
         HOME: homedir(),
         LANG: "C.UTF-8",
-        NODE_ENV: "development",
-        LOCAL_CLI_ENABLED: "true",
+        NODE_ENV: "production",
+        SELF_HOSTED_ORIGIN: site,
         NEXT_TELEMETRY_DISABLED: "1",
         ...extra
       }
@@ -104,7 +109,7 @@ async function service(dir: "api" | "web", extra: Record<string, string>) {
   await once(proc, "spawn");
   const pid = z.int().min(2).parse(proc.pid);
   async function close() {
-    // Next 开发服务器还会产生同组的编译子进程。仅收回本轮新建的进程组。
+    // 仅收回本轮新建的服务进程组。
     if (live(proc)) {
       process.kill(-pid, "SIGTERM");
       for (let i = 0; i < 100 && live(proc); i++) await delay(100);
@@ -160,7 +165,7 @@ async function main() {
     ? await receive(process.stdin.iterator({ destroyOnReturn: false }), 2 * 1024 * 1024)
     : readFileSync(0, "utf8");
   const settings = input.parse(JSON.parse(raw));
-  guard(exchange === !!settings.tls && exchange === !!settings.prior);
+  guard(exchange === !!settings.tls && settings.pair === !!settings.prior);
   let history: Refs = settings.prior ?? [];
   const { run, data, writer } = settings;
   if (batch)
@@ -186,13 +191,14 @@ async function main() {
     GITEA_ADMIN_TOKEN: settings.token,
     GITEA_ORG: org,
     GITEA_BASE_URL: loopback + "13001",
+    SELF_HOSTED_PAIRING_ENABLED: String(settings.pair),
     AUTH_DEV_CREDENTIALS_ENABLED: "false"
   };
   const ids = new Map<string, string>();
   const proofs = new Map<string, Proof>();
   let stopBusiness: (() => Promise<void>) | undefined;
   let desktops: Awaited<ReturnType<typeof connectDesktops>> | undefined;
-  const stopWeb = await service("web", { WEB_API_PROXY_TARGET: loopback + String(apiPort) });
+  const stopWeb = await service("web", { SELF_HOSTED_PAIRING_ENABLED: String(settings.pair) });
   try {
     if (settings.tls) {
       step = "desktops";
@@ -224,10 +230,6 @@ async function main() {
       const password = randomBytes(24).toString("hex");
       const stopApi = await service("api", {
         ...common,
-        AUTH_DEV_CREDENTIALS_ENABLED: "true",
-        DEV_AUTH_EMAIL: user.email,
-        DEV_AUTH_PASSWORD: password,
-        DEV_AUTH_NAME: user.workspace,
         AUTHOR_SETUP_ADMIN: user.account + ":" + user.tenant
       });
       try {
@@ -256,7 +258,7 @@ async function main() {
             const page = await context.newPage();
             page.setDefaultTimeout(30000);
             step = "setup-" + key;
-            const args = [page, loopback + String(webPort), user, password] as const;
+            const args = [page, site, user, { password, activation: settings.activation[key] }] as const;
             const progress = (name: string) => {
               step = name + "-" + key;
             };
@@ -290,7 +292,7 @@ async function main() {
               await cancel.waitFor({ state: "hidden" });
               await page.getByRole("button", { name: "重新生成", exact: true }).waitFor();
             } else await originSetup(...args, progress);
-            guard(new URL(page.url()).origin === loopback + String(webPort));
+            guard(new URL(page.url()).origin === site);
             console.error("AUTHOR_OK_" + key);
           } finally {
             await context.close();
@@ -357,11 +359,13 @@ async function main() {
         await stopWeb();
       }
     }
-    if (settings.tls) {
+    if (settings.pair) {
       step = "verify-removal-history";
       requireFreshInstance(history);
-      outcome.cleared = true;
-      console.error("DEVICES_CLEARED");
+      if (settings.tls) {
+        outcome.cleared = true;
+        console.error("DEVICES_CLEARED");
+      }
     }
     step = previous;
   }
@@ -371,4 +375,7 @@ try {
 } catch {
   console.error("ORIGIN_FAILED_" + step);
   process.exitCode = outcome.cleared ? 73 : 1;
+} finally {
+  // 失败时尚未读到末次回执。父进程在等归属证明，不能再反过来等父进程关闭输入。
+  if (process.argv[2] === "--batch" || process.argv[2] === "--exchange") process.stdin.destroy();
 }

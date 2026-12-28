@@ -32,7 +32,7 @@ export async function prepareOrigin(
   observed: unknown,
   data: unknown,
   port: number,
-  password: string
+  login: { readonly password: string; readonly activation: string }
 ) {
   const pinned = inventory.parse(input);
   const o = owner.parse(claim);
@@ -48,14 +48,14 @@ export async function prepareOrigin(
   guard(pinned.slot === o.slot && pinned.version === o.version && pinned.packages[o.build] === o.sha256);
   verifyLease(o, observed);
   const user = verifyDataset(o, data)[actor];
-  guard(Number.isInteger(port) && port >= 1024 && port <= 65535 && password.length > 0);
+  guard(port === 13480 && login.password.length >= 15 && /^[A-Za-z0-9_-]{22}$/u.test(login.activation));
   const browser = await launchOriginBrowser();
   try {
     const context = await browser.newContext({ acceptDownloads: false });
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
-    const source = "http://127.0.0.1:" + String(port);
-    const input = codes.parse(await originCodes(page, source, user, password, pinned.writer));
+    const source = "http://localhost:" + String(port);
+    const input = codes.parse(await originCodes(page, source, user, login, pinned.writer));
     let taken = false;
     return {
       take(run: string, key: Actor) {

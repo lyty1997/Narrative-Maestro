@@ -243,7 +243,7 @@ async function migrate(
     let sequence = 0;
     stage = "ledger";
     await migrateFixture(
-      join(root, "runtime164/packages/core/migrations"),
+      join(root, "runtime59/packages/core/migrations"),
       (apply) => runTestMigration(sql, expected, apply),
       (source) => {
         stage = "migration-" + String(++sequence);
@@ -264,10 +264,10 @@ async function migrate(
       FROM nm_meta.schema_migrations`;
     console.log(JSON.stringify({ run, summary }));
     guard(
-      summary?.n === 57 && summary.restricted === 1 && summary.matched === 2 && summary.age && summary.pg16
+      summary?.n === 59 && summary.restricted === 1 && summary.matched === 2 && summary.age && summary.pg16
     );
     if (scope !== "empty-data") {
-      if (scope === "e03") {
+      if (scope === "e03" || scope === "pairing") {
         stage = "history-restore";
         await runTestMigration(sql, expected, (tx) => restoreHistory(tx, prior));
         console.log("DISABLED_RESTORED", prior?.rows.length ?? 0);
@@ -314,7 +314,7 @@ async function test() {
   const run = scope === "e03" ? trial.parse(process.env["NM_E03_RUN"]) : randomBytes(12).toString("hex");
   stage = "history-read";
   const machine = z.uuid().parse(process.argv[2]);
-  const prior = scope === "e03" ? loadHistory(root, machine) : undefined;
+  const prior = scope === "e03" || scope === "pairing" ? loadHistory(root, machine) : undefined;
   guard(prior?.run !== run);
   let releasable = true;
   const ports = { postgres: 15432, valkey: 16379, gitea: 13001 };
@@ -400,7 +400,7 @@ async function test() {
           "PLAYWRIGHT_BROWSERS_PATH=" + release + "/pw",
           "XDG_DATA_HOME=" + release + "/share",
           release + "/node-v26.15.1-linux-x64/bin/node",
-          release + (tls ? "/runtime164/origin-" + run + ".mjs" : "/runtime164/origin-live.mjs")
+          release + (tls ? "/runtime59/origin-" + run + ".mjs" : "/runtime59/origin-live.mjs")
         ];
         const history = references.parse(prior?.rows ?? []);
         const input = JSON.stringify({
@@ -411,7 +411,7 @@ async function test() {
           writer: process.argv[3],
           pair: scope === "pairing" || !!tls,
           tls,
-          prior: tls ? history : undefined
+          prior: tls || scope === "pairing" ? history : undefined
         });
         if (tls) {
           const batch = process.env["NM_E03_BATCH"];
@@ -450,7 +450,7 @@ async function test() {
         }
       }
     }
-    console.log(JSON.stringify({ run, services: 3, volumes: 4, migrations: 57, roles: 2, scope }));
+    console.log(JSON.stringify({ run, services: 3, volumes: 4, migrations: 59, roles: 2, scope }));
   } finally {
     const previous = stage;
     stage = "cleanup";

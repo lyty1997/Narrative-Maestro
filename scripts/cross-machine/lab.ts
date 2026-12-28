@@ -65,6 +65,28 @@ export function resources(run: string) {
 export function guard(ok: unknown): asserts ok {
   if (!ok) throw Error("隔离测试断言未满足");
 }
+const clockLimit = 5000;
+type ClockSample = Readonly<{ sent: number; remote: number; received: number }>;
+
+// 远端读钟发生在本机发出请求与收到响应之间。只在整个偏差区间都合格时允许安装。
+export function verifyClocks(writer: ClockSample, client: ClockSample): void {
+  let low = 0;
+  let high = 0;
+  for (const { sent, remote, received } of [writer, client]) {
+    guard([sent, remote, received].every(Number.isSafeInteger) && sent <= received);
+    low = Math.min(low, remote - received);
+    high = Math.max(high, remote - sent);
+  }
+  guard(high - low <= clockLimit);
+}
+
+// 校时合格仍可能相差数秒。只等本轮公开证书生效，不修改来宾时间或放宽 TLS 校验。
+export function activationDelay(from: number, until: number, clientTime: number): number {
+  guard([from, until, clientTime].every(Number.isSafeInteger) && from < until && clientTime < until);
+  const wait = Math.max(0, from - clientTime);
+  guard(wait <= clockLimit);
+  return wait;
+}
 function match<T>(schema: z.ZodType<T>, expected: T, actual: unknown) {
   const result = schema.safeParse(actual);
   guard(result.success && JSON.stringify(result.data) === JSON.stringify(schema.parse(expected)));
@@ -83,7 +105,7 @@ export function verifySlot(expected: Inventory, observed: unknown, now = Date.no
       budget: z.literal(0)
     })
     .safeParse(observed);
-  guard(info.success && Math.abs(now - info.data.clock) <= 5000);
+  guard(info.success && Math.abs(now - info.data.clock) <= clockLimit);
   match(inventory, expected, info.data.identity);
 }
 export function verifyLease(expected: Owner, active: unknown) {

@@ -12,7 +12,7 @@ slot=$(realpath "$3")
 mkdir ".batch-$id"
 build=.batch-$id
 tool=node_modules/esbuild/bin/esbuild
-runtime=/home/nm-lab-writer/nm348-e02-ff2/runtime164/node_modules/playwright-core/index.mjs
+runtime=/home/nm-lab-writer/nm348-e02-ff2/runtime59/node_modules/playwright-core/index.mjs
 settings=(--platform=node --format=esm --target=node26 --bundle --minify)
 "$tool" scripts/cross-machine/origin-live.ts "${settings[@]}" \
   --alias:playwright-core="$runtime" --external:"$runtime" \

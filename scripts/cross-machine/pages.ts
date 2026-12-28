@@ -16,20 +16,40 @@ export interface Author {
   book: Book;
 }
 type Progress = (step: string) => void;
+interface OriginLogin {
+  readonly activation: string;
+  readonly password: string;
+}
 export async function originSetup(
   page: Page,
   origin: string,
   author: Author,
-  login: string,
+  login: OriginLogin,
   report?: Progress
 ) {
-  guard(/^http:\/\/127\.0\.0\.1:\d{1,5}$/u.test(origin));
-  report?.("login");
+  guard(origin === "http://localhost:13480");
+  report?.("activate");
   await page.goto(origin + "/projects");
+  await button(page, "激活已有账号").click();
   guard(new URL(page.url()).origin === origin);
-  await page.getByLabel("邮箱").fill(author.email);
-  await page.getByLabel("密码").fill(login);
-  await button(page, "登录").click();
+  await page.getByLabel("邮箱", { exact: true }).fill(author.email);
+  await page.getByLabel("原站激活码", { exact: true }).fill(login.activation);
+  await page.getByLabel("设置原站密码", { exact: false }).fill(login.password);
+  await confirmPost(
+    page,
+    origin + "/api/auth/origin-activate",
+    button(page, "激活已有账号"),
+    "activate",
+    report
+  );
+  await confirmBook(page, author.book);
+  report?.("logout");
+  await confirmPost(page, origin + "/api/auth/logout", button(page, "退出登录"), "logout", report);
+  await page.getByRole("heading", { name: "登录写作机", exact: true }).waitFor();
+  guard(new URL(page.url()).origin === origin);
+  await page.getByLabel("邮箱", { exact: true }).fill(author.email);
+  await page.getByLabel("原站密码", { exact: true }).fill(login.password);
+  await confirmPost(page, origin + "/api/auth/origin-login", button(page, "登录"), "login", report);
   report?.("book");
   await confirmBook(page, author.book);
   report?.("settings");
@@ -72,7 +92,7 @@ export async function originCodes(
   page: Page,
   origin: string,
   author: Author,
-  login: string,
+  login: OriginLogin,
   writer: string,
   report?: Progress
 ) {

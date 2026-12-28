@@ -40,6 +40,8 @@ GitHub：https://github.com/lyty1997
 | ENV-21 | Linux、Playwright、Chrome、中文下载名变成 `download`、`suggestedFilename` | 精简浏览器进程环境时保留 UTF-8 字符集，如 `LANG=C.UTF-8`。页面的 `locale: "zh-CN"` 不能替代进程环境。用相同内容分别核对中文、英文文件名和下载字节。 |
 | ENV-22 | Bun 1.3.11、`bun build --compile`、`node:http`、`agent: false`、`HTTP_PROXY` | 用实际发行程序对照直连和有代理的环境，分别核对回环服务与代理收到的次数。使用临时凭据，只记录请求计数和鉴权头是否存在。源码进程直连通过不能代替发行程序的检查。 |
 | ENV-23 | Windows 原生程序、短路径、`RUNNER~1`、中文目录、tar.exe、PowerShell | 逐层拒绝目录链接后按卷和文件号核对同一目录。由系统设置工作目录，避免将中文路径交给 tar 的 `-C` 参数。隔离外壳保留系统目录和可执行扩展名，须同时核对子进程退出码和预期输出。 |
+| ENV-24 | 批次握手、`failed-connect`、`notBefore`、来宾时差 | 启动前按请求发出与返回时间核对双方读钟区间。交付临时证书前按接收端时间核对有效期，仅在允许偏差内等待。保留系统信任与证书校验。 |
+| ENV-25 | Node 管道、`destroyOnReturn: false`、双向等待读取 | 多轮协议复用输入时由持有方在最终退出路径释放流。以对端写端尚未关闭的失败用例验证进程确实退出，不用末行日志推断已退出。 |
 
 ## LLM 配置与 Provider
 

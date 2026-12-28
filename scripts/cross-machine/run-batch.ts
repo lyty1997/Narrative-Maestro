@@ -3,14 +3,14 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：由开发控制端编排一轮专用来宾的桌面、公开证书、原站和两端回收。
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as pause } from "node:timers/promises";
 import { z } from "zod";
-import { guard, inventory, owner } from "./lab.ts";
+import { activationDelay, guard, inventory, owner, verifyClocks } from "./lab.ts";
 import { publicCert, trial } from "./live-link.ts";
 import { digest } from "../native/package.ts";
 
@@ -103,6 +103,19 @@ const linuxBase =
     'test "$(stat -c %a .)" = 700'
   ].join("\n") + "\n";
 const linux = (cmd: string) => call("linux164", linuxBase + cmd).join("\n");
+function sampleClock(host: Host) {
+  const sent = Date.now();
+  const raw =
+    host === "linux164"
+      ? linux("date -u +%s%3N")
+      : call(
+          host,
+          'powershell.exe -NoProfile -NonInteractive -Command "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()"'
+        ).join("\n");
+  const received = Date.now();
+  guard(/^[0-9]{13}$/u.test(raw));
+  return { sent, remote: Number(raw), received };
+}
 let step = "input";
 async function main() {
   guard(process.platform === "win32" && process.argv.length === 6);
@@ -181,6 +194,11 @@ async function main() {
   }
   step = "168-desktops";
   if (!legacy) desktop("check");
+  if (!offline && !legacy) {
+    step = "clock";
+    verifyClocks(sampleClock("linux164"), sampleClock("win168"));
+    console.log("164 + 168 CLOCKS OK");
+  }
   if (mode === "check") {
     console.log("168 DESKTOPS OK");
     return;
@@ -298,7 +316,16 @@ async function main() {
             "/server.pem; else echo WAIT; fi"
         );
         if (value !== "WAIT") {
-          desktop("deliver", { cert: publicCert.parse(value) });
+          const cert = publicCert.parse(value);
+          const parsed = new X509Certificate(cert);
+          const wait = activationDelay(
+            parsed.validFromDate.getTime(),
+            parsed.validToDate.getTime(),
+            sampleClock("win168").remote
+          );
+          if (wait) await pause(wait);
+          guard(Date.now() < deadline);
+          desktop("deliver", { cert });
           delivered = true;
           console.log("164 + 168 CONNECTING");
           break;
@@ -314,7 +341,7 @@ async function main() {
         clean &&
         delivered &&
         out.includes(
-          JSON.stringify({ run, services: 3, volumes: 4, migrations: 57, roles: 2, scope: "e03" })
+          JSON.stringify({ run, services: 3, volumes: 4, migrations: 59, roles: 2, scope: "e03" })
         );
       console.log("164", passed ? "BUSINESS OK" : "BUSINESS FAILED", clean ? "CLEAN" : "HOLD");
       if (!passed) {

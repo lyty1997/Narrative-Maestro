@@ -37,6 +37,8 @@ import { digest } from "../../scripts/native/package.ts";
 import { it, expect, vi } from "vitest";
 import {
   allocate,
+  activationDelay,
+  verifyClocks,
   Blocked,
   inventory,
   recover,
@@ -59,6 +61,29 @@ import {
 } from "../../scripts/cross-machine/suite.ts";
 
 const runId = "ab".repeat(12);
+it("两台来宾分别接近控制端也可能彼此超差，含往返不确定度检查后才准安装", () => {
+  const host = { sent: 10000, remote: 10000, received: 10100 };
+  verifyClocks(host, { ...host, remote: 5100 });
+  expect(() => {
+    verifyClocks({ ...host, remote: 12800 }, { ...host, remote: 7450 });
+  }).toThrow();
+  for (const invalid of [{ remote: 5099 }, { received: 9999 }, { remote: NaN }]) {
+    expect(() => {
+      verifyClocks(host, { ...host, ...invalid });
+    }).toThrow();
+  }
+});
+it("交付前按 Windows 实际读钟等待生效，拒绝过期、无效或超限证书", () => {
+  const start = Date.parse("2026-12-28T14:08:42Z");
+  const end = start + 86400000;
+  expect(activationDelay(start, end, start - 1412)).toBe(1412);
+  expect(activationDelay(start, end, start - 5000)).toBe(5000);
+  expect(activationDelay(start, end, start)).toBe(0);
+  expect(activationDelay(start, end, end - 1)).toBe(0);
+  for (const now of [NaN, end, start - 5001]) expect(() => activationDelay(start, end, now)).toThrow();
+  expect(() => activationDelay(NaN, end, start)).toThrow();
+  expect(() => activationDelay(start, start, start - 1)).toThrow();
+});
 it("断线和单侧确认都不能作为双桌面停止的证据", () => {
   const yes = { stopped: true },
     no = { stopped: false };
