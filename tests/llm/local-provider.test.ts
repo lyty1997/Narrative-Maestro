@@ -208,7 +208,9 @@ describe("真实回环连接", () => {
       await provider.call({ ...request, taskKind: "chapter_review" });
       await provider.call({ ...request, taskKind: "director_planning" });
       await gateway.callStream(ctx, input, observer);
-      expect(host.calls).toHaveLength(4);
+      await provider.call({ ...request, taskKind: "graphbuilder_extract" });
+      expect(host.calls).toHaveLength(5);
+      expect(host.calls[4]?.body).toMatchObject({ response_format: { type: "json_object" }, temperature: 0 });
       for (const call of host.calls) {
         expect(call).toMatchObject({
           url: "/v1/chat/completions",

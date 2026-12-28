@@ -26,7 +26,7 @@ function payload(request: Readonly<LlmProviderRequest>): string {
   const review = request.taskKind === "chapter_review";
   const structured = review
     ? reportFormat
-    : request.taskKind === "director_planning"
+    : request.taskKind === "director_planning" || request.taskKind === "graphbuilder_extract"
       ? { type: "json_object" }
       : undefined;
   return JSON.stringify({
