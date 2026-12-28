@@ -8,8 +8,8 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { bindLoopback, listenWorkbench, type LocalListener } from "../../native/web-listener.ts";
 import { once } from "node:events";
-import { hex, type Route, type Source } from "./channel.ts";
-import { page, app, worker, style } from "./assets.ts";
+import type { Route, Source } from "./channel.ts";
+import { hex, page, app, worker, style } from "./assets.ts";
 
 const styleHash = createHash("sha256").update(style).digest("base64");
 const expected = { page, script: app, worker };

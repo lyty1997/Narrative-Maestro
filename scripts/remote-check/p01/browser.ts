@@ -7,14 +7,14 @@
 import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { promisify } from "node:util";
-import { paired, type Source } from "./channel.ts";
+import type { Source } from "./channel.ts";
 import { gateway } from "./gateway.ts";
 
-export async function desktop(root: string): Promise<void> {
-  if (process.platform !== "win32" || !root) throw Error();
-  const source = paired(root);
+export async function verifyDesktop(source: Source): Promise<void> {
+  if (process.platform !== "win32") throw Error();
   let logins = 0,
     streams = 0;
+  let samples = 0;
   const rendered = new EventEmitter();
   const counted: Source = async function* (request) {
     if (request.route === "login") logins++;
@@ -24,6 +24,7 @@ export async function desktop(root: string): Promise<void> {
       yield line;
     }
     if (request.route === "events" && !denied) streams++;
+    if (request.route === "sample" && !denied) samples++;
   };
   const entry = await gateway(counted, undefined, (path) => {
     if (streams === (path === "/start" ? 1 : 2)) rendered.emit(path);
@@ -71,9 +72,9 @@ export async function desktop(root: string): Promise<void> {
         controller.abort();
       }
     }
-    if (logins !== 1 || streams !== 2) throw Error();
-    console.log("desktop: 1 login / 2 streams");
+    if (logins !== 1 || samples !== 2 || streams !== 2) throw Error();
   } finally {
     await Promise.all([entry.close(), other?.close()]);
   }
+  console.log("desktop: 1 login / 2 samples / 2 streams / alternate port denied / listeners closed");
 }

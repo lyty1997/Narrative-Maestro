@@ -5,32 +5,10 @@
  */
 
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { setTimeout as wait } from "node:timers/promises";
 import { chromium, type BrowserContext } from "playwright-core";
 import { paired, type Source } from "./channel.ts";
 import { gateway } from "./gateway.ts";
-import { page, app, worker } from "./assets.ts";
-
-function synthetic(): Source {
-  const sessions = new Map<string, string>();
-  return async function* ({ id, port, route, token }) {
-    const origin = id + ":" + String(port);
-    if (route === "page" || route === "script" || route === "worker")
-      yield "ASSET " + Buffer.from({ page, script: app, worker }[route]).toString("base64");
-    else if (route === "login") {
-      const value = randomBytes(16).toString("hex");
-      sessions.set(value, origin);
-      yield "SESSION " + value;
-    } else if (sessions.get(token) !== origin) yield "DENIED";
-    else if (route === "sample") yield 'JSON {"ok":true}';
-    else {
-      yield "EVENT first";
-      await wait(650);
-      yield "EVENT second";
-    }
-  };
-}
+import { synthetic } from "./synthetic.ts";
 
 async function visit(ctx: BrowserContext, url: string, expected: string): Promise<void> {
   const tab = await ctx.newPage();

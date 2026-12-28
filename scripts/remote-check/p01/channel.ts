@@ -19,7 +19,7 @@ export type Source = (request: {
   readonly signal: AbortSignal;
 }) => AsyncIterable<string>;
 
-export const hex = /^[a-f0-9]{32}$/u;
+import { hex } from "./assets.ts";
 
 export function paired(root: string): Source {
   const row = readRegistration(root);

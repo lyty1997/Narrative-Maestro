@@ -9,25 +9,16 @@
  import { once } from "node:events";
  import { chmodSync, lstatSync, readFileSync } from "node:fs";
  import { createServer, type Socket } from "node:net";
-@@ -17,6 +19,7 @@
-   CLI_IDLE_MS,
-   CLI_LIFETIME_MS,
-   SshFingerprintSchema,
-+  type SshDevice,
-   type SshRegistry
- } from "@narrative-maestro/shared";
- import { rootLogger } from "../lib/logger.ts";
-@@ -24,6 +27,8 @@
- import { DeviceConnections } from "./management.ts";
- import { writingConnection } from "./connection.ts";
+@@ -28,6 +30,8 @@
+ import { acceptWeb } from "./web-stream.ts";
+ import { workbenchRoutes, type WorkbenchApi } from "./web-resources.ts";
 
 +import { page, app, worker } from "./p01-assets.ts";
 +
  interface Source {
    readonly path: string;
-   registry(): SshRegistry;
-@@ -79,11 +84,75 @@
-   });
+   readonly api?: WorkbenchApi;
+@@ -88,4 +92,70 @@
  }
 
 +// 仅供 trial 隔离联调。零值关闭；启用时替换为固定 UTC 毫秒，进程重启不续期。
@@ -57,12 +48,15 @@
 +      try {
 +        const d = lookup();
 +        if (!d || !d.enrollment) return;
++        const owner = await service.pairing.webOwner(d.deviceId, d.fingerprint);
++        if (!owner) return;
 +        const snapshot = JSON.stringify(d);
 +        if ((await service.pairing.pendingDevices([d]))?.length !== 0) return;
 +        if ((await service.pairing.connectedDevice(d.fingerprint, null)) !== d.deviceId) return;
 +        if (!open() || socket.destroyed || JSON.stringify(lookup()) !== snapshot) return;
 +        return createHash("sha256")
 +          .update(snapshot)
++          .update(":" + owner.userId + ":" + owner.tenantId)
 +          .update(":" + origin + ":" + port)
 +          .digest("hex");
 +      } catch {
@@ -95,47 +89,24 @@
 +
  async function accept(
    socket: Socket,
-   service: CliService,
+@@ -93,3 +163,4 @@
    source: Source,
 -  devices: DeviceConnections
 +  devices: DeviceConnections,
 +  synthetic: ReturnType<typeof fixtureHandler>
  ): Promise<void> {
-   const gone = (): boolean => socket.destroyed;
-   const drop = (): void => {
-@@ -106,6 +175,8 @@
-     // 只有固定入口才能先写这一行。之后所有字节均视为不受信的 v2 请求。
-     let send: ReturnType<typeof writingConnection> | undefined;
-     let used = 0;
-+    let first = true;
-+    let lookup: (() => SshDevice | undefined) | undefined;
-     for await (const incoming of socket) {
-       if (!Buffer.isBuffer(incoming) || socket.destroyed) return;
-       let offset = 0;
-@@ -137,14 +208,20 @@
-           const fingerprint = SshFingerprintSchema.parse(frame.toString("utf8"));
-           if (!devices.identify(socket, fingerprint, source.registry())) return;
-           buffer = Buffer.alloc(CLI_FRAME_BYTES + 1);
--          send = writingConnection(service, () => {
-+          lookup = () => {
-             const registry = source.registry();
-             return registry.transportUid === uid
-               ? registry.devices.find((device) => device.fingerprint === fingerprint)
-               : undefined;
--          });
-+          };
-+          send = writingConnection(service, lookup);
+@@ -162,6 +233,10 @@
+           send = writingConnection(service, connection.signal, lookup);
          } else {
            if (lf !== incoming.length - 1) return;
-+          if (first && lookup && frame.subarray(0, 3).equals(Buffer.from("P01"))) {
++          if (first && lookup && frame.subarray(0, 4).equals(Buffer.from("P01 "))) {
 +            await synthetic(frame, socket, service, lookup);
 +            return;
 +          }
-+          first = false;
-           const result = await send(frame);
-           if (gone()) return;
-           await reply(socket, result.body);
-@@ -167,6 +244,7 @@
+           if (first && frame.subarray(0, WEB_OPEN.length).equals(Buffer.from(WEB_OPEN))) {
+             web = frame.subarray(WEB_OPEN.length);
+             break frames;
+@@ -202,6 +277,7 @@
  // 生产路径只由 openCliTransport 决定。测试用隔离目录和真实 uid，仍走内核身份验证。
  export async function listenCliTransport(service: CliService, source: Source): Promise<CliTransport> {
    const devices = new DeviceConnections();
@@ -143,7 +114,7 @@
    const tasks = new Map<Socket, Promise<void>>();
    let stopping: Promise<void> | undefined;
    const server = createServer({ pauseOnConnect: true }, (socket) => {
-@@ -176,7 +254,7 @@
+@@ -211,7 +287,7 @@
      }
      tasks.set(
        socket,

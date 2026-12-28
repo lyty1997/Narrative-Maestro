@@ -9,7 +9,8 @@ import { authenticate } from "../../native/auth.ts";
 import { directory, fileHash, inspect, readRegistration, verifyFiles } from "../../native/files.ts";
 import { client, setup } from "../../native/package.ts";
 import { endpoint } from "../../../packages/core/src/pairing/endpoint.ts";
-import { desktop } from "./browser.ts";
+import { verifyDesktop } from "./browser.ts";
+import { paired } from "./channel.ts";
 
 declare const __P01_SETUP__: string;
 declare const __P01_CLIENT__: string;
@@ -58,7 +59,7 @@ async function run(): Promise<number> {
   if (process.argv[2] !== "test") return 10;
   if (await authenticate(row, AbortSignal.timeout(100000), false, { address, readCode })) return 11;
   try {
-    await desktop(root);
+    await verifyDesktop(paired(root));
     return 0;
   } catch {
     return 12;

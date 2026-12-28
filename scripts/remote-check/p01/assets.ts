@@ -66,3 +66,4 @@ self.onconnect=({ports:[port]})=>{
   port.onmessage=({data})=>run(port,data).catch(()=>{session=undefined;port.postMessage("failed")});
 };
 `;
+export const hex = /^[a-f0-9]{32}$/u;

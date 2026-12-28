@@ -5,6 +5,10 @@
  */
 
 import { createServer } from "node:net";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { once } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { request } from "node:http";
@@ -13,6 +17,21 @@ import { gateway } from "../../scripts/remote-check/p01/gateway.ts";
 import { page } from "../../scripts/remote-check/p01/assets.ts";
 import { listenWorkbench } from "../../scripts/native/web-listener.ts";
 
+it("禁用演练补丁仍能应用于当前受限入口且不触碰工作树", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nm-p01-"));
+  try {
+    const source = "apps/api/src/cli/transport.ts";
+    const read = (name: string) => readFileSync(name, "utf8").replaceAll("\r\n", "\n");
+    mkdirSync(join(dir, "apps/api/src/cli"), { recursive: true });
+    writeFileSync(join(dir, source), read(source));
+    execFileSync("git", ["-c", "core.autocrlf=false", "apply", "--check", "-"], {
+      cwd: dir,
+      input: read("scripts/remote-check/p01/linux-disabled.patch")
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 type Site = Awaited<ReturnType<typeof gateway>>;
 
 function get(site: Site, path: string, headers: Record<string, string> = {}): Promise<number> {
