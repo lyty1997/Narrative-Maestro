@@ -73,7 +73,7 @@ services:
       retries: 30
 
   maildev:
-    image: maildev/maildev:2.2.1@sha256:180ef51f65eefebb0e7122d8308813c1fd7bff164bc440ce5a3c2feee167a810
+    image: maildev/maildev:3.0.1@sha256:06013ca93cfd2bfe16d3a03697ce0a7f96d9b5c0de2bbdaa8758d63bf50cf4e5
     container_name: narrative-maestro-maildev
     ports:
       - "127.0.0.1:${MAILDEV_WEB_PORT:-1080}:1080"
