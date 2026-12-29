@@ -259,6 +259,13 @@ describe("真实回环连接", () => {
     ["重复结束", start + finish + finish + endUsage + done],
     ["缺少用量", start + finish + done],
     ["重复用量", start + finish + endUsage + endUsage + done],
+    [
+      "重复计数",
+      start +
+        finish +
+        endUsage.replace('"cached_tokens":3', '"cached_tokens":9,"\\u0063ached_tokens":3') +
+        done
+    ],
     ["缺少结束符", start + finish + endUsage],
     ["重复结束符", start + finish + endUsage + done + done],
     [

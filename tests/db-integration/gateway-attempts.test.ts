@@ -77,7 +77,10 @@ afterEach(async () => {
   await db.close();
 });
 
-async function lab(reply: (res: ServerResponse, count: number) => void) {
+async function lab(
+  reply: (res: ServerResponse, count: number) => void,
+  transport: "replay" | "default" | "injected" | "wrapper" = "replay"
+) {
   let calls = 0;
   const server = createServer((req, res) => {
     req.resume();
@@ -109,6 +112,11 @@ async function lab(reply: (res: ServerResponse, count: number) => void) {
         defaultModel: model,
         deepseek: {
           apiKey: "loopback-placeholder",
+          ...(transport === "replay" ? { testReplay: "loopback-429" as const } : {}),
+          ...(transport === "injected" ? { fetchImpl: fetch } : {}),
+          ...(transport === "wrapper"
+            ? { fetchImpl: (...args: Parameters<typeof fetch>) => fetch(...args) }
+            : {}),
           baseUrl,
           contextLimits: { [model]: 10000, [old]: 10000 },
           timeoutMs: 2500
@@ -215,11 +223,24 @@ it("未受理后只重试一次，跨时段按物理调用锁价，重建连接�
   ).toEqual([{ amount: 123 }, { amount: 123 }]);
 });
 
-it.each(["首字前", "正文后", "取消", "裸限流", "缺用量", "响应型号冲突"] as const)(
-  "%s保留待核，重连不再外发",
-  async (mode) => {
-    const c = new AbortController();
-    const h = await lab((res) => {
+it.each([
+  "首字前",
+  "正文后",
+  "取消",
+  "裸限流",
+  "缺用量",
+  "响应型号冲突",
+  "矛盾拒绝",
+  "反序拒绝",
+  "矛盾用量",
+  "反序用量",
+  "default",
+  "injected",
+  "wrapper"
+] as const)("%s保留待核，重连不再外发", async (mode) => {
+  const c = new AbortController();
+  const h = await lab(
+    (res) => {
       if (mode === "首字前") {
         res.destroy();
         return;
@@ -234,31 +255,55 @@ it.each(["首字前", "正文后", "取消", "裸限流", "缺用量", "响应�
         res.end();
         return;
       }
+      if (mode === "default" || mode === "injected" || mode === "wrapper") {
+        reject(res);
+        return;
+      }
+      if (mode === "矛盾拒绝" || mode === "反序拒绝") {
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
+        res.end(
+          mode === "矛盾拒绝"
+            ? '{"error":{"type":"rate_limit_error","code":"other","\\u0063ode":"request_not_accepted"}}'
+            : '{"error":{"type":"rate_limit_error","\\u0063ode":"request_not_accepted","code":"other"}}'
+        );
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream" });
-      if (mode === "正文后") res.end(part("雾"));
+      if (mode === "矛盾用量" || mode === "反序用量") {
+        const [first, last] = mode === "矛盾用量" ? ([64, 1] as const) : ([1, 64] as const);
+        const frame = part("雾", true)
+          .replace(
+            '"completion_tokens":11',
+            '"completion_tokens":' + String(first) + ',"\\u0063ompletion_tokens":' + String(last)
+          )
+          .replace('"total_tokens":18', '"total_tokens":' + String(usage.prompt_tokens + last));
+        res.end(frame + "data: [DONE]\n\n");
+      } else if (mode === "正文后") res.end(part("雾"));
       else if (mode === "缺用量") res.end(part("雾") + "data: [DONE]\n\n");
       else res.end(part("雾") + part("散", true, old) + "data: [DONE]\n\n");
-    });
-    const r = request();
-    await expect(
-      h.gateway().callStream(ctx(), r, observer, { executionSignal: c.signal })
-    ).rejects.toMatchObject({ retryable: false });
-    expect(h.count()).toBe(1);
-    await db.close();
-    db = await openAuthorFixture();
-    expect(await h.read(0)).toMatchObject({
-      requestId: r.requestId,
-      usageId: null,
-      usage: null,
-      rejection: null
-    });
-    await expect(h.gateway().callStream(ctx(), r, observer)).rejects.toMatchObject({
-      code: "llm.metering_write_failed"
-    });
-    expect(h.count()).toBe(1);
-    expect(await db.sql`select id from llm_usage_events where task_id=${r.taskId}`).toHaveLength(0);
-  }
-);
+    },
+    mode === "default" || mode === "injected" || mode === "wrapper" ? mode : "replay"
+  );
+  const r = request();
+  await expect(
+    h.gateway().callStream(ctx(), r, observer, { executionSignal: c.signal })
+  ).rejects.toMatchObject({ retryable: false });
+  expect(h.count()).toBe(1);
+  await db.close();
+  db = await openAuthorFixture();
+  expect(await h.read(0)).toMatchObject({
+    requestId: r.requestId,
+    usageId: null,
+    usage: null,
+    rejection: null
+  });
+  await expect(h.gateway().callStream(ctx(), r, observer)).rejects.toMatchObject({
+    code: "llm.metering_write_failed"
+  });
+  expect(h.count()).toBe(1);
+  expect(await db.sql`select id from llm_usage_events where task_id=${r.taskId}`).toHaveLength(0);
+  expect(await db.sql`select id from quota_monthly_buckets where user_id=${book.userId}`).toHaveLength(0);
+});
 it("并发争用同一请求只允许一方派发，明确未受理最多两次", async () => {
   const h = await lab(reject);
   const r = request();

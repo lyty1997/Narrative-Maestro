@@ -6,7 +6,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { DeepSeekProvider, LlmProviderError } from "@narrative-maestro/llm";
+import { DeepSeekProvider, LlmProviderError, NotAcceptedError } from "@narrative-maestro/llm";
 import type { LlmProviderRequest, LlmProviderStreamDelta } from "@narrative-maestro/llm";
 
 import { IDS } from "./test-helpers.ts";
@@ -79,6 +79,119 @@ const TERMINAL_USAGE = {
 } as const;
 
 describe("DeepSeekProvider streaming", () => {
+  it("回放限流仅承认有界、单义、完整的 UTF-8 拒绝回执", async () => {
+    const body = '{"error":{"type":"rate_limit_error","code":"request_not_accepted"}}';
+    const json = "application/json";
+    for (const [text, mime, key, accepted] of [
+      [body.padEnd(1024), json, "loopback-placeholder", true],
+      [body.padEnd(1025), json, "loopback-placeholder", false],
+      [body, json + "; charset=utf-8, text/plain", "loopback-placeholder", false],
+      [body, json, "another-test-key", false],
+      [body.replace('"error":', '"error":{},"error":'), json, "loopback-placeholder", false],
+      [body.replace('"error":', '"usage":{},"error":'), json, "loopback-placeholder", false],
+      [body.slice(0, -1), json, "loopback-placeholder", false],
+      [new Uint8Array([...encoder.encode(body), 0xff]), json, "loopback-placeholder", false]
+    ] as const) {
+      const response = new Response(text, { status: 429, headers: { "content-type": mime } });
+      const provider = new DeepSeekProvider({
+        apiKey: key,
+        baseUrl: "http://127.0.0.1:18999",
+        testReplay: "loopback-429",
+        fetchImpl: () => Promise.resolve(response)
+      });
+      const outcome: unknown = await provider.call(REQUEST).catch((e: unknown) => e);
+      expect(outcome).toMatchObject({ code: "llm.rate_limited" });
+      expect(outcome instanceof NotAcceptedError).toBe(accepted);
+      expect(response.body?.locked).toBe(false);
+    }
+  });
+
+  it.each([
+    ['"code":"other","\\u0063ode":"request_not_accepted"', false],
+    ['"code":"request_not_accepted","code":"other"', false],
+    ['"code":"request_not_accepted","code":"request_not_accepted"', false],
+    ['"code":"request_not_accepted"', true]
+  ] as const)("拒绝证据 %s 只在明确的本地回放生效", async (code, explicit) => {
+    for (const baseUrl of [
+      "https://api.deepseek.com",
+      "http://127.0.0.1:18999/proxy",
+      "http://127.0.0.1:18999"
+    ]) {
+      for (const replay of [true, false]) {
+        const provider = new DeepSeekProvider({
+          apiKey: "loopback-placeholder",
+          baseUrl,
+          ...(replay ? { testReplay: "loopback-429" as const } : {}),
+          fetchImpl: () =>
+            Promise.resolve(
+              new Response('{"error":{"type":"rate_limit_error",' + code + "}}", {
+                status: 429,
+                headers: { "content-type": "application/json" }
+              })
+            )
+        });
+        const outcome: unknown = await provider.call(REQUEST).catch((e: unknown) => e);
+        expect(outcome).toMatchObject({ code: "llm.rate_limited" });
+        expect(outcome instanceof NotAcceptedError).toBe(
+          explicit && replay && baseUrl === "http://127.0.0.1:18999"
+        );
+      }
+    }
+  });
+
+  it("任意嵌套层的转义等价字段不能被顺序或分片掩盖，正文中的冒号和引号不参与计数", async () => {
+    const frame = data(chunk({ content: 'a:"b\\":{}', finishReason: "stop", usage: TERMINAL_USAGE }));
+    for (const size of [1, 9, frame.length]) {
+      for (const key of [
+        "id",
+        "model",
+        "choices",
+        "index",
+        "delta",
+        "content",
+        "reasoning_content",
+        "finish_reason",
+        "usage",
+        ...Object.keys(TERMINAL_USAGE)
+      ]) {
+        const escaped = "\\u" + key.charCodeAt(0).toString(16).padStart(4, "0") + key.slice(1);
+        const mutated = frame.replace('"' + key + '":', '"' + escaped + '":null,"' + key + '":');
+        expect(mutated).not.toBe(frame);
+        const provider = new DeepSeekProvider({
+          apiKey: "placeholder",
+          fetchImpl: () => Promise.resolve(sseResponse([mutated, "data: [DONE]\n\n"], size))
+        });
+        await expect(provider.call(REQUEST)).rejects.toMatchObject({ code: "llm.provider_protocol_error" });
+      }
+      const ok = new DeepSeekProvider({
+        apiKey: "placeholder",
+        fetchImpl: () => Promise.resolve(sseResponse([frame, "data: [DONE]\n\n"], size))
+      });
+      expect((await ok.call(REQUEST)).content).toBe('a:"b\\":{}');
+    }
+  });
+  it("保持 JSON 数字语义，独立对象允许同名，单个对象内不允许折叠计数", async () => {
+    const frame = data(
+      chunk({
+        content: "ok",
+        finishReason: "stop",
+        usage: { ...TERMINAL_USAGE, completion_tokens: 1, total_tokens: 101 }
+      })
+    )
+      .replace('"completion_tokens":1', '"completion_tokens":1.00000000000000001')
+      .replace('"id":', '"meta":[{"k":1},{"k":2}],"id":');
+    const call = (source: string) =>
+      new DeepSeekProvider({
+        apiKey: "placeholder",
+        fetchImpl: () => Promise.resolve(sseResponse([source, "data: [DONE]\n\n"]))
+      }).call(REQUEST);
+    expect((await call(frame)).usage.outputTokens).toBe(1);
+    for (const duplicate of ['"k":2,"k":1', '"k":1,"\\u006b":2', '"k":{"nested":[]},"k":1']) {
+      await expect(call(frame.replace('"k":1', duplicate))).rejects.toMatchObject({
+        code: "llm.provider_protocol_error"
+      });
+    }
+  });
   it("解析碎片化 SSE，忽略 keepalive，并从 terminal usage 生成不相交 token 计量", async () => {
     let capturedInit: RequestInit | undefined;
     const response = sseResponse(

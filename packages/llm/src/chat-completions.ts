@@ -6,7 +6,7 @@
 
 import { z } from "zod";
 
-import type { LlmStreamErrorCode } from "@narrative-maestro/shared";
+import { parseUniqueJson, type LlmStreamErrorCode } from "@narrative-maestro/shared";
 
 import type {
   LlmProvider,
@@ -91,6 +91,7 @@ type ChatFinishReason = z.infer<typeof ChatFinishReasonSchema>;
 
 export interface ChatChannel {
   readonly id: "deepseek" | "local_openai";
+  readonly loopbackReplay?: boolean;
   readonly timeoutMs: number;
   readonly contextLimits: Readonly<Record<ModelId, number>>;
   open(request: Readonly<LlmProviderRequest>, signal: AbortSignal): Promise<Response>;
@@ -152,21 +153,21 @@ async function explicitRejection(response: Response): Promise<boolean> {
     response.status !== 429 ||
     response.redirected ||
     !response.body ||
-    response.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json"
+    !/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(response.headers.get("content-type") ?? "")
   )
     return false;
   const reader = response.body.getReader();
-  const bytes: Uint8Array[] = [];
+  const bytes = new Uint8Array(1024);
   let length = 0;
   try {
     for (;;) {
       const part = await reader.read();
       if (part.done) break;
+      if (part.value.length > bytes.length - length) return false;
+      bytes.set(part.value, length);
       length += part.value.length;
-      if (length > 1024) return false;
-      bytes.push(part.value);
     }
-    const body: unknown = JSON.parse(Buffer.concat(bytes).toString("utf8"));
+    const body = parseUniqueJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
     return z
       .strictObject({
         error: z.strictObject({
@@ -346,7 +347,7 @@ export class ChatCompletionsProvider implements LlmProvider {
 
       if (!response.ok) {
         const error = providerErrorForHttp(response, this.providerId);
-        const rejected = !local && (await explicitRejection(response));
+        const rejected = !local && channel.loopbackReplay === true && (await explicitRejection(response));
         await cancelResponseBody(response);
         if (rejected && !signalScope.signal.aborted) throw new NotAcceptedError(error.message, error);
         throw error;
@@ -384,7 +385,7 @@ export class ChatCompletionsProvider implements LlmProvider {
 
           let raw: unknown;
           try {
-            raw = JSON.parse(data) as unknown;
+            raw = parseUniqueJson(data);
           } catch (error) {
             throw new LlmProviderError("模型服务 SSE data 不是合法 JSON", {
               code: "llm.provider_protocol_error",

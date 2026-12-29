@@ -14,6 +14,8 @@ export interface DeepSeekProviderConfig {
   readonly timeoutMs?: number;
   readonly contextLimits?: Readonly<Record<ModelId, number>>;
   readonly fetchImpl?: typeof fetch;
+  /** 仅供本机计数替身显式声明。环境配置和普通传输均不能开启。 */
+  readonly testReplay?: "loopback-429";
 }
 
 export class DeepSeekProvider extends ChatCompletionsProvider {
@@ -33,6 +35,13 @@ export class DeepSeekProvider extends ChatCompletionsProvider {
     const endpoint = new URL("chat/completions", `${baseUrl.toString().replace(/\/$/, "")}/`).toString();
     super({
       id: "deepseek",
+      // fetch 注入、回环地址和错误体单独均不是未执行证明。回放只认直接绑定的
+      // 计数服务、固定占位密钥及显式约定，不扩大到云端、路径代理或 URL 别名。
+      loopbackReplay:
+        config.testReplay === "loopback-429" &&
+        apiKey === "loopback-placeholder" &&
+        config.baseUrl === baseUrl.origin &&
+        /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u.test(baseUrl.origin),
       timeoutMs,
       contextLimits: config.contextLimits ?? DEFAULT_DEEPSEEK_CONTEXT_LIMITS,
       open(request, signal) {
