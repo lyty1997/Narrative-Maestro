@@ -12,7 +12,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { z } from "zod";
 import { guard, inventory, owner, verifierTime, verifyClocks } from "./lab.ts";
 import { certificateDelay, publicCert, trial } from "./live-link.ts";
-import { originFailure, watchInstallation } from "./origin-result.ts";
+import { originFailure, watchInstallation, watchOrigin } from "./origin-result.ts";
 import { digest } from "../native/package.ts";
 
 const manifest = z.strictObject({
@@ -241,6 +241,7 @@ async function main() {
       step = "offline-cleanup";
       const terminal = desktop("collect", { retired: { run, build, round, devices: [] } });
       guard(terminal.filter((v) => /^nm-lab-[ab] (?:live|clean) 0$/u.test(v)).length === 4);
+      installation.collected();
       console.log("168 OFFLINE MCP + UNINSTALL OK");
       return;
     }
@@ -303,12 +304,7 @@ async function main() {
     step = "linux";
     const proc = spawn("ssh.exe", [...connection("linux164"), cmd], { windowsHide: true, stdio: "pipe" });
     let out = "";
-    const done = new Promise<number | null>((resolve) => {
-      proc.once("close", resolve);
-      proc.once("error", () => {
-        resolve(null);
-      });
-    });
+    const origin = watchOrigin(proc);
     proc.stdin.end();
     const read = (chunk: Buffer) => {
       if (out.length < 32768) out += chunk.toString("utf8");
@@ -318,7 +314,7 @@ async function main() {
     let delivered = false;
     try {
       const deadline = performance.now() + 240000;
-      while (proc.exitCode === null && proc.signalCode === null) {
+      while (!origin.failed() && proc.exitCode === null && proc.signalCode === null) {
         guard(performance.now() < deadline);
         const value = linux(
           "if test -f " +
@@ -345,7 +341,11 @@ async function main() {
       }
     } finally {
       // 管理连接异常时也等待本轮运行自身停止，不把丢失响应当作回收成功。
-      const code = await done;
+      const code = await origin.finish();
+      if (code === undefined) {
+        console.error("164 SSH TIMEOUT - HOLD, verify remote cleanup");
+        throw new Error("missing SSH close");
+      }
       const clean = out.includes(JSON.stringify({ run, cleanup: "passed", remaining: "0/0/0" }));
       passed =
         code === 0 &&
@@ -392,6 +392,7 @@ async function main() {
   step = "collect";
   const terminal = desktop("collect", { retired: { run, build, round, devices } });
   guard(terminal.filter((v) => /^nm-lab-[ab] clean 0$/u.test(v)).length === 2);
+  installation.collected();
   console.log("168 CLEAN");
   if (!legacy) {
     step = failedStep ?? "business";

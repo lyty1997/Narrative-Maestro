@@ -4,9 +4,11 @@
  * 文件摘要：验证两段工作台的授权前置、停接与恢复顺序、断链保护及最终状态。
  */
 
+import { EventEmitter } from "node:events";
 import { Socket } from "node:net";
+import { PassThrough } from "node:stream";
 import { TLSSocket } from "node:tls";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { link } from "../../scripts/cross-machine/live-link.ts";
 import { loginBudget } from "../../scripts/cross-machine/login-budget.ts";
 import {
@@ -17,7 +19,7 @@ import {
 } from "../../scripts/cross-machine/workbench-stages.ts";
 import { checkChapter } from "../../scripts/cross-machine/workbench-evidence.ts";
 import { closeServices, verifyExit } from "../../scripts/cross-machine/workbench-service.ts";
-import { originFailure, watchInstallation } from "../../scripts/cross-machine/origin-result.ts";
+import { originFailure, watchInstallation, watchOrigin } from "../../scripts/cross-machine/origin-result.ts";
 import { activationDelay } from "../../scripts/cross-machine/lab.ts";
 
 it("双桌面已安装后时钟跳出证书有效期，只核身取消未配对安装一次", () => {
@@ -65,8 +67,51 @@ it("开始交付或正常回收即使丢失回执也不得再按未配对清理"
     });
     desktop("start");
     expect(() => desktop(op)).toThrow("no reply");
-    expect(lease.cancel()).toBeUndefined();
+    expect(lease.cancel()).toMatch(/^HOLD/u);
     expect(calls).toEqual(["start", op]);
+  }
+});
+
+it("清理完成后业务失败不误报桌面保留", () => {
+  const lease = watchInstallation();
+  const desktop = lease.bind(() => []);
+  for (const op of ["start", "deliver", "collect"]) desktop(op);
+  lease.collected();
+  expect(lease.cancel()).toBeUndefined();
+});
+
+it("控制连接丢失退出事件时有界收尾，迟到的零退出码不能证明写作机回收", async () => {
+  vi.useFakeTimers();
+  try {
+    for (const mode of ["closed", "failed", "hung", "late"]) {
+      const proc = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: vi.fn(() => true),
+        unref: vi.fn()
+      });
+      const origin = watchOrigin(proc);
+      const done = origin.finish();
+      if (mode === "failed") proc.emit("error", Error("interrupted"));
+      if (mode === "closed" || mode === "failed") {
+        proc.emit("close", 0);
+        expect(await done).toBe(mode === "failed" ? null : 0);
+        expect(proc.kill).not.toHaveBeenCalled();
+        for (const pipe of [proc.stdin, proc.stdout, proc.stderr]) pipe.destroy();
+      } else {
+        await vi.advanceTimersByTimeAsync(35 * 60_000);
+        expect(proc.kill).toHaveBeenCalledTimes(1);
+        if (mode === "late") proc.emit("close", 0);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(await done).toBeUndefined();
+        expect(proc.unref).toHaveBeenCalledTimes(mode === "hung" ? 1 : 0);
+        for (const pipe of [proc.stdin, proc.stdout, proc.stderr]) expect(pipe.destroyed).toBe(true);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  } finally {
+    vi.useRealTimers();
   }
 });
 
