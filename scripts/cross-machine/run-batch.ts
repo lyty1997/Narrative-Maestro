@@ -12,7 +12,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { z } from "zod";
 import { guard, inventory, owner, verifierTime, verifyClocks } from "./lab.ts";
 import { certificateDelay, publicCert, trial } from "./live-link.ts";
-import { originFailure } from "./origin-result.ts";
+import { originFailure, watchInstallation } from "./origin-result.ts";
 import { digest } from "../native/package.ts";
 
 const manifest = z.strictObject({
@@ -124,6 +124,7 @@ async function checkCertificate(cert: string, sample: number, verifier: Host) {
   }
 }
 let step = "input";
+const installation = watchInstallation();
 async function main() {
   guard(process.platform === "win32" && process.argv.length === 6);
   const mode = z.enum(["check", "run", "workbench", "collect-old", "offline"]).parse(process.argv[2]);
@@ -148,7 +149,7 @@ async function main() {
     slot.windows.instance === "35d23f71-14f3-4621-a6ff-ec6451273084" &&
       slot.windowsB.instance === slot.windows.instance
   );
-  function desktop(op: string, extra: Record<string, unknown> = {}) {
+  const desktop = installation.bind((op, extra = {}) => {
     const cfg = Buffer.from(
       JSON.stringify({ slot, runner, op, legacy, offline, creative, build, round, ...extra })
     ).toString("base64");
@@ -159,7 +160,7 @@ async function main() {
     );
     guard(lines.pop() === "OK");
     return lines;
-  }
+  });
   const progress = () => {
     const result = desktop("status").map((v) => report.parse(JSON.parse(v)));
     guard(result.length === 2 && result[0]?.name === "nm-lab-a" && result[1]?.name === "nm-lab-b");
@@ -229,11 +230,6 @@ async function main() {
         rows.every((v) => v.stage.startsWith("failed-") || v.stage === (offline ? "offline-done" : "waiting"))
       ) {
         console.error("168", ...rows.map((r) => r.stage));
-        step = "unpaired-cleanup";
-        const cancelled = desktop("cancel-install");
-        guard(cancelled.at(-1) === "UNPAIRED CLEAN");
-        console.log("168 UNPAIRED CLEAN");
-        step = "install";
         throw new Error("installation failed");
       }
       guard(performance.now() < until);
@@ -366,7 +362,7 @@ async function main() {
         if (failed.phase) console.error("164", failed.phase, failed.reason ?? "");
         if (!clean) console.error("168", ...progress().map((r) => r.stage));
       }
-      guard(clean && /\bDISABLED_VERIFIED \d+\b/u.test(out));
+      guard(delivered && clean && /\bDISABLED_VERIFIED \d+\b/u.test(out));
     }
   }
   step = "history";
@@ -413,6 +409,8 @@ async function main() {
 try {
   await main();
 } catch {
+  const cleanup = installation.cancel();
+  if (cleanup) console.log("168", cleanup);
   console.error("E03 STOP", step);
   process.exitCode = 1;
 }

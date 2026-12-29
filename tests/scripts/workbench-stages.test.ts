@@ -17,7 +17,58 @@ import {
 } from "../../scripts/cross-machine/workbench-stages.ts";
 import { checkChapter } from "../../scripts/cross-machine/workbench-evidence.ts";
 import { closeServices, verifyExit } from "../../scripts/cross-machine/workbench-service.ts";
-import { originFailure } from "../../scripts/cross-machine/origin-result.ts";
+import { originFailure, watchInstallation } from "../../scripts/cross-machine/origin-result.ts";
+import { activationDelay } from "../../scripts/cross-machine/lab.ts";
+
+it("双桌面已安装后时钟跳出证书有效期，只核身取消未配对安装一次", () => {
+  for (const time of [-5001, 3600000]) {
+    const lease = watchInstallation();
+    const calls: string[] = [];
+    const desktop = lease.bind((op) => {
+      calls.push(op);
+      return op === "cancel-install" ? ["UNPAIRED CLEAN"] : ["waiting", "waiting"];
+    });
+    desktop("start");
+    expect(desktop("status")).toEqual(["waiting", "waiting"]);
+    expect(() => activationDelay(0, 3600000, time)).toThrow();
+    expect(lease.cancel()).toBe("UNPAIRED CLEAN");
+    expect(lease.cancel()).toBeUndefined();
+    expect(calls).toEqual(["start", "status", "cancel-install"]);
+  }
+});
+
+it("安装回执丢失也要核身取消，桌面拒绝或清理未确认均保留现场", () => {
+  for (const failed of [false, true]) {
+    const lease = watchInstallation();
+    const calls: string[] = [];
+    const desktop = lease.bind((op) => {
+      calls.push(op);
+      if (op === "start" || failed) throw Error("no reply");
+      return ["incomplete"];
+    });
+    expect(lease.cancel()).toBeUndefined();
+    expect(() => desktop("start")).toThrow("no reply");
+    expect(lease.cancel()).toBe("UNPAIRED HOLD");
+    expect(lease.cancel()).toBeUndefined();
+    expect(calls).toEqual(["start", "cancel-install"]);
+  }
+});
+
+it("开始交付或正常回收即使丢失回执也不得再按未配对清理", () => {
+  for (const op of ["deliver", "collect"]) {
+    const lease = watchInstallation();
+    const calls: string[] = [];
+    const desktop = lease.bind((action) => {
+      calls.push(action);
+      if (op === action) throw Error("no reply");
+      return [];
+    });
+    desktop("start");
+    expect(() => desktop(op)).toThrow("no reply");
+    expect(lease.cancel()).toBeUndefined();
+    expect(calls).toEqual(["start", op]);
+  }
+});
 
 it("主动关停只接受 Next 的 143 和 API 的 0，信号中止和强退不能签收", () => {
   for (const api of [false, true]) {
