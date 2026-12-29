@@ -7,7 +7,11 @@ import { createHash } from "node:crypto";
 import type { Page } from "playwright-core";
 import { z } from "zod";
 import { parseSse } from "../../apps/web/src/api/sse.ts";
-import { WriterSseChunkSchema, WRITER_SSE_FRAMING_LIMITS } from "../../packages/shared/src/api/llm-stream.ts";
+import {
+  findWriterTerminalUsageViolation,
+  WriterSseChunkSchema,
+  WRITER_SSE_FRAMING_LIMITS
+} from "../../packages/shared/src/api/llm-stream.ts";
 import { guard } from "./lab.ts";
 import { bounded, startLoading, type ReplayRequest } from "./writer-loading.ts";
 
@@ -204,6 +208,11 @@ export async function verifyReplay(value: unknown, chapter: string) {
       last.sequence === 2 &&
       last.payload.chapter_id === chapter &&
       last.payload.completion_status === "succeeded" &&
+      findWriterTerminalUsageViolation({
+        terminal: last.payload,
+        observedUsage: [],
+        deliveryMode: "terminal_replay"
+      }) === null &&
       first.request_id === last.request_id &&
       first.task_id === last.task_id &&
       first.trace_id === last.trace_id

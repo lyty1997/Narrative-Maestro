@@ -283,7 +283,8 @@ export class WriterAttemptController {
         signal.throwIfAborted();
         reading = false;
         validateIdentity(operation, admission, requestId, chunk);
-        reduction = reduceWriterStream(reduction.state, { type: "chunk", chunk });
+        const previous = reduction.state;
+        reduction = reduceWriterStream(previous, { type: "chunk", chunk });
         requestId ??= chunk.request_id.toLowerCase();
         admission.taskId ??= chunk.task_id.toLowerCase();
         if (reduction.state.terminal === null) {
@@ -292,6 +293,9 @@ export class WriterAttemptController {
           attempt.receiving = false;
           admission.settled = true;
           terminal = { kind: "terminal", operation, taskId: admission.taskId, ...reduction };
+          // 立即撤掉旧预览和停止按钮。结算效果只随最终返回值交付一次。
+          observe({ operation, receiving: false, state: previous, effects: [] });
+          if (!current()) return DETACHED;
           // 继续校验迟到帧。仅在对端迟迟不关闭时取消，卸载和对账窗口到期仍能立即中断。
           draining = setTimeout(() => {
             attempt.controller.abort();

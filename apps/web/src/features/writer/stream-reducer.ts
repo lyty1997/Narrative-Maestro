@@ -216,7 +216,7 @@ function assertErrorFollowup(state: Readonly<WriterStreamState>, chunk: Readonly
 }
 
 function usageId(entry: Readonly<WriterUsageChunk>): string {
-  return entry.payload.usage_event_id;
+  return entry.payload.usage_event_id.toLowerCase();
 }
 
 function assertTerminalUsageMatchesJournal(
@@ -413,7 +413,8 @@ function reduceChunk(state: WriterStreamState, chunk: Readonly<WriterSseChunk>):
         effects: sequenced.effects
       };
     case "usage": {
-      const duplicate = next.usageJournal.some((entry) => usageId(entry) === chunk.payload.usage_event_id);
+      const id = usageId(chunk);
+      const duplicate = next.usageJournal.some((entry) => usageId(entry) === id);
       return {
         state: {
           ...next,

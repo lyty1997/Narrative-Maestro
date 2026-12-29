@@ -121,6 +121,17 @@ it.each([
   ["乱序", stream(done, completed)],
   ["隔次回复", stream(completed, { ...done, request_id: uuid(47) })],
   ["异章回复", stream(completed, { ...done, payload: { ...done.payload, chapter_id: uuid(48) } })],
+  [
+    "用量大小写重复",
+    stream(completed, {
+      ...done,
+      payload: { ...done.payload, usage_event_ids: [uuid(46), uuid(46).toUpperCase()] }
+    })
+  ],
+  [
+    "重复用量",
+    stream(completed, { ...done, payload: { ...done.payload, usage_event_ids: [uuid(46), uuid(46)] } })
+  ],
   ["重复结束", stream(completed, done, done)]
 ])("收到 200 并结束仍拒绝伪查回 %s", async (_, body) => {
   await expect(verifyReplay({ body, base64Encoded: false }, chapter)).rejects.toThrow();

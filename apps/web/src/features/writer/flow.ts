@@ -167,7 +167,12 @@ export class WriterFlow {
     if (this.#owner.signal.aborted) return;
     const { receiving, state } = update;
     if (!receiving || state.lastSequence === 0 || state.streamError) {
-      this.#show("reading", !receiving ? "正在准备写作" : progressMessage(update), {
+      const message = receiving
+        ? progressMessage(update)
+        : state.lastSequence > 0
+          ? "正在核对生成结果"
+          : "正在准备写作";
+      this.#show("reading", message, {
         receiving,
         desynced: state.desynced,
         usage: displayUsage(state)

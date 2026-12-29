@@ -76,8 +76,10 @@ describe("#241 Writer 流的唯一接收者", () => {
     expect(updates.map((u) => [u.receiving, u.state.lastSequence])).toEqual([
       [false, 0],
       [true, 0],
-      [true, 1]
+      [true, 1],
+      [false, 1]
     ]);
+    expect(updates.at(-1)?.effects).toEqual([]);
     expect(result).toMatchObject({
       kind: "terminal",
       operation: op,

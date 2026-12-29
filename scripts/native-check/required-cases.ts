@@ -120,6 +120,17 @@ const cleanup = suite(
 );
 
 const unit = {
+  "web/writer-stream-reducer": suite(
+    19,
+    "reduceWriterStream identity、gap 与 fail-loud 用量编号按 UUID 去重，终态后缀接受大小写变化，原事件保留"
+  ),
+  "web/writer-panel": suite(
+    43,
+    "#244 真实章节路由挂载 Writer 面板 真实接收 success 展示预览、用量和正式版本，永不渲染思考",
+    ...["failed", "cancelled", "safety"].map(
+      (mode) => `#244 真实章节路由挂载 Writer 面板 真实接收 ${mode} 展示预览、用量和正式版本，永不渲染思考`
+    )
+  ),
   "web/writer-attempt": suite(
     25,
     "#241 Writer 流的唯一接收者 同号回放收到 done 后允许延迟的 HTTP 正常结束，不抢先取消读者",
@@ -151,7 +162,9 @@ const unit = {
     "真实双向 TLS 桌面收尾 未确认断开"
   ),
   "scripts/writer-observation": suite(
-    50,
+    52,
+    "收到 200 并结束仍拒绝伪查回 用量大小写重复",
+    "收到 200 并结束仍拒绝伪查回 重复用量",
     "争锁、暂停、重新生成和成功查回须为同章四请求三个操作",
     "计数相同也拒绝错误查回 只有三次",
     "计数相同也拒绝错误查回 换号",

@@ -441,7 +441,18 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
         )
       ).not.toContain("临时预览");
       server.set(mode === "success" ? writerReviewing() : paused);
-      stream.source.enqueue(writerBytes(...frames.slice(3)));
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          stream.source.enqueue(writerBytes(...frames.slice(3)));
+          await vi.advanceTimersByTimeAsync(160);
+        });
+        expect(screen.queryByText("关闭预览")).toBeNull();
+        expect(screen.queryByText("临时预览")).toBeNull();
+        expect(stream.cancelled).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
       stream.source.close();
       await screen.findByText("正式章节内容");
       expect(screen.queryByText("临时预览")).toBeNull();
