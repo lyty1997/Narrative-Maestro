@@ -22,7 +22,6 @@ import {
   type CliReceipt
 } from "@narrative-maestro/shared";
 import { guardWrites } from "../maestro/receipts.ts";
-import { checkScope, type Approved } from "./scope.ts";
 import { meta, readResult, type Action, type Result } from "../maestro/results.ts";
 import { sendFrame, readResponse, type FailureResult } from "../maestro/transport.ts";
 import { closeSsh, connectSsh, type SshConnection } from "./ssh.ts";
@@ -166,49 +165,35 @@ export class CommandDeclined extends Error {}
 
 export function actions(session: Session, pendingUntil: string) {
   const { assistant } = session.registration.entry;
-  let active: Approved | undefined;
-  function accept(status: Approved) {
-    const { binding } = status;
-    if (
-      binding.session_id !== session.session_id ||
-      !("assistant" in binding) ||
-      binding.assistant !== assistant ||
-      binding.mode !== "foreground"
-    )
-      throw new Error("委托不符");
-    if (active) checkScope(active, status);
-    active = status;
-    return status;
-  }
-  return guardWrites(async (command) => {
-    if (
-      (command.op === "submit" || command.op === "director.reply") &&
-      !cliExecutorMatches(assistant, command.op, command.executor)
-    )
-      return { error_code: "request.validation_failed" };
-    if (active?.scope === "project" && "basis_id" in command && command.basis_id !== active.basis_id)
-      return { error_code: "cli.basis_changed" };
-    const result = await runAction(session, command);
-    if ("error_code" in result) {
-      if (result.error_code === "request.validation_failed")
-        throw new CommandDeclined("写作机不接受新版命令");
+  return guardWrites(
+    async (command) => {
+      if (
+        (command.op === "submit" || command.op === "director.reply") &&
+        !cliExecutorMatches(assistant, command.op, command.executor)
+      )
+        return { error_code: "request.validation_failed" };
+      const result = await runAction(session, command);
+      if ("error_code" in result) {
+        if (result.error_code === "request.validation_failed")
+          throw new CommandDeclined("写作机不接受新版命令");
+        return result;
+      }
+      if ("state" in result && result.state === "pending" && result.pending_until !== pendingUntil)
+        throw new Error("申请不符");
+      if ("binding" in result) {
+        const { binding } = result;
+        if (
+          binding.session_id !== session.session_id ||
+          !("assistant" in binding) ||
+          binding.assistant !== assistant ||
+          binding.mode !== "foreground"
+        )
+          throw new Error("委托不符");
+      }
+      if ("operation_id" in result) verifyExecutor(session, result);
       return result;
-    }
-    if ("state" in result && result.state === "pending") {
-      if (active !== undefined || result.pending_until !== pendingUntil) throw new Error("申请不符");
-      return result;
-    }
-    if ("binding" in result) return accept(result);
-    if ("operation_id" in result) verifyExecutor(session, result);
-    // 复用同一前台通道，在 guardWrites 确认原号之前复核响应在途期间的撤权。
-    const latest = await runAction(session, { op: "status" });
-    session.signal.throwIfAborted();
-    if ("error_code" in latest)
-      return latest.error_code === "cli.grant_invalid"
-        ? latest
-        : { error_code: "system.dependency_unavailable" };
-    if (!("binding" in latest)) throw new Error("缺少原授权");
-    checkScope(accept(latest), result);
-    return result;
-  }, assistant);
+    },
+    session.signal,
+    assistant
+  );
 }

@@ -51,21 +51,21 @@ async function main(): Promise<number> {
           ].join("\n")
     );
     const connection = { port, secret, signal: controller.signal };
-    const execute = guardWrites(async (command) => {
-      try {
-        return await sendLegacy(connection, command);
-      } catch (cause) {
-        controller.signal.throwIfAborted();
-        // 旧版回环前台允许在原进程按操作号查回，绝不自动重试。
-        if ("operation_id" in command) return { error_code: "system.dependency_unavailable" };
-        throw cause;
-      }
-    });
+    const execute = guardWrites((command) => sendLegacy(connection, command), controller.signal);
     const result = await terminal({
       print,
       signal: controller.signal,
       jsonl,
-      execute,
+      execute: async (command) => {
+        try {
+          return await execute(command);
+        } catch (cause) {
+          controller.signal.throwIfAborted();
+          // 业务请求和交付复核都可能在提交后断线。保留这次前台的原号，只准显式查回。
+          if ("operation_id" in command) return { error_code: "system.dependency_unavailable" };
+          throw cause;
+        }
+      },
       outstanding: execute.outstanding
     });
     return output.failed ? 1 : result;

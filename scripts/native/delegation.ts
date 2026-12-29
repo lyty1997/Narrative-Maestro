@@ -9,7 +9,7 @@ import { IsoDateSchema, type CliSessionStatus } from "@narrative-maestro/shared"
 import { digest, ownerOf, type Registration } from "./package.ts";
 import { requireCurrent } from "./files.ts";
 import { sharedDevice } from "./shared-device.ts";
-import { identity } from "./scope.ts";
+import { identity } from "../maestro/scope.ts";
 import { transaction, holdCreation, hasCreator, type Index } from "./cache.ts";
 import { vault, type Vault } from "./vault.ts";
 import { removeReminder } from "./reminder-index.ts";

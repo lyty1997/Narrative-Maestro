@@ -11,14 +11,14 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, openSync } from "node:fs";
-import { createServer, get, type IncomingMessage, type Server } from "node:http";
+import { createServer, get, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { Readable } from "node:stream";
 
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DomainError } from "@narrative-maestro/core";
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { createUuidV7, type CliStatus } from "@narrative-maestro/shared";
 import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -221,12 +221,76 @@ async function cli(
   }
 }
 
+// 复核与业务请求分别计数，不能靠额外的成功响应掩盖重投或遗漏的查询。
+function statusCheck(fields: Partial<CliStatus>) {
+  const data: CliStatus = {
+    scope: "project",
+    grant_id: createUuidV7(),
+    project_id: createUuidV7(),
+    basis_id: createUuidV7(),
+    chapter_id: null,
+    title: "虚构",
+    materials: [],
+    allow: [],
+    state: "active",
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 3600000).toISOString(),
+    ...fields
+  };
+  const checked = vi.fn();
+  return {
+    checked,
+    respond(req: IncomingMessage, res: ServerResponse) {
+      if (req.url !== "/api/cli/v1/status" || req.method !== "GET") return false;
+      checked();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data, meta: { request_id: createUuidV7(), trace_id: createUuidV7() } }));
+      return true;
+    }
+  };
+}
+
 describe("#410 本机协作", () => {
+  it("旧回环前台在取材响应与输出之间撤权，拒绝披露内容且不重读", async () => {
+    const reads: string[] = [];
+    const origin = await start(
+      createServer((req, res) => {
+        const path = req.url ?? "";
+        reads.push(path);
+        const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
+        const closed = path === "/api/cli/v1/status";
+        res.writeHead(closed ? 401 : 200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            closed
+              ? { ...meta, error_code: "cli.grant_invalid" }
+              : { meta, data: { question: "只在核验后可见", basis_id: createUuidV7(), materials: [] } }
+          )
+        );
+      })
+    );
+    const result = await cli(origin, '{"op":"context"}\n{"op":"exit"}\n');
+    expect(result.out.includes("只在核验后可见")).toBe(false);
+    expect(result.out).toContain("cli.grant_invalid");
+    expect(reads).toEqual(["/api/cli/v1/context", "/api/cli/v1/status"]);
+  }, 15000);
   it("#514 中文历史仅在明确请求后翻页，来源逐条区分，破损的回指和未授权字段拒显", async () => {
     const requests: string[] = [];
+    const basis_id = createUuidV7(),
+      turn_id = createUuidV7();
+    const selectedQuestion = createUuidV7(),
+      selectedAnswer = createUuidV7();
+    const status = statusCheck({
+      basis_id,
+      history_message_ids: [selectedQuestion, selectedAnswer],
+      director_chat: true,
+      conversation_revision: 42,
+      pending_turn_id: turn_id
+    });
     let fault = "";
     const base = await start(
       createServer((req, res) => {
+        if (status.respond(req, res)) return;
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         requests.push(url.search);
         const older = url.searchParams.get("cursor");
@@ -237,7 +301,7 @@ describe("#410 本机协作", () => {
             i === 0
               ? { source: "platform", executor: null }
               : { source: "external_cli", executor: i === 4 ? "antigravity" : "codex" };
-          const id = createUuidV7();
+          const id = i === 0 ? selectedQuestion : createUuidV7();
           messages.push({
             ...shared,
             sequence: i + 1,
@@ -249,7 +313,7 @@ describe("#410 本机协作", () => {
           messages.push({
             ...shared,
             sequence: i + 2,
-            id: createUuidV7(),
+            id: i === 0 ? selectedAnswer : createUuidV7(),
             role: "director",
             reply_to_message_id: fault === "reply" ? createUuidV7() : id,
             content: "等一等。"
@@ -266,8 +330,8 @@ describe("#410 本机协作", () => {
               conversation_revision: 42,
               messages,
               pending_turn: {
-                turn_id: createUuidV7(),
-                basis_id: createUuidV7(),
+                turn_id,
+                basis_id,
                 client_message_id: createUuidV7(),
                 content: "门闩在哪里？",
                 expected_revision: 42
@@ -287,6 +351,7 @@ describe("#410 本机协作", () => {
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
     expect(requests).toEqual(["", "?cursor=next"]);
+    expect(status.checked).toHaveBeenCalledTimes(2);
     expect(r.out.match(/外部助手 · Codex/gu)).toHaveLength(19);
     expect(r.out.match(/外部助手 · Antigravity/gu)).toHaveLength(1);
     expect(r.out.match(/站内 Director/gu)).toHaveLength(1);
@@ -397,8 +462,10 @@ describe("#410 本机协作", () => {
       updated_at: new Date().toISOString()
     };
     const seen: string[] = [];
+    const status = statusCheck({ project_id: first.project_id });
     const origin = await start(
       createServer((req, res) => {
+        if (status.respond(req, res)) return;
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         seen.push(url.pathname + " " + (url.searchParams.get("q") ?? ""));
         const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
@@ -448,8 +515,14 @@ describe("#410 本机协作", () => {
       created_at: "2025-11-10T00:00:00.000Z"
     };
     const paths: string[] = [];
+    const check = statusCheck({
+      basis_id: receipt.basis_id,
+      project_id: receipt.project_id,
+      allow: ["discussion"]
+    });
     const origin = await start(
       createServer((req, res) => {
+        if (check.respond(req, res)) return;
         paths.push((req.method ?? "") + " " + (req.url ?? ""));
         const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
         const index = paths.length;
@@ -478,6 +551,7 @@ describe("#410 本机协作", () => {
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
     expect(paths).toEqual(Array<string>(5).fill("GET /api/cli/v1/receipts/" + operation_id));
+    expect(check.checked).toHaveBeenCalledTimes(1);
     expect(result.out.match(/还无法确认提交结果/gu)).toHaveLength(3);
     expect(result.out).toContain("暂时查不到这次提交");
     expect(result.out).toContain("讨论建议");
@@ -536,6 +610,68 @@ describe("#410 本机协作", () => {
     }
     expect(calls).toStrictEqual(cases.map(({ send }) => (send ? { ...input, executor: send } : input)));
   }, 30000);
+  it("旧前台写入已成功但状态复核断流，只能用原号查回", async () => {
+    const project_id = createUuidV7(),
+      basis_id = createUuidV7(),
+      operation_id = createUuidV7();
+    const receipt = {
+      project_id,
+      basis_id,
+      operation_id,
+      kind: "discussion",
+      chapter_id: null,
+      contribution_id: createUuidV7(),
+      source: "external_cli",
+      created_at: new Date().toISOString()
+    };
+    const check = statusCheck({ project_id, basis_id, allow: ["discussion"] });
+    let interrupt = true;
+    const calls: string[] = [];
+    const server = await start(
+      createServer((req, res) => {
+        calls.push((req.method ?? "") + " " + (req.url ?? ""));
+        if (req.url === "/api/cli/v1/status" && interrupt) {
+          interrupt = false;
+          res.destroy();
+          return;
+        }
+        if (check.respond(req, res)) return;
+        req.resume();
+        res.writeHead(req.method === "POST" ? 201 : 200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({ meta: { request_id: createUuidV7(), trace_id: createUuidV7() }, data: receipt })
+        );
+      })
+    );
+    const write = { op: "submit", basis_id, operation_id, kind: "discussion", text: "回环对照" };
+    const input = [
+      write,
+      { ...write, operation_id: createUuidV7() },
+      { op: "receipt", operation_id },
+      { op: "exit" }
+    ];
+    const result = await cli(server, input.map((command) => JSON.stringify(command)).join("\n") + "\n");
+    expect(calls).toEqual([
+      "POST /api/cli/v1/contributions",
+      "GET /api/cli/v1/status",
+      "GET /api/cli/v1/receipts/" + operation_id,
+      "GET /api/cli/v1/status"
+    ]);
+    expect(result.code).toBe(0);
+    expect(
+      result.out
+        .trim()
+        .split("\n")
+        .slice(1)
+        .map((line) => JSON.parse(line) as unknown)
+    ).toEqual([
+      { error_code: "system.dependency_unavailable" },
+      { error_code: "request.idempotency_in_progress" },
+      receipt,
+      { ok: true }
+    ]);
+  }, 15000);
+
   it("#414 丢失提交响应时只发一个 POST，查回两次都能定位首条记录", async () => {
     const operation_id = createUuidV7(),
       basis_id = createUuidV7();
@@ -552,8 +688,15 @@ describe("#410 本机协作", () => {
     const reads = "/api/cli/v1/receipts/" + operation_id;
     const calls: string[] = [];
     let submitted = false;
+    const check = statusCheck({
+      basis_id,
+      project_id: receipt.project_id,
+      chapter_id: receipt.chapter_id,
+      allow: ["draft"]
+    });
     const origin = await start(
       createServer((req, res) => {
+        if (check.respond(req, res)) return;
         calls.push((req.method ?? "") + " " + (req.url ?? ""));
         if (req.method === "POST") {
           req.resume().on("end", () => {
@@ -585,6 +728,7 @@ describe("#410 本机协作", () => {
       }
     });
     expect(calls).toEqual(["POST /api/cli/v1/contributions", "GET " + reads, "GET " + reads]);
+    expect(check.checked).toHaveBeenCalledTimes(2);
   }, 30000);
   it("#413 非法编码整段丢弃并恢复，原文行首的字节序标记仍是正文", async () => {
     const input = Readable.from([
@@ -607,6 +751,7 @@ describe("#410 本机协作", () => {
   });
   it("#413 中文终端多行输入保留正文里的命令和换行，取消、断尾不能提交", async () => {
     const basis = createUuidV7(),
+      grant_id = createUuidV7(),
       project = createUuidV7(),
       chapter = createUuidV7();
     const bodies: unknown[] = [];
@@ -621,7 +766,7 @@ describe("#410 本机协作", () => {
               meta,
               data: {
                 scope: "project",
-                grant_id: createUuidV7(),
+                grant_id,
                 basis_id: basis,
                 project_id: project,
                 chapter_id: chapter,
@@ -696,13 +841,22 @@ describe("#410 本机协作", () => {
       question: "请查新线索",
       basis_id: createUuidV7(),
       materials: [
-        { kind: "draft", id: createUuidV7(), revision: 2, text },
-        { kind: "rule", id: createUuidV7(), revision: 1, text: "", perspective: "third_person" }
+        { kind: "draft" as const, id: createUuidV7(), revision: 2, text },
+        { kind: "rule" as const, id: createUuidV7(), revision: 1, text: "", perspective: "third_person" }
       ]
     };
     const paths: (string | undefined)[] = [];
+    const check = statusCheck({
+      basis_id: data.basis_id,
+      materials: data.materials.map(({ kind, id, revision }) => ({
+        kind,
+        id,
+        revision
+      }))
+    });
     const origin = await start(
       createServer((req, res) => {
+        if (check.respond(req, res)) return;
         paths.push(req.url);
         const changed = paths.length === 1;
         res.writeHead(changed ? 409 : 200, { "Content-Type": "application/json" });
@@ -735,6 +889,7 @@ describe("#410 本机协作", () => {
       human.out.includes("\u001b") || human.out.includes("\u202e") || human.out.includes("basis_id")
     ).toBe(false);
     expect(paths).toEqual(Array<string>(3).fill("/api/cli/v1/context"));
+    expect(check.checked).toHaveBeenCalledTimes(2);
   }, 30000);
   it("未知命令路径不进入诊断，缺失套接字元数据也不信任自报 Host", async () => {
     const app = createApp({
@@ -784,10 +939,14 @@ describe("#410 本机协作", () => {
     "首帧成功后读端关闭，交稿成功但回执无法写出时只提交一次并返回 1",
     async () => {
       const operation_id = createUuidV7(),
-        basis_id = createUuidV7();
+        basis_id = createUuidV7(),
+        project_id = createUuidV7(),
+        chapter_id = createUuidV7();
+      const check = statusCheck({ basis_id, project_id, chapter_id, allow: ["draft"] });
       let calls = 0;
       const origin = await start(
         createServer((req, res) => {
+          if (check.respond(req, res)) return;
           req.resume().on("end", () => {
             calls++;
             res.writeHead(201, { "Content-Type": "application/json" });
@@ -797,8 +956,8 @@ describe("#410 本机协作", () => {
                   operation_id,
                   basis_id,
                   contribution_id: createUuidV7(),
-                  project_id: createUuidV7(),
-                  chapter_id: createUuidV7(),
+                  project_id,
+                  chapter_id,
                   created_at: new Date().toISOString(),
                   kind: "draft",
                   source: "external_cli"
@@ -827,6 +986,7 @@ describe("#410 本机协作", () => {
         );
         expect(await closed).toEqual([1, null]);
         expect(calls).toBe(1);
+        expect(check.checked).toHaveBeenCalledTimes(1);
         expect(errors).toBe("");
       } finally {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");

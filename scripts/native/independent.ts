@@ -13,7 +13,7 @@ import type { Action, Result } from "../maestro/results.ts";
 import { targets } from "./targets.ts";
 import { authenticate } from "./auth.ts";
 import { begin, logout, runAction, verifyExecutor, single, type Session } from "./session.ts";
-import { checkScope } from "./scope.ts";
+import { checkScope } from "../maestro/scope.ts";
 import { EntryChanged, requireCurrent } from "./files.ts";
 import { sharedDevice } from "./shared-device.ts";
 import { bookCandidates, clearRetired, Delegation, LostSession, selectBook } from "./delegation.ts";
