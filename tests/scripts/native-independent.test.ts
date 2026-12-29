@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   closeSync,
+  existsSync,
   openSync,
   mkdtempSync,
   mkdirSync,
@@ -46,6 +47,7 @@ import {
   receipt,
   encode,
   installPath,
+  ownerOf,
   type Registration
 } from "../../scripts/native/package.ts";
 import { sampleDevice } from "./device-sample.ts";
@@ -590,6 +592,18 @@ it("创建失败只清理当前尝试，不能清除已有同号凭据", () => {
   }).toThrow(LostSession);
   expect(slots.size).toBe(1);
   expect(original.restore()).toEqual(Buffer.alloc(32, 42));
+});
+
+it("卸载旧版中断的委托不新建创建锁文件", () => {
+  const { root, row, vault } = isolated();
+  const owner = join(root, ".maestro-sessions", "owner");
+  transaction(row, (local) => {
+    local.put(uuid(), { owner: ownerOf(row), created: 0, pending: null, closing: false });
+  });
+  expect(existsSync(owner)).toBe(false);
+  clearRetired(row, true, vault);
+  expect(transaction(row, (local) => local.sessions(), false)).toEqual([]);
+  expect(existsSync(owner)).toBe(false);
 });
 
 it("中断的创建可回收，跳时和并行清理不会擦除仍在创建的委托", async () => {

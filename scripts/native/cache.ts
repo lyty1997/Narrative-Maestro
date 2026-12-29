@@ -103,9 +103,7 @@ export function transaction<T>(
 
 // 另用一个零业务数据的 SQLite 文件承载进程存活锁。创建方可并行持读锁，
 // 崩溃后由系统释放。网络和安全存储等待期间不持有 checks 上的事务。
-function creationLock(registration: Registration, probe: boolean) {
-  const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "owner", true);
-  if (!path) throw new Error("缺少委托目录");
+function creationLock(path: string, probe: boolean) {
   const lock = new DatabaseSync(path, { defensive: true, allowExtension: false });
   try {
     lock.exec("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE");
@@ -120,7 +118,9 @@ function creationLock(registration: Registration, probe: boolean) {
 }
 
 export function holdCreation(registration: Registration): () => void {
-  const lock = creationLock(registration, false);
+  const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "owner", true);
+  if (!path) throw new Error("缺少委托目录");
+  const lock = creationLock(path, false);
   return () => {
     lock.close();
   };
@@ -128,8 +128,11 @@ export function holdCreation(registration: Registration): () => void {
 
 // 持有 checks 写锁时探测。新创建方即使此时拿到读锁，也只能在本次清理提交后登记。
 export function hasCreator(registration: Registration): boolean {
+  // 旧索引可能只有 checks。探测不能为它补建文件或改变卸载前登记的清单。
+  const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "owner", false);
+  if (!path) return false;
   try {
-    creationLock(registration, true).close();
+    creationLock(path, true).close();
     return false;
   } catch (error) {
     if (error instanceof Error && "errcode" in error && error.errcode === 5) return true;

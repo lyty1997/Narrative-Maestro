@@ -7,12 +7,13 @@ import { execFileSync } from "node:child_process";
 import { closeSync, openSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { desktopRoot, trustedPackage } from "./desktop.ts";
 import { guard, inventory, owner } from "./lab.ts";
 import { trial } from "./live-link.ts";
+import { captureSessions } from "./session-cleanup.ts";
+import { hasCreator } from "../native/cache.ts";
 import {
   checkedBytes,
   directory,
@@ -95,17 +96,8 @@ function cleanup() {
     cleanupDirs.push(dir, devices, requests);
     names.push("devices", "requests");
   }
-  const sessions = join(dest, ".maestro-sessions");
-  const index = join(sessions, "checks");
-  if (inspect(sessions)) {
-    const creationLock = join(sessions, "owner");
-    const withOwner = !!inspect(creationLock);
-    contents(sessions, withOwner ? ["checks", "owner"] : ["checks"]);
-    if (withOwner) cleanupFiles.push(owned(creationLock));
-    cleanupFiles.push(owned(index));
-    cleanupDirs.push(sessions);
-    names.push(".maestro-sessions");
-  }
+  const sessions = captureSessions(dest, () => hasCreator(row));
+  if (sessions.present) names.push(".maestro-sessions");
   contents(dest, names);
   step = "uninstall";
   const input = join(out, "uninstall.txt");
@@ -120,16 +112,11 @@ function cleanup() {
   }
   guard(!inspect(version) && !inspect(join(dest, receipt)));
   step = "index";
-  if (inspect(sessions)) {
-    contents(sessions, ["checks"]);
-    const db = new DatabaseSync(index, { readOnly: true, defensive: true, allowExtension: false });
-    try {
-      db.exec("PRAGMA trusted_schema=OFF");
-      guard(db.prepare("SELECT count(*) AS n FROM checks").get()?.["n"] === 0);
-    } finally {
-      db.close();
-    }
-  }
+  contents(
+    dest,
+    names.filter((name) => name !== receipt && name !== "v" + release.version)
+  );
+  sessions.remove();
   step = "residue";
   for (const remove of cleanupFiles) remove();
   for (const dir of cleanupDirs) rmdirSync(directory(dir));

@@ -52,10 +52,10 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/native-check/linux-prerequisites.sh vault --install
 
-      - name: Verify client certificate issuance on Windows
+      - name: Verify client certificates and session cleanup on Windows
         if: runner.os == 'Windows'
         run: |
-          pnpm exec vitest run tests/scripts/cross-machine-tls.test.ts --reporter=default --reporter=json --outputFile.json="$env:RUNNER_TEMP/client.json"
+          pnpm exec vitest run tests/scripts/cross-machine-tls.test.ts tests/scripts/session-cleanup.test.ts --reporter=default --reporter=json --outputFile.json="$env:RUNNER_TEMP/client.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --experimental-strip-types scripts/native-check/check-report.ts windows "$env:RUNNER_TEMP/client.json"
 

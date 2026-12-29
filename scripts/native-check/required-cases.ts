@@ -80,7 +80,22 @@ const integration = {
     "P06 rejects wrong owners, wrong tenants, stale CSRF and a late login"
   )
 };
+const cleanup = suite(
+  10,
+  "拒绝用业务数据库替换空锁，允许卸载器原位清空原索引",
+  "按卸载前清单清退空索引 absent",
+  "按卸载前清单清退空索引 checks",
+  "按卸载前清单清退空索引 both",
+  "陌生文件在卸载前后都阻止清退",
+  "拒绝卸载中新建目录、新建锁或移走旧锁",
+  "拒绝同内容替换且保留全部文件 checks",
+  "拒绝同内容替换且保留全部文件 owner",
+  "拒绝目录替换或多链接文件",
+  "索引未空或仍在创建时保留现场"
+);
+
 const unit = {
+  "scripts/session-cleanup": cleanup,
   ...integration,
   "scripts/required-matrix": suite(
     7,
@@ -112,7 +127,8 @@ const unit = {
     "本机候选只走已登记的零价尝试 先登记后生成，断流留待核，旧库拒绝时不发请求"
   ),
   "scripts/native-independent": suite(
-    51,
+    52,
+    "卸载旧版中断的委托不新建创建锁文件",
     "慢一天时取材交付前再次核实原授权与范围 撤权",
     "慢一天时取材交付前再次核实原授权与范围 断线",
     "慢一天时取材交付前再次核实原授权与范围 截止",
@@ -265,6 +281,9 @@ export const matrices = {
   unit,
   integration,
   db,
-  windows: { "scripts/cross-machine-tls": { ...tls, separate: linuxHandshake } },
+  windows: {
+    "scripts/cross-machine-tls": { ...tls, separate: linuxHandshake },
+    "scripts/session-cleanup": cleanup
+  },
   m06: { "scripts/native-mcp-contract": contract }
 } satisfies Record<string, Record<string, RequiredSuite>>;
