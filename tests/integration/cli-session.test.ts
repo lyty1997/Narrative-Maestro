@@ -248,6 +248,47 @@ it.each(["撤权", "断线", "换书", "只读"] as const)(
   }
 );
 
+it.each(["撤权", "断线"] as const)("有效回执已交付，再次查回时%s不得复用旧回执", async (fault) => {
+  const { send, sent, responses, authorization } = await fixture("antigravity");
+  const active = authorization();
+  const { basis_id, project_id, created_at } = active.data;
+  const operation_id = id();
+  const receipt = {
+    basis_id,
+    project_id,
+    operation_id,
+    created_at,
+    kind: "discussion",
+    chapter_id: null,
+    contribution_id: id(),
+    source: "external_cli",
+    executor: "antigravity"
+  };
+  responses.push(
+    { status: 201, data: receipt },
+    active,
+    { data: receipt },
+    active,
+    { data: receipt },
+    fault === "撤权"
+      ? { status: 401, data: "cli.grant_invalid" }
+      : { status: 503, data: "system.dependency_unavailable" }
+  );
+  const query = { op: "receipt", operation_id } as const;
+  expect(
+    await send({ op: "submit", basis_id, operation_id, kind: "discussion", text: "联验" })
+  ).toStrictEqual(receipt);
+  expect(await send(query)).toStrictEqual(receipt);
+  expect(await send(query)).toStrictEqual({
+    error_code: fault === "撤权" ? "cli.grant_invalid" : "system.dependency_unavailable"
+  });
+  expect(sent.map((item) => item.op)).toEqual(["submit", "status", "receipt", "status", "receipt", "status"]);
+  expect(sent.filter((item) => item.op === "receipt").map((item) => item.payload)).toEqual([
+    { operation_id },
+    { operation_id }
+  ]);
+});
+
 it("写入已发出但回执损坏，原号在调用抛错后仍然有效", async () => {
   const { responses, send, sent } = await fixture();
   const input = {

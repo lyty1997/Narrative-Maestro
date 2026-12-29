@@ -167,8 +167,8 @@ export function refusedChannels(seat: Seat, target: SshTarget): void {
 class SessionCheckFailed extends Error {}
 type Trial =
   | { mode: "revoke" }
-  | { mode: "disconnect"; during: () => Promise<void> }
-  | { mode: "remove"; wait: (event: "KEYGONE" | "REMOVED") => Promise<void> };
+  | { mode: "disconnect"; during: (received: () => Promise<void>) => Promise<void> }
+  | { mode: "remove"; wait: (event: "KEYGONE" | "REMOVED") => Promise<void>; received: () => Promise<void> };
 export async function session(seat: Seat, trial: Trial): Promise<void> {
   const disconnect = trial.mode === "disconnect",
     removing = trial.mode === "remove";
@@ -233,7 +233,12 @@ export async function session(seat: Seat, trial: Trial): Promise<void> {
     );
     if (trial.mode === "disconnect") {
       step = "移除另一台";
-      await trial.during();
+      // 另一前台必须先收到经状态复核的真实回执。用幸存设备的独立读取向来宾确认，
+      // 不让正式移除与回执之后的状态请求抢跑。
+      await trial.during(async () => {
+        const live = CliContextSchema.parse(await read({ op: "context" }));
+        check(live.basis_id === context.basis_id && live.question === question, "回执送达后确认移除");
+      });
       step = "另一设备仍能读它原来的书";
       const after = CliContextSchema.parse(await read({ op: "context" }));
       check(
@@ -256,7 +261,14 @@ export async function session(seat: Seat, trial: Trial): Promise<void> {
     });
     if (trial.mode === "remove") {
       step = "仅删公钥仍可写入";
-      check(CliContributionReceiptSchema.parse(response).operation_id === retainedOperation, step);
+      const record = CliContributionReceiptSchema.parse(response);
+      check(
+        record.operation_id === retainedOperation &&
+          record.basis_id === active.basis_id &&
+          record.executor === "antigravity",
+        step
+      );
+      await trial.received();
       await trial.wait("REMOVED");
       step = "设备移除后空闲连接仍未断开";
       check(failure.parse(await read()).error_code === "system.dependency_unavailable", step);
@@ -274,8 +286,9 @@ export async function session(seat: Seat, trial: Trial): Promise<void> {
       check(record.operation_id === operation_id && record.executor === "antigravity", step);
       const again = CliContributionReceiptSchema.parse(await read({ op: "receipt", operation_id }));
       check(JSON.stringify(again) === JSON.stringify(record), step);
-      step = "撤权";
-      check(failure.parse(await read({ op: "context" })).error_code === "cli.grant_invalid", step);
+      step = "再次查回时撤权，交付前不得泄露回执";
+      const denied = failure.parse(await read({ op: "receipt", operation_id }));
+      check(denied.error_code === "cli.grant_invalid", step);
     }
     step = "结束";
     check((await output.next()).done && (await exit) === 1, step);

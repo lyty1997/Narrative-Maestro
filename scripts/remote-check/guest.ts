@@ -17,6 +17,7 @@ import {
   SshRegistrySchema
 } from "@narrative-maestro/shared";
 import { openCliTransport, type CliTransport } from "../../apps/api/src/cli/transport.ts";
+import { DomainError } from "../../packages/core/src/errors.ts";
 import {
   openCliFixture,
   revokeSingle,
@@ -147,6 +148,9 @@ async function exercise(): Promise<void> {
     const operations: string[] = [];
     let grant: Awaited<ReturnType<typeof confirm>> | undefined;
     let ended = 0;
+    let lookups = 0;
+    let retainedWritten = false;
+    let removalRequested = false;
     const service = f.cliService;
     // 仅验收用作者。看到服务确认的待配对状态后，从本机预览并通过已登录的网页接口授权。
     bridge = await openCliTransport({
@@ -209,6 +213,21 @@ async function exercise(): Promise<void> {
         console.log("NM-ENDED");
         return result;
       },
+      async context(source, signal) {
+        const result = await service.context(source, signal);
+        // 已写入与前台已交付是两个不同事件。幸存连接只在另一台收到回执后才发出此读。
+        if (
+          retainedWritten &&
+          !removalRequested &&
+          typeof source !== "string" &&
+          source.channel?.deviceId === d.deviceId
+        ) {
+          check(result.question === question, "幸存连接的原授权");
+          removalRequested = true;
+          console.log("NM-STILLIVE");
+        }
+        return result;
+      },
       async receipt(source, id) {
         const result = await service.receipt(source, id);
         check(grant && operations.length === 1 && operations[0] === id, "原号");
@@ -218,7 +237,16 @@ async function exercise(): Promise<void> {
           z.coerce.date().parse(row?.["expires_at"]).getTime() === Date.parse(grant.expires_at),
           "调用不续期"
         );
+        // 第一次让真实回执完整送达。第二次服务端已读到原件，在交付复核前撤权。
+        lookups++;
+        if (lookups === 1) return result;
+        check(lookups === 2, "同号查回次数");
         await revokeSingle(f, a, grant.grant_id);
+        const denied = await service.context(source).then(
+          () => false,
+          (error: unknown) => error instanceof DomainError && error.code === "cli.grant_invalid"
+        );
+        check(denied, "撤权后原身份不可取材");
         grant = undefined;
         console.log("NM-REVOKED");
         return result;
@@ -231,7 +259,8 @@ async function exercise(): Promise<void> {
             "仅删公钥的旧连接"
           );
           await readBack(f, b, retainedOperation, suggestion, secondQuestion);
-          console.log("NM-STILLIVE");
+          check(!retainedWritten, "仅删公钥后只交一次");
+          retainedWritten = true;
           return result;
         }
         operations.push(args[1]);
@@ -263,6 +292,7 @@ async function exercise(): Promise<void> {
       "重复或换号交稿"
     );
     await readBack(f, a, lostOperation, unknown);
+    check(lookups === 2 && removalRequested, "原号查回、撤权和移除确认");
     check(retained && removedId && grant, "双机分别授权");
     await readBack(f, b, retainedOperation, suggestion, secondQuestion);
     const [removed] =

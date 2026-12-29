@@ -54,8 +54,8 @@ export async function remote(lab: Lab, distribution: string, writer?: string): P
     console.log("配对、授权取材、交回、查回与撤权通过");
     await session(seat, {
       mode: "disconnect",
-      during: async () => {
-        await session(enrolled, { mode: "remove", wait });
+      during: async (received) => {
+        await session(enrolled, { mode: "remove", wait, received });
         console.log("仅删公钥后原连接仍能交稿，正式移除后空闲前台已退出，重新连接失败");
       }
     });
