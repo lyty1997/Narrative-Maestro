@@ -74,7 +74,7 @@ export async function independentTrials(
   };
   let boundary: { time: number; checks: number; renewed: boolean } | undefined;
   let hold: ((reply: () => void) => void) | undefined;
-  const respond: Probe = (frame, reply, disconnect) => {
+  const respond: Probe = (frame, reply, disconnect, deny) => {
     const { op, payload, session_id } = frame;
     if (op === "pair.begin") {
       const data = CliBeginPayloadSchema.parse(payload);
@@ -105,6 +105,10 @@ export async function independentTrials(
       if (boundary) {
         boundary.checks++;
         if (boundary.checks === 1) boundary.time = Date.now() + 1250;
+        else if (!boundary.renewed && Date.now() >= boundary.time) {
+          deny();
+          return;
+        }
       }
       reply(200, {
         ...allowed,

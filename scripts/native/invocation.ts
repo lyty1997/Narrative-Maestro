@@ -49,6 +49,10 @@ const actions = new Map([
   ["receipt", "receipt"]
 ]);
 
+interface ByBook {
+  book: string;
+  command: Action | z.infer<typeof end>;
+}
 export function parseAction(
   raw: string,
   op: string,
@@ -56,27 +60,28 @@ export function parseAction(
   assistant: CliAssistant,
   shared = false,
   select?: (scope: string) => string
-): Invocation {
+): Invocation | ByBook {
   const row = commandObject(raw);
   if (row?.["op"] !== op) throw new InvalidInput();
   if (op === "pair.begin") return begin.parse(row);
   if (op === "remote.list") return list.parse(row);
   const { session_id, scope, ...fields } = row;
-  let selected = session_id;
+  let book: string | undefined;
   if (scope !== undefined) {
-    if (!shared || !select || session_id !== undefined || (scope !== "catalog" && scope !== "project"))
+    if (!shared || session_id !== undefined || (scope !== "catalog" && scope !== "project"))
       throw new InvalidInput();
     if (scope === "project") {
-      selected = select(z.uuid().toLowerCase().parse(fields["project_id"]));
+      book = z.uuid().toLowerCase().parse(fields["project_id"]);
       delete fields["project_id"];
-    } else selected = select("catalog");
+    } else book = "catalog";
   }
   const command =
     op === "auth.logout"
       ? end.parse(fields)
       : (shared ? CliSharedCommandSchema : CliCommandSchema).parse(fields);
   if (command.op === "exit" || (command.op === "submit" && command.kind !== kind)) throw new InvalidInput();
-  if (shared) return { session_id: reference.parse(selected), command };
+  if (book) return select ? { session_id: reference.parse(select(book)), command } : { book, command };
+  if (shared) return { session_id: reference.parse(session_id), command };
   const checked =
     command.op === "submit" && command.executor === undefined ? { ...command, executor: assistant } : command;
   if (
@@ -94,7 +99,7 @@ export async function invocation(
   input: Readable,
   tty: boolean,
   shared = false,
-  select?: (scope: string) => string
+  select?: (scope: string) => Promise<string>
 ): Promise<Invocation> {
   if (args.some((word) => !/^[a-z_]+$/u.test(word))) throw new InvalidInput();
   const kind = args[0] === "submit" && args.length === 2 ? CliKindSchema.safeParse(args[1]).data : undefined;
@@ -119,9 +124,13 @@ export async function invocation(
       ...(op === "auth.logout" && { operation_id: createUuidV7() })
     });
   }
+  let parsed: Invocation | ByBook;
   try {
-    return parseAction(line, op, kind, assistant, shared, select);
+    parsed = parseAction(line, op, kind, assistant, shared);
   } catch {
     throw new InvalidInput();
   }
+  if (!("book" in parsed)) return parsed;
+  if (!select) throw new InvalidInput();
+  return { session_id: reference.parse(await select(parsed.book)), command: parsed.command };
 }

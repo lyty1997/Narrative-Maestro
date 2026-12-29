@@ -8,16 +8,16 @@ import { Readable, type Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { z } from "zod";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { CLI_REQUEST_MS, CliSharedCommandSchema } from "@narrative-maestro/shared";
+import { CLI_REQUEST_MS, CliSharedCommandSchema, CliSessionStatusSchema } from "@narrative-maestro/shared";
 import { uniqueObject } from "../../packages/core/src/services/cli-device.ts";
 import { lines, MAX_LINE_BYTES } from "../maestro/input.ts";
 import { print } from "../maestro/display.ts";
 import { writingServer, type Execute, type Tool } from "./mcp-tools.ts";
 import type { Registration } from "./package.ts";
 import { sharedDevice } from "./shared-device.ts";
-import { login, resume } from "./independent.ts";
-import { Delegation, LostSession, selectBook, sharedBookSessions } from "./delegation.ts";
-import { bookPage } from "./book-page.ts";
+import { login, resume, resolveBook } from "./independent.ts";
+import { clearRetired, Delegation, LostSession } from "./delegation.ts";
+import { bookPage, verifiedBooks } from "./book-page.ts";
 import { pendingPage } from "./journal.ts";
 import { requireCurrent } from "./files.ts";
 
@@ -41,45 +41,42 @@ export function dispatch(registration: Registration): Execute {
     if (!sharedDevice(registration)) return denied;
     const { project_id, scope, session_id, ...fields } = args;
     try {
+      clearRetired(registration);
       if (tool === "request_access")
         return await login(registration, signal, z.string().parse(project_id ?? scope));
       if (tool === "status") {
         const id =
           typeof session_id === "string"
             ? session_id
-            : selectBook(registration, z.string().parse(project_id ?? scope));
-        const status = await resume(registration, { session_id: id, command: { op: "status" } }, signal);
-        if ("error_code" in status) return status;
+            : await resolveBook(registration, z.string().parse(project_id ?? scope), signal);
+        const response = await resume(registration, { session_id: id, command: { op: "status" } }, signal);
+        if ("error_code" in response) return response;
+        const status = CliSessionStatusSchema.parse(response);
         return {
           status,
-          ...pendingPage(new Delegation(registration, id), z.uuidv7().optional().parse(fields["cursor"]))
+          ...pendingPage(
+            new Delegation(registration, id),
+            z.uuidv7().optional().parse(fields["cursor"]),
+            status
+          )
         };
       }
       if (tool === "project_show" || tool === "project_search" || tool === "project_list") {
-        const sessions =
-          tool === "project_show"
-            ? [selectBook(registration, z.uuid().parse(project_id))]
-            : sharedBookSessions(registration);
-        const visible = [];
-        for (const id of sessions) {
-          signal.throwIfAborted();
-          const status = await resume(registration, { session_id: id, command: { op: "status" } }, signal);
-          if ("error_code" in status) {
-            if (status.error_code === "cli.grant_invalid") continue;
-            return status;
-          }
-          if (!("scope" in status) || status.scope !== "project" || !("binding" in status)) return denied;
-          visible.push({
-            project_id: status.project_id,
-            title: status.title,
-            grant_id: status.grant_id,
-            session: id
-          });
-        }
-        requireCurrent(registration);
+        const books = await verifiedBooks(
+          registration,
+          signal,
+          tool === "project_show" ? z.uuid().parse(project_id) : undefined
+        );
+        if ("error_code" in books) return books;
+        const visible = books.map(({ project_id, title, grant_id, binding }) => ({
+          project_id,
+          title,
+          grant_id,
+          session: binding.session_id
+        }));
         return bookPage(visible, args);
       }
-      const id = selectBook(registration, z.uuid().parse(project_id));
+      const id = await resolveBook(registration, z.uuid().parse(project_id), signal);
       const command = CliSharedCommandSchema.parse({
         ...fields,
         op: ops[tool]

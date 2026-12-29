@@ -16,7 +16,7 @@ import { begin, logout, runAction, verifyExecutor, single, type Session } from "
 import { checkScope } from "./scope.ts";
 import { EntryChanged, requireCurrent } from "./files.ts";
 import { sharedDevice } from "./shared-device.ts";
-import { clearRetired, Delegation, LostSession, selectBook } from "./delegation.ts";
+import { bookCandidates, clearRetired, Delegation, LostSession, selectBook } from "./delegation.ts";
 import { reserve, confirm, refused } from "./journal.ts";
 import { VaultUnavailable } from "./vault.ts";
 import { invocation, InvalidInput, type Invocation } from "./invocation.ts";
@@ -30,9 +30,11 @@ const localOnly = "本机已退出，写作机是否收回尚未确认。" + ver
 export async function login(registration: Registration, signal: AbortSignal, requested?: string) {
   const ref = new Delegation(registration, createUuidV7());
   const secret = randomBytes(32);
+  let prepared = false;
   let ready = false;
   try {
     ref.prepare(secret, requested);
+    prepared = true;
     const pair = await single(
       { registration, shared: ref.shared, signal, secret, session_id: ref.id },
       (channel) => begin(channel, "independent")
@@ -43,58 +45,100 @@ export async function login(registration: Registration, signal: AbortSignal, req
     return pair;
   } finally {
     secret.fill(0);
-    if (!ready) ref.forget();
+    if (prepared && !ready) ref.forget();
   }
 }
 
 async function checkedStatus(ref: Delegation, session: Session) {
+  const observed = ref.current((_local, row) => row);
   const status = await single(session, (channel) => runAction(channel, { op: "status" }));
-  if ("error_code" in status) return status;
+  session.signal.throwIfAborted();
+  if ("error_code" in status) {
+    if (status.error_code === "cli.grant_invalid") ref.retire(observed);
+    return status;
+  }
   if (!("binding" in status || ("state" in status && status.state === "pending"))) throw new LostSession();
   ref.check(status);
   return status;
 }
 
+// 只有本机索引存在多份候选时才逐一向原写作机复核。不能跨事务持锁等待网络，
+// 末尾重读索引并要求唯一命中本次实际验证的候选，禁止把调用切换到并发加入的委托。
+export async function resolveBook(
+  registration: Registration,
+  scope: string,
+  signal: AbortSignal
+): Promise<string> {
+  const ids = bookCandidates(registration, scope);
+  if (ids.length === 1 && ids[0]) return ids[0];
+  let active: string | undefined;
+  for (const id of ids) {
+    signal.throwIfAborted();
+    const ref = new Delegation(registration, id);
+    const secret = ref.restore();
+    try {
+      const status = await checkedStatus(ref, { registration, signal, shared: true, session_id: id, secret });
+      if ("error_code" in status) {
+        if (status.error_code !== "cli.grant_invalid") throw Error("无法核实原授权");
+        continue;
+      }
+      if (!("binding" in status) || active) throw new LostSession();
+      active = id;
+    } finally {
+      secret.fill(0);
+    }
+  }
+  if (!active || selectBook(registration, scope) !== active) throw new LostSession();
+  return active;
+}
+
 export async function business(ref: Delegation, session: Session, action: Action): Promise<Result> {
   let status = await checkedStatus(ref, session);
   if ("error_code" in status) return status;
-  if ("binding" in status) {
-    session.signal.throwIfAborted();
-    const late = Date.parse(status.expires_at) <= Date.now();
-    if (late || action.op === "status") ref.current(() => undefined);
-    if (late) {
-      status = await checkedStatus(ref, session);
-      if ("error_code" in status) return status;
-    }
-  }
-  if (action.op === "status") return status;
   if (!("binding" in status)) {
+    if (action.op === "status") return ref.withStatus(status, () => status);
     console.error("委托仍等待网页确认，请先核对授权。");
     return { error_code: "cli.scope_denied" };
+  }
+  const scope = status.scope === "project" ? status.project_id : "catalog";
+  if (ref.shared && (await resolveBook(ref.registration, scope, session.signal)) !== ref.id)
+    throw new LostSession();
+  if (action.op === "status") {
+    ref.withStatus(status, () => undefined);
+    // 本机墙钟仅能触发额外查询，不能用来认定授权有效或失效。
+    if (Date.parse(status.expires_at) <= Date.now()) {
+      status = await checkedStatus(ref, session);
+      if ("error_code" in status) return status;
+      if (!("binding" in status)) throw new LostSession();
+      ref.withStatus(status, () => undefined);
+    }
+    return status;
   }
   if (status.scope === "catalog" && !["project.list", "project.search", "project.show"].includes(action.op))
     return { error_code: "cli.scope_denied" };
   if (status.scope === "project" && "basis_id" in action && status.basis_id !== action.basis_id)
     return { error_code: "cli.basis_changed" };
+  const observed = ref.selected((_local, row) => row);
   const command = reserve(ref, action);
   if ("error_code" in command) return command;
   const result = await single(session, (channel) => runAction(channel, command));
+  session.signal.throwIfAborted();
   if ("error_code" in result) {
     refused(ref, command, result);
+    if (result.error_code === "cli.grant_invalid") ref.retire(observed);
     return result;
   }
   checkScope(status, result);
+  // 数据和回执在途时授权可能失效，即使本机时钟尚早也必须在线核对。
+  // 最后一次复核中断时，保持原号待查，绝不能提前结清或重发。
+  const latest = await checkedStatus(ref, session);
+  if ("error_code" in latest) return latest;
+  if (!("binding" in latest)) throw new LostSession();
+  checkScope(latest, result);
   if ("operation_id" in result) {
     if (!ref.shared) verifyExecutor(session, result);
     confirm(ref, result);
-  } else ref.current(() => undefined);
-  // 回执或正文在途期间可能越过最后确认的截止点。不重读原件、不重发写入。
-  // 仅当写作机确认本人已延续同一份委托和范围，才交付已有结果。
-  if (Date.parse(status.expires_at) <= Date.now()) {
-    const latest = await checkedStatus(ref, session);
-    if ("error_code" in latest) return latest;
-    if (!("binding" in latest)) throw new LostSession();
-  }
+  } else ref.selected(() => undefined);
   return result;
 }
 
@@ -132,11 +176,9 @@ export async function resume(
       { registration, shared: ref.shared, session_id, secret, signal },
       command
     );
-    if ("error_code" in result && result.error_code === "cli.grant_invalid") throw new LostSession();
     return result;
   } catch (e) {
     if (e instanceof LostSession || e instanceof EntryChanged) {
-      ref.forget();
       console.error("原委托已失效或已更换入口。" + verify);
       return denied;
     }
@@ -191,7 +233,7 @@ export async function independent(
       process.stdin,
       process.stdin.isTTY,
       shared,
-      (scope) => selectBook(registration, scope)
+      (scope) => resolveBook(registration, scope, signal)
     );
     clearTimeout(timeout);
     signal.throwIfAborted();
@@ -233,6 +275,7 @@ export async function independent(
     return await done(result, label, failed ? 1 : 0);
   } catch (e) {
     if (signal.aborted) return 1;
+    if (e instanceof LostSession) return await done(denied, "无法唯一核对原授权。", 1);
     if (e instanceof InvalidInput)
       return await done(
         { error_code: e.large ? "request.body_too_large" : "request.validation_failed" },

@@ -12,10 +12,10 @@ import { CLI_REQUEST_MS } from "@narrative-maestro/shared";
 import { discover } from "../../packages/core/src/pairing/discovery.ts";
 import { endpoint } from "../../packages/core/src/pairing/endpoint.ts";
 import { authenticate, hasPendingAnswer } from "./auth.ts";
-import { sharedBookSessions } from "./delegation.ts";
+import { clearRetired } from "./delegation.ts";
 import { desktop, DisplayError } from "./desktop.ts";
 import { installed, requireCurrent } from "./files.ts";
-import { resume } from "./independent.ts";
+import { verifiedBooks } from "./book-page.ts";
 import type { Registration } from "./package.ts";
 import { sharedDevice } from "./shared-device.ts";
 import { openWorkbench } from "./web-gateway.ts";
@@ -90,15 +90,10 @@ async function launch(row: Registration, signal: AbortSignal) {
 
 async function books(row: Registration, signal: AbortSignal) {
   const list: string[] = [];
-  for (const id of sharedBookSessions(row)) {
-    signal.throwIfAborted();
-    const status = await resume(row, { session_id: id, command: { op: "status" } }, signal);
-    if ("error_code" in status) {
-      if (status.error_code === "cli.grant_invalid") continue;
-      throw Error();
-    }
-    if (!("scope" in status) || status.scope !== "project" || !("binding" in status)) throw Error();
-    if (Date.parse(status.expires_at) <= Date.now()) continue;
+  clearRetired(row);
+  const approved = await verifiedBooks(row, signal);
+  if ("error_code" in approved) throw Error();
+  for (const status of approved) {
     const labels = { discussion: "讨论", draft: "整章候选稿", review_note: "审阅意见" };
     const rights = [...(status.director_chat ? ["主会话"] : []), ...status.allow.map((k) => labels[k])];
     list.push(
@@ -107,7 +102,6 @@ async function books(row: Registration, signal: AbortSignal) {
       status.expires_at
     );
   }
-  requireCurrent(row);
   return list;
 }
 export async function manageDesktop(initial: Registration) {

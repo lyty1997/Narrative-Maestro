@@ -164,7 +164,8 @@ internal sealed class Desktop : Form {
     readonly EventWaitHandle focus;
     bool busy, locked, quitting, pairing, suspend, opened;
     bool sessionLocked, disconnected, asleep;
-    DateTime refreshAt = DateTime.MaxValue;
+    readonly Stopwatch refreshClock = Stopwatch.StartNew();
+    TimeSpan refreshAfter = TimeSpan.MaxValue;
     TextBox path;
     CheckBox[] skills;
     string registeredHosts;
@@ -233,7 +234,7 @@ internal sealed class Desktop : Form {
             clock.Interval=500;
             clock.Tick+=async(s,e)=>{
                 if(focus.WaitOne(0)) Reveal();
-                if(!busy && !locked && !pairing && DateTime.UtcNow>=refreshAt) await RefreshStatus();
+                if(!busy && !locked && !pairing && refreshClock.Elapsed>=refreshAfter) await RefreshStatus();
             };
             clock.Start();
         }
@@ -373,7 +374,8 @@ internal sealed class Desktop : Form {
     async Task RefreshStatus() {
         if(locked || busy)return;
         pairing=false;
-        refreshAt=DateTime.MaxValue;
+        refreshClock.Restart();
+        refreshAfter=TimeSpan.FromMinutes(1);
         Title("正在核实连接","仅检查设备和作品授权状态，不读取正文。");
         Note("");
         var r=await Ask("refresh");
@@ -395,11 +397,11 @@ internal sealed class Desktop : Form {
             for(int i=3;i+2<r.Length;i+=3){
                 DateTimeOffset end=DateTimeOffset.Parse(r[i+2]);
                 TimeSpan left=end-DateTimeOffset.Now;
-                if(left.TotalSeconds<=0)continue;
+                string estimate=left.TotalSeconds>0?"本机估算剩余 "+Math.Ceiling(left.TotalMinutes)+" 分钟":"写作机确认有效";
                 Line(list,r[i]+"   ·   "+r[i+1],0,y,499,30,10,true);
-                Line(list,"剩余约 "+Math.Ceiling(left.TotalMinutes)+" 分钟    ·    "+end.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz")+" 截止",0,y+30,499,30,9,false);
+                Line(list,estimate+"    ·    "+end.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz")+" 截止",0,y+30,499,30,9,false);
                 y+=68;
-                if(end.UtcDateTime<refreshAt)refreshAt=end.UtcDateTime;
+                if(left.TotalSeconds>0 && left<refreshAfter)refreshAfter=left;
             }
         }
         Action("退出管理",24,320,103,false,(s,e)=>Quit());
@@ -410,7 +412,6 @@ internal sealed class Desktop : Form {
         });
         Action("打开工作台",391,320,173,true,async(s,e)=>await OpenWeb()).Enabled=online;
         if(r!=null)Note(registered?"关闭后可从通知区域或双击程序重开。退出管理会断开工作台，MCP 和授权仍有效。":"托盘不可用，请保留窗口。退出管理不会撤销授权。");
-        if(refreshAt>DateTime.UtcNow.AddMinutes(1))refreshAt=DateTime.UtcNow.AddMinutes(1);
     }
     async Task Pair() {
         pairing=true;

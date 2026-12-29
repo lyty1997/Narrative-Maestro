@@ -98,7 +98,10 @@ function cleanup() {
   const sessions = join(dest, ".maestro-sessions");
   const index = join(sessions, "checks");
   if (inspect(sessions)) {
-    contents(sessions, ["checks"]);
+    const creationLock = join(sessions, "owner");
+    const withOwner = !!inspect(creationLock);
+    contents(sessions, withOwner ? ["checks", "owner"] : ["checks"]);
+    if (withOwner) cleanupFiles.push(owned(creationLock));
     cleanupFiles.push(owned(index));
     cleanupDirs.push(sessions);
     names.push(".maestro-sessions");

@@ -4,6 +4,34 @@
  * 文件摘要：仅汇总本次已在线核实的单书标题，翻页重新绑定查询与委托集合。
  */
 import { createHash } from "node:crypto";
+import { CliSessionStatusSchema, type CliSessionStatus } from "@narrative-maestro/shared";
+import { LostSession, checkBooks, sharedBookSessions } from "./delegation.ts";
+import { resume, resolveBook } from "./independent.ts";
+import type { Registration } from "./package.ts";
+
+type Project = Extract<CliSessionStatus, { scope: "project" }>;
+
+// MCP 与管理窗口使用同一在线筛选。未能核实某本书时不能从缓存拼出书目；
+// 收集后再次核对本机选择，拦住读取下一本书时并发退出、切机或更换授权。
+export async function verifiedBooks(row: Registration, signal: AbortSignal, project?: string) {
+  const sessions = project ? [await resolveBook(row, project, signal)] : sharedBookSessions(row);
+  const books: Project[] = [];
+  for (const id of sessions) {
+    signal.throwIfAborted();
+    const response = await resume(row, { session_id: id, command: { op: "status" } }, signal);
+    if ("error_code" in response) {
+      if (response.error_code === "cli.grant_invalid") continue;
+      return response;
+    }
+    const status = CliSessionStatusSchema.parse(response);
+    if (!("binding" in status) || status.scope !== "project" || status.binding.session_id !== id)
+      throw new LostSession();
+    books.push(status);
+  }
+  signal.throwIfAborted();
+  checkBooks(row, books, project);
+  return books;
+}
 
 interface Book {
   project_id: string;

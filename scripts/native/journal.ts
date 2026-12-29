@@ -5,7 +5,13 @@
  */
 
 import { z } from "zod";
-import { CliKindSchema, CliExecutorSchema, UuidSchema, type CliReceipt } from "@narrative-maestro/shared";
+import {
+  CliKindSchema,
+  CliExecutorSchema,
+  UuidSchema,
+  type CliReceipt,
+  type CliSessionStatus
+} from "@narrative-maestro/shared";
 import type { Action } from "../maestro/results.ts";
 import type { FailureResult } from "../maestro/transport.ts";
 import { expectedReceipt, checkReceipt, uncertainWrite } from "../maestro/receipts.ts";
@@ -75,8 +81,8 @@ function settle(local: Index, owner: string, operation: string) {
   local.remove(pending);
 }
 
-export function pendingPage(ref: Delegation, after?: string) {
-  return ref.current((local, row) => {
+export function pendingPage(ref: Delegation, after?: string, status?: CliSessionStatus) {
+  const page = (local: Index, row: Saved) => {
     migrate(local, ref.id, row);
     const ids = local.pending(digest(ref.id), after ? z.uuidv7().parse(after) : "");
     for (const id of ids) {
@@ -84,7 +90,8 @@ export function pendingPage(ref: Delegation, after?: string) {
       if (!prior || prior.received) throw new Error("待查回执不一致");
     }
     return { pending_operations: ids.slice(0, 50), next_cursor: ids.length > 50 ? ids[49] : null };
-  });
+  };
+  return status ? ref.withStatus(status, page) : ref.current(page);
 }
 
 function original(local: Index, id: string, operation: string) {
@@ -93,7 +100,7 @@ function original(local: Index, id: string, operation: string) {
 }
 
 export function reserve(ref: Delegation, action: Action): Action | FailureResult {
-  return ref.current((local, row) => {
+  return ref.selected((local, row) => {
     migrate(local, ref.id, row);
     if (action.op === "receipt") return original(local, ref.id, action.operation_id) ? action : missing;
     if (action.op !== "submit" && action.op !== "director.chat" && action.op !== "director.reply")
@@ -121,7 +128,7 @@ export function reserve(ref: Delegation, action: Action): Action | FailureResult
 }
 
 export function confirm(ref: Delegation, result: CliReceipt): void {
-  ref.current((local, row) => {
+  ref.selected((local, row) => {
     const prior = original(local, ref.id, result.operation_id);
     if (!prior) throw new Error("缺少原委托的提交记录");
     checkReceipt(prior.expected, result);

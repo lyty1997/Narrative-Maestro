@@ -25,9 +25,11 @@ import { CliHistorySchema, createUuidV7 as uuid } from "@narrative-maestro/share
 import { invocation, InvalidInput, parseAction } from "../../scripts/native/invocation.ts";
 import { Delegation, clearRetired, LostSession, selectBook } from "../../scripts/native/delegation.ts";
 import { dispatch } from "../../scripts/native/mcp.ts";
+import { verifiedBooks } from "../../scripts/native/book-page.ts";
+import { transaction } from "../../scripts/native/cache.ts";
 import { reserve, refused, confirm, pendingPage } from "../../scripts/native/journal.ts";
 import { vaultEnvironment, vaultStage, verifiedStore } from "../../scripts/native/windows-vault.ts";
-import { VaultUnavailable, type Vault } from "../../scripts/native/vault.ts";
+import { vault as installedVault, VaultUnavailable, type Vault } from "../../scripts/native/vault.ts";
 import { EntryChanged } from "../../scripts/native/files.ts";
 import { targets } from "../../scripts/native/targets.ts";
 import { business } from "../../scripts/native/independent.ts";
@@ -115,6 +117,7 @@ os.execv(sys.argv[1], sys.argv[1:])
   );
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -385,9 +388,9 @@ it("单次帧保留原文，规范化公开编号，拒绝多帧、覆盖字段�
   });
 });
 
-it("v3 仅列在线确认的同名书，失效的原授权和第三本书均不可读", async () => {
+function sharedFixture() {
   const { entry_id, answer, request } = sampleDevice(undefined, true);
-  const { root, row, create, choose } = isolated(entry_id);
+  const { root, row, create, choose, vault, slots } = isolated(entry_id);
   const { device_id, writer_name: name, host, port, host_key, account } = answer.data;
   const target = { kind: "ssh" as const, name, host, port, host_key, account, device_id };
   const current = { ...row, entry: { ...row.entry, target } };
@@ -395,6 +398,384 @@ it("v3 仅列在线确认的同名书，失效的原授权和第三本书均不�
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "request.json"), request.raw);
   choose(current);
+  return { current, create, name, vault, slots };
+}
+
+function testStorage(vault: Vault) {
+  vi.spyOn(installedVault, "get").mockImplementation(vault.get.bind(vault));
+  vi.spyOn(installedVault, "drop").mockImplementation(vault.drop.bind(vault));
+}
+
+function onlineFixture() {
+  const f = sharedFixture();
+  const { current, create, vault, name } = f;
+  testStorage(vault);
+  vi.spyOn(transport, "single").mockImplementation((session, send) => send(session));
+  const server = Date.now();
+  const project_id = uuid();
+  const make = () => {
+    const ref = create(current);
+    const active = {
+      state: "active" as const,
+      scope: "project" as const,
+      project_id,
+      title: "样书",
+      grant_id: uuid(),
+      chapter_id: uuid(),
+      basis_id: uuid(),
+      created_at: new Date(server - 60000).toISOString(),
+      expires_at: new Date(server + 5000).toISOString(),
+      materials: [],
+      allow: ["draft" as const],
+      binding: {
+        sharing: "device" as const,
+        session_id: ref.id,
+        device_name: name,
+        mode: "independent" as const
+      }
+    };
+    ref.check(active);
+    return { ref, active };
+  };
+  const { ref, active } = make();
+  const op = {
+    op: "submit" as const,
+    operation_id: uuid(),
+    basis_id: active.basis_id,
+    kind: "draft" as const,
+    text: "未明"
+  };
+  const receipt = {
+    operation_id: op.operation_id,
+    contribution_id: uuid(),
+    kind: op.kind,
+    source: "external_cli" as const,
+    basis_id: active.basis_id,
+    project_id,
+    chapter_id: active.chapter_id,
+    created_at: new Date(server).toISOString()
+  };
+  const denied = { error_code: "cli.grant_invalid" as const };
+  const run = (command: Parameters<typeof business>[2]) =>
+    independent.resume(current, { session_id: ref.id, command }, AbortSignal.timeout(4000));
+  return { ...f, ref, active, server, project_id, make, run, op, receipt, denied };
+}
+
+it.each(["撤权", "断线", "截止", "换依据", "延期", "新委托"] as const)(
+  "慢一天时取材交付前再次核实原授权与范围 %s",
+  async (mode) => {
+    const { ref, active, server, run, denied, make, slots } = onlineFixture();
+    const now = vi.spyOn(Date, "now").mockReturnValue(server - 86400000);
+    let at = server;
+    const context = { question: "虚构", materials: [], basis_id: active.basis_id };
+    const send = vi.spyOn(transport, "runAction").mockImplementation((session, cmd) => {
+      expect(session.session_id).toBe(ref.id);
+      if (cmd.op === "context") {
+        at += 5010;
+        now.mockReturnValue(at - 86400000);
+        if (mode === "新委托") make();
+        return Promise.resolve(context);
+      }
+      expect(cmd.op).toBe("status");
+      if (at === server) return Promise.resolve(active);
+      if (mode === "断线") return Promise.reject(new Error("断线"));
+      if (mode === "新委托") return Promise.resolve(active);
+      if (mode === "换依据") return Promise.resolve({ ...active, basis_id: uuid() });
+      if (mode === "延期")
+        return Promise.resolve({ ...active, expires_at: new Date(at + 300000).toISOString() });
+      return Promise.resolve(denied);
+    });
+    const result = run({ op: "context" });
+    if (mode === "断线") await expect(result).rejects.toThrow("断线");
+    else await expect(result).resolves.toEqual(mode === "延期" ? context : denied);
+    expect(send.mock.calls.map(([, command]) => command.op)).toEqual(["status", "context", "status"]);
+    expect(slots.size).toBe(mode === "新委托" ? 2 : mode === "截止" || mode === "撤权" ? 0 : 1);
+  }
+);
+
+it.each(["断线", "撤权", "换范围", "新委托"] as const)(
+  "回执送达后复核%s，保留原号且不能跨委托结清",
+  async (mode) => {
+    const { ref, active, op, receipt, run, denied, make, slots } = onlineFixture();
+    let issued = false,
+      recover = false;
+    const read = vi.spyOn(transport, "runAction").mockImplementation((session, cmd) => {
+      expect(session.session_id).toBe(ref.id);
+      if (cmd.op === "submit") {
+        expect(issued).toBe(false);
+        issued = true;
+        return Promise.resolve(receipt);
+      }
+      if (cmd.op === "receipt") {
+        expect(cmd.operation_id).toBe(op.operation_id);
+        return Promise.resolve(receipt);
+      }
+      expect(cmd.op).toBe("status");
+      if (!issued || recover) return Promise.resolve(active);
+      if (mode === "断线") return Promise.reject(new Error("断线"));
+      if (mode === "换范围") return Promise.resolve({ ...active, allow: [] });
+      if (mode === "新委托") {
+        make();
+        return Promise.resolve(active);
+      }
+      return Promise.resolve(denied);
+    });
+    if (mode === "断线") await expect(run(op)).rejects.toThrow("断线");
+    else await expect(run(op)).resolves.toEqual(denied);
+    expect(pendingPage(ref).pending_operations).toEqual([op.operation_id]);
+    expect(slots.size).toBe(mode === "新委托" ? 2 : 1);
+    if (mode === "断线") {
+      recover = true;
+      expect(await run(op)).toEqual(receipt);
+      expect(read.mock.calls.map(([, cmd]) => cmd.op)).toEqual([
+        "status",
+        "submit",
+        "status",
+        "status",
+        "receipt",
+        "status"
+      ]);
+      expect(pendingPage(ref).pending_operations).toEqual([]);
+    } else if (mode === "撤权") {
+      expect(() => {
+        ref.check(active);
+      }).toThrow(LostSession);
+      expect(() => {
+        confirm(ref, receipt);
+      }).toThrow(LostSession);
+      expect(reserve(make().ref, op)).toEqual({ error_code: "cli.resource_not_found" });
+    }
+  }
+);
+
+it("复核期间另一进程已确认延长，迟到的失权响应不能删除新凭据", async () => {
+  const { ref, active, server, run, denied, slots } = onlineFixture();
+  const next = { ...active, expires_at: new Date(server + 300000).toISOString() };
+  vi.spyOn(transport, "runAction")
+    .mockImplementationOnce(() => {
+      ref.check(next);
+      return Promise.resolve(denied);
+    })
+    .mockResolvedValue(next);
+  expect(await run({ op: "status" })).toEqual(denied);
+  expect(slots.size).toBe(1);
+  expect(await run({ op: "status" })).toEqual(next);
+});
+
+it.each(["旧截止", "旧待批", "换发"])("MCP 拼接待查操作时拒绝%s的过时状态", async (reason) => {
+  const { current, ref, server, active, make, denied } = onlineFixture();
+  const pending = { state: "pending" as const, pending_until: new Date(server + 300000).toISOString() };
+  vi.spyOn(independent, "resume").mockImplementation(() => {
+    if (reason === "换发") make();
+    else if (reason === "旧截止") ref.check({ ...active, expires_at: pending.pending_until });
+    return Promise.resolve(reason === "旧待批" ? pending : active);
+  });
+  await expect(
+    dispatch(current)("status", { session_id: ref.id }, AbortSignal.timeout(3000))
+  ).resolves.toEqual(denied);
+});
+
+it("1970 年前的本机时间不影响建立和读取委托", () => {
+  const { create } = isolated();
+  vi.spyOn(Date, "now").mockReturnValue(-86400000);
+  expect(create().restore()).toHaveLength(32);
+});
+
+it("创建失败只清理当前尝试，不能清除已有同号凭据", () => {
+  const { row, create, vault, slots } = isolated();
+  const original = create();
+  const conflict = new Delegation(row, original.id, vault);
+  expect(() => {
+    conflict.prepare(Buffer.alloc(32, 56));
+  }).toThrow(LostSession);
+  expect(slots.size).toBe(1);
+  expect(original.restore()).toEqual(Buffer.alloc(32, 42));
+});
+
+it("中断的创建可回收，跳时和并行清理不会擦除仍在创建的委托", async () => {
+  const { row, root, vault, slots } = isolated();
+  const id = uuid();
+  const child = spawn(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `
+    import {readRegistration} from "./scripts/native/files.ts";
+    import {Delegation} from "./scripts/native/delegation.ts";
+    const ref=new Delegation(readRegistration(process.argv[1]),process.argv[2],{put(){}});
+    ref.prepare(Buffer.alloc(32,42));
+    process.stdout.write("ready");
+    process.stdin.resume();
+  `,
+      root,
+      id
+    ],
+    { env: { NODE_ENV: "test", PATH: process.env["PATH"], NODE_NO_WARNINGS: "1" } }
+  );
+  const close = once(child, "close");
+  const clock = vi.spyOn(Date, "now");
+  const ids = () => transaction(row, (local) => local.sessions(), false);
+  const other = new Delegation(row, uuid(), vault);
+  try {
+    child.stdout.setEncoding("utf8");
+    child.stderr.resume();
+    expect((await once(child.stdout, "data", { signal: AbortSignal.timeout(8000) }))[0]).toBe("ready");
+    other.prepare(Buffer.alloc(32, 42));
+    clock.mockReturnValue(Date.now() + 86400000);
+    clearRetired(row, false, vault);
+    expect(new Set(ids())).toEqual(new Set([id, other.id]));
+    other.paired(new Date().toISOString());
+    clearRetired(row, false, vault);
+    expect(ids()).toContain(id);
+  } finally {
+    child.kill("SIGKILL");
+    await close;
+  }
+  clock.mockReturnValue(-86400000);
+  const drop = vi.spyOn(vault, "drop");
+  clearRetired(row, false, vault);
+  expect(drop).toHaveBeenCalledTimes(1);
+  expect(ids()).toEqual([other.id]);
+  expect(slots.size).toBe(1);
+  expect(other.restore()).toHaveLength(32);
+}, 15000);
+
+it.each(["原先", "反序"] as const)("同书换发后 CLI、MCP 和管理窗口一致，仅退出失效委托 %s", async (order) => {
+  const { current, project_id, active, ref, make, denied, slots } = onlineFixture();
+  const newer = make();
+  const survivor = order === "原先" ? newer : { ref, active };
+  const gone = order === "原先" ? ref : newer.ref;
+  vi.spyOn(transport, "runAction").mockImplementation((s, c) => {
+    expect(c.op).toBe("status");
+    return Promise.resolve(s.session_id === survivor.ref.id ? survivor.active : denied);
+  });
+  const signal = AbortSignal.timeout(5000);
+  const tray = () => verifiedBooks(current, signal);
+  const mcp = () => dispatch(current)("project_list", {}, signal);
+  const cli = () =>
+    invocation(
+      ["auth", "status"],
+      true,
+      current.entry.assistant,
+      Readable.from([Buffer.from(JSON.stringify({ op: "status", scope: "project", project_id }))]),
+      false,
+      true,
+      (scope) => independent.resolveBook(current, scope, signal)
+    );
+  if (order === "反序") expect(await tray()).toEqual([survivor.active]);
+  expect(await cli()).toEqual({ session_id: survivor.ref.id, command: { op: "status" } });
+  expect(await mcp()).toEqual({ items: [{ project_id, title: active.title }], next_cursor: null });
+  expect(await tray()).toEqual([survivor.active]);
+  expect(slots.size).toBe(1);
+  expect(() => gone.restore()).toThrow(LostSession);
+});
+
+it.each([310000, -86400000, 2 * 86400000])(
+  "客户端偏移 %i 和跳时不改变写作机确认的待批与授权",
+  async (offset) => {
+    const { row, vault, slots } = isolated();
+    testStorage(vault);
+    const server = Date.now(),
+      id = uuid(),
+      until = new Date(server + 300000).toISOString();
+    const ref = new Delegation(row, id, vault);
+    ref.prepare(Buffer.alloc(32, 42));
+    ref.paired(until);
+    const pending = { state: "pending", pending_until: until } as const;
+    const active = {
+      scope: "catalog",
+      expires_at: until,
+      binding: { session_id: id, assistant: row.entry.assistant, mode: "independent", device_name: "测试" }
+    } as const;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(server + offset);
+    const read = vi.spyOn(transport, "runAction").mockResolvedValueOnce(pending).mockResolvedValue(active);
+    const probe = () =>
+      independent.resume(row, { session_id: id, command: { op: "status" } }, AbortSignal.timeout(3000));
+    await expect(probe()).resolves.toEqual(pending);
+    for (const d of [offset, -offset, 0]) {
+      clock.mockReturnValue(server + d);
+      await expect(probe()).resolves.toEqual(active);
+      expect(slots.size).toBe(1);
+    }
+    clock.mockReturnValue(server - 86400000);
+    read.mockResolvedValue({ error_code: "cli.grant_invalid" });
+    await expect(probe()).resolves.toEqual({ error_code: "cli.grant_invalid" });
+    expect(slots.size).toBe(0);
+  }
+);
+
+it.each(["断线", "同书两份有效", "换发", "待查"] as const)(
+  "同一设备按书复核 %s，不按本机创建顺序猜测",
+  async (scenario) => {
+    const { current, create, vault, name, slots } = sharedFixture();
+    testStorage(vault);
+    vi.spyOn(transport, "single").mockImplementation((session, send) => send(session));
+    const project_id = uuid();
+    const signal = AbortSignal.timeout(5000);
+    const call = dispatch(current);
+    const state = (id: string) => ({
+      state: "active" as const,
+      scope: "project" as const,
+      project_id,
+      title: "样书",
+      grant_id: uuid(),
+      chapter_id: uuid(),
+      basis_id: uuid(),
+      created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 300000).toISOString(),
+      materials: [],
+      allow: [],
+      binding: { sharing: "device" as const, session_id: id, device_name: name, mode: "independent" as const }
+    });
+    const old = create(current),
+      next = create(current);
+    const previous = state(old.id),
+      active = state(next.id);
+    old.check(previous);
+    const op = {
+      op: "submit" as const,
+      operation_id: uuid(),
+      basis_id: previous.basis_id,
+      kind: "draft" as const,
+      text: "未明"
+    };
+    if (scenario === "待查") reserve(old, op);
+    next.check(active);
+    const online = vi.spyOn(transport, "runAction").mockImplementation((session, action) => {
+      if (action.op !== "status") throw Error("禁止转投");
+      if (session.session_id === next.id) return Promise.resolve(active);
+      if (scenario === "断线") throw Error("连接中断");
+      return Promise.resolve(
+        scenario === "同书两份有效" ? previous : { error_code: "cli.grant_invalid" as const }
+      );
+    });
+    const result = call("project_show", { project_id }, signal);
+    if (scenario === "断线") await expect(result).rejects.toThrow("连接中断");
+    else if (scenario === "同书两份有效") {
+      await expect(result).resolves.toEqual({ error_code: "cli.grant_invalid" });
+      await expect(call("project_list", {}, signal)).resolves.toEqual({ error_code: "cli.grant_invalid" });
+      await expect(verifiedBooks(current, signal)).rejects.toBeInstanceOf(LostSession);
+      await expect(independent.resolveBook(current, project_id, signal)).rejects.toBeInstanceOf(LostSession);
+    } else {
+      await expect(result).resolves.toEqual({ project_id, title: "样书" });
+      expect(selectBook(current, project_id)).toBe(next.id);
+      expect(() => {
+        old.check(previous);
+      }).toThrow(LostSession);
+      if (scenario === "待查") {
+        expect(reserve(next, op)).toEqual({ error_code: "cli.resource_not_found" });
+        expect(pendingPage(old).pending_operations).toEqual([op.operation_id]);
+      }
+    }
+    expect(slots.size).toBe(scenario === "换发" ? 1 : 2);
+    expect(online).toHaveBeenCalled();
+  }
+);
+
+it("v3 仅列在线确认的同名书，失效的原授权和第三本书均不可读", async () => {
+  const { current, create, name, vault } = sharedFixture();
   const a = uuid(),
     b = uuid();
   const confirmed = new Map<string, Parameters<Delegation["check"]>[0]>();
@@ -424,6 +805,7 @@ it("v3 仅列在线确认的同名书，失效的原授权和第三本书均不�
   const denied = { error_code: "cli.grant_invalid" } as const;
   const online = vi.spyOn(independent, "resume").mockImplementation((_row, { session_id, command }) => {
     expect(command.op).toBe("status");
+    if (!confirmed.has(session_id)) new Delegation(current, session_id, vault).forget();
     return Promise.resolve(confirmed.get(session_id) ?? denied);
   });
   const first = { project_id: a, title: "虚构同名书" },
@@ -441,6 +823,34 @@ it("v3 仅列在线确认的同名书，失效的原授权和第三本书均不�
   online.mockClear();
   await expect(call("context", { project_id: uuid() }, signal)).resolves.toEqual(denied);
   expect(online).not.toHaveBeenCalled();
+});
+
+it.each(["退出", "更换", "延长"])("核对第二本期间首本%s，书目不交付旧快照", async (reason) => {
+  const { current, ref, active, create, make, denied } = onlineFixture();
+  const other = create(current);
+  const second = {
+    ...active,
+    project_id: uuid(),
+    grant_id: uuid(),
+    binding: { ...active.binding, session_id: other.id }
+  };
+  other.check(second);
+  const currentBook = { ref, active },
+    otherBook = { ref: other, active: second };
+  const [first, last] =
+    ref.id < other.id ? ([currentBook, otherBook] as const) : ([otherBook, currentBook] as const);
+  vi.spyOn(transport, "runAction").mockImplementation(({ session_id }) => {
+    if (session_id === first.ref.id) return Promise.resolve(first.active);
+    if (reason === "退出") first.ref.forget();
+    else if (reason === "更换") make();
+    else
+      first.ref.check({
+        ...first.active,
+        expires_at: new Date(Date.parse(first.active.expires_at) + 300000).toISOString()
+      });
+    return Promise.resolve(last.active);
+  });
+  await expect(dispatch(current)("project_list", {}, AbortSignal.timeout(5000))).resolves.toEqual(denied);
 });
 
 it("列举仅含已核对的当前入口目标，不返回连接材料", () => {

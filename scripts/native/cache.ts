@@ -101,6 +101,42 @@ export function transaction<T>(
   return inIndex(path, run);
 }
 
+// 另用一个零业务数据的 SQLite 文件承载进程存活锁。创建方可并行持读锁，
+// 崩溃后由系统释放。网络和安全存储等待期间不持有 checks 上的事务。
+function creationLock(registration: Registration, probe: boolean) {
+  const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "owner", true);
+  if (!path) throw new Error("缺少委托目录");
+  const lock = new DatabaseSync(path, { defensive: true, allowExtension: false });
+  try {
+    lock.exec("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE");
+    lock.exec(
+      probe ? "BEGIN EXCLUSIVE" : "PRAGMA busy_timeout=3000; BEGIN; SELECT count(*) FROM sqlite_schema"
+    );
+    return lock;
+  } catch (error) {
+    lock.close();
+    throw error;
+  }
+}
+
+export function holdCreation(registration: Registration): () => void {
+  const lock = creationLock(registration, false);
+  return () => {
+    lock.close();
+  };
+}
+
+// 持有 checks 写锁时探测。新创建方即使此时拿到读锁，也只能在本次清理提交后登记。
+export function hasCreator(registration: Registration): boolean {
+  try {
+    creationLock(registration, true).close();
+    return false;
+  } catch (error) {
+    if (error instanceof Error && "errcode" in error && error.errcode === 5) return true;
+    throw error;
+  }
+}
+
 export function inIndex<T>(path: string, run: (local: Index) => T): T {
   const db = new DatabaseSync(path, { defensive: true, allowExtension: false });
   try {
