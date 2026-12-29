@@ -76,7 +76,8 @@ export async function conflict(page: Page, wire: Steps, report: Mark) {
   await wire.ack("released");
 }
 
-export async function preview(page: Page, pause: boolean, wire: Steps, report: Mark) {
+export async function preview(page: Page, closing: (() => void) | undefined, wire: Steps, report: Mark) {
+  const pause = !closing;
   const generate = button(page, pause ? "生成章节" : "重新生成");
   await generate.waitFor();
   report(pause ? "writer-pause" : "writer-stream");
@@ -93,6 +94,7 @@ export async function preview(page: Page, pause: boolean, wire: Steps, report: M
   }
   report("writer-reconcile");
   const stop = button(page, "关闭预览");
+  closing();
   await stop.click();
   await stop.waitFor({ state: "hidden" });
   wire.send("interrupted");

@@ -9,6 +9,7 @@ import { guard } from "./lab.ts";
 import { creativeTitle } from "./fixture.ts";
 import { button, type Author } from "./pages.ts";
 import { freshTab, handwrite, conflict, preview, type Steps } from "./editor-exercises.ts";
+import { observeWriter } from "./writer-observation.ts";
 
 type Mark = (step: string) => void;
 const form = (p: Page, name: string) => p.getByRole("form", { name, exact: true });
@@ -120,9 +121,7 @@ async function plan(page: Page, report: Mark) {
   await button(page, "生成章节").waitFor();
 }
 async function review(page: Page, report: Mark) {
-  report("writer-result");
   const prepare = button(page, "准备审核决定");
-  await prepare.waitFor({ timeout: 45000 });
   report("review");
   const panel = region(page, "章节审核");
   await panel.getByText(/审核结论 · /u).waitFor();
@@ -206,13 +205,15 @@ export async function prepareChapter(p: Page, a: Author, report: Mark, wire: Ste
   guard(path.startsWith("#/projects/" + project.id + "/chapters/"));
   z.uuid().parse(path.split("/").at(-1));
   await handwrite(p, false, report);
-  await freshTab(p, (tab) => conflict(tab, wire, report));
-  await freshTab(p, (tab) => preview(tab, true, wire, report));
-  return { project, path };
+  const attempts = await observeWriter(p, project.id, undefined, async () => {
+    await freshTab(p, (tab) => conflict(tab, wire, report));
+    await freshTab(p, (tab) => preview(tab, undefined, wire, report));
+  });
+  return { project, path, attempts };
 }
 type Prepared = Awaited<ReturnType<typeof prepareChapter>>;
 
-async function reopen(p: Page, { project, path }: Prepared) {
+async function reopen(p: Page, { project, path }: Pick<Prepared, "project" | "path">) {
   const link = bookLink(p, project.title);
   await link.waitFor();
   guard((await link.getAttribute("href"))?.split("/").includes(project.id));
@@ -228,7 +229,12 @@ export async function writeChapter(p: Page, saved: Prepared, report: Mark, wire:
   const { project, path } = saved;
   let approved: Awaited<ReturnType<typeof review>> | undefined;
   await freshTab(p, async (tab) => {
-    await preview(tab, false, wire, report);
+    await observeWriter(tab, project.id, saved.attempts, async (closing) => {
+      await preview(tab, closing, wire, report);
+      report("writer-result");
+      await button(tab, "准备审核决定").waitFor({ timeout: 45000 });
+      report("writer-replay");
+    });
     approved = await review(tab, report);
   });
   guard(approved);
