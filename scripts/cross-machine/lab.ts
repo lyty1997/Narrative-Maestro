@@ -65,26 +65,33 @@ export function resources(run: string) {
 export function guard(ok: unknown): asserts ok {
   if (!ok) throw Error("隔离测试断言未满足");
 }
-const clockLimit = 5000;
 type ClockSample = Readonly<{ sent: number; remote: number; received: number }>;
 
-// 远端读钟发生在本机发出请求与收到响应之间。只在整个偏差区间都合格时允许安装。
-export function verifyClocks(writer: ClockSample, client: ClockSample): void {
-  let low = 0;
-  let high = 0;
-  for (const { sent, remote, received } of [writer, client]) {
-    guard([sent, remote, received].every(Number.isSafeInteger) && sent <= received);
-    low = Math.min(low, remote - received);
-    high = Math.max(high, remote - sent);
-  }
-  guard(high - low <= clockLimit);
+// cryptography 只接受 1950 年及以后的证书日期，Windows 证书的年份不能超过 9999。
+// 为双方相同的签发窗口各留出一分钟和一小时，避免在安装后才发现日期无法表示。
+const signedTime = z
+  .int()
+  .min(Date.UTC(1950, 0, 1) + 60000)
+  .max(Date.UTC(10000, 0, 1) - 3600001);
+export function verifierTime(raw: string): number {
+  guard(/^-?[0-9]{1,15}$/u.test(raw) && String(Number(raw)) === raw);
+  return signedTime.parse(Number(raw));
 }
 
-// 校时合格仍可能相差数秒。只等本轮公开证书生效，不修改来宾时间或放宽 TLS 校验。
+// 只检查样本完整性。sent / received 为本地单调计时，remote 为对方 UTC 毫秒。
+// 证书的验证端才决定有效期，绝不把来宾墙钟与控制端比较。
+export function verifyClocks(writer: ClockSample, client: ClockSample): void {
+  for (const { sent, remote, received } of [writer, client]) {
+    guard([sent, received].every(Number.isSafeInteger) && sent >= 0 && sent <= received);
+    signedTime.parse(remote);
+  }
+}
+
+// 最多等五秒处理采样后的瞬时回拨。更大的跳变要求重新签发，不放宽证书校验。
 export function activationDelay(from: number, until: number, clientTime: number): number {
   guard([from, until, clientTime].every(Number.isSafeInteger) && from < until && clientTime < until);
   const wait = Math.max(0, from - clientTime);
-  guard(wait <= clockLimit);
+  guard(wait <= 5000);
   return wait;
 }
 function match<T>(schema: z.ZodType<T>, expected: T, actual: unknown) {
@@ -92,7 +99,7 @@ function match<T>(schema: z.ZodType<T>, expected: T, actual: unknown) {
   guard(result.success && JSON.stringify(result.data) === JSON.stringify(schema.parse(expected)));
 }
 // 预登记清单来自控制端。实测值分别由两端独立取得，禁止用请求值回填。
-export function verifySlot(expected: Inventory, observed: unknown, now = Date.now()) {
+export function verifySlot(expected: Inventory, observed: unknown) {
   const info = z
     .strictObject({
       identity: inventory,
@@ -101,11 +108,11 @@ export function verifySlot(expected: Inventory, observed: unknown, now = Date.no
       devices: z.literal(0),
       leases: z.literal(0),
       providers: z.tuple([z.literal("mock")]),
-      clock: z.int(),
+      clock: signedTime,
       budget: z.literal(0)
     })
     .safeParse(observed);
-  guard(info.success && Math.abs(now - info.data.clock) <= clockLimit);
+  guard(info.success);
   match(inventory, expected, info.data.identity);
 }
 export function verifyLease(expected: Owner, active: unknown) {

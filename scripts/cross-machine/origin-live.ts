@@ -121,8 +121,8 @@ async function service(dir: "api" | "web", extra: Record<string, string>) {
     await free(port);
   }
   try {
-    const until = Date.now() + 90000;
-    while (Date.now() < until) {
+    const until = performance.now() + 90000;
+    while (performance.now() < until) {
       stopped.signal.throwIfAborted();
       guard(live(proc));
       const response = await fetch(loopback + String(port) + (api ? "/healthz" : "/login"), {
@@ -235,7 +235,7 @@ async function main() {
       try {
         if (settings.pair) {
           step = "registrar";
-          const until = Date.now() + 300000;
+          const until = performance.now() + 300000;
           let waiting = false;
           for (;;) {
             const socket = lstatSync("/run/nm-device-pairing.sock", { throwIfNoEntry: false });
@@ -246,7 +246,7 @@ async function main() {
               console.error("On the Linux console: sudo ./maestro-writer pairing");
               waiting = true;
             }
-            guard(Date.now() < until);
+            guard(performance.now() < until);
             await delay(500, undefined, { signal: stopped.signal });
           }
         }

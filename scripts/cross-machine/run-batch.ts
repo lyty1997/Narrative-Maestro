@@ -3,15 +3,15 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：由开发控制端编排一轮专用来宾的桌面、公开证书、原站和两端回收。
  */
-import { randomBytes, X509Certificate } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as pause } from "node:timers/promises";
 import { z } from "zod";
-import { activationDelay, guard, inventory, owner, verifyClocks } from "./lab.ts";
-import { publicCert, trial } from "./live-link.ts";
+import { guard, inventory, owner, verifierTime, verifyClocks } from "./lab.ts";
+import { certificateDelay, publicCert, trial } from "./live-link.ts";
 import { digest } from "../native/package.ts";
 
 const manifest = z.strictObject({
@@ -104,17 +104,23 @@ const linuxBase =
   ].join("\n") + "\n";
 const linux = (cmd: string) => call("linux164", linuxBase + cmd).join("\n");
 function sampleClock(host: Host) {
-  const sent = Date.now();
+  const sent = Math.floor(performance.now());
   const raw =
     host === "linux164"
-      ? linux("date -u +%s%3N")
+      ? linux("./node-v26.15.1-linux-x64/bin/node -p 'Date.now()'")
       : call(
           host,
           'powershell.exe -NoProfile -NonInteractive -Command "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()"'
         ).join("\n");
-  const received = Date.now();
-  guard(/^[0-9]{13}$/u.test(raw));
-  return { sent, remote: Number(raw), received };
+  const received = Math.floor(performance.now());
+  return { sent, remote: verifierTime(raw), received };
+}
+async function checkCertificate(cert: string, sample: number, verifier: Host) {
+  const delay = certificateDelay(cert, sample, sampleClock(verifier).remote);
+  if (delay) {
+    await pause(delay);
+    guard(certificateDelay(cert, sample, sampleClock(verifier).remote) === 0);
+  }
 }
 let step = "input";
 async function main() {
@@ -194,10 +200,14 @@ async function main() {
   }
   step = "168-desktops";
   if (!legacy) desktop("check");
+  let writerClock: number | undefined;
   if (!offline && !legacy) {
     step = "clock";
-    verifyClocks(sampleClock("linux164"), sampleClock("win168"));
-    console.log("164 + 168 CLOCKS OK");
+    const writer = sampleClock("linux164"),
+      client = sampleClock("win168");
+    verifyClocks(writer, client);
+    writerClock = writer.remote;
+    console.log("CLOCK SAMPLE 168 minus 164 (approx ms, informational only)", client.remote - writer.remote);
   }
   if (mode === "check") {
     console.log("168 DESKTOPS OK");
@@ -208,8 +218,8 @@ async function main() {
   let passed = false;
   if (!legacy) {
     step = "install";
-    desktop("start");
-    const until = Date.now() + 180000;
+    desktop("start", { writerClock: writerClock?.toString() });
+    const until = performance.now() + 180000;
     let rows = progress();
     while (rows.some((v) => v.stage !== (offline ? "offline-done" : "waiting"))) {
       if (
@@ -224,7 +234,7 @@ async function main() {
         step = "install";
         throw new Error("installation failed");
       }
-      guard(Date.now() < until);
+      guard(performance.now() < until);
       await pause(3000);
       rows = progress();
     }
@@ -244,6 +254,12 @@ async function main() {
       (value, i) =>
         "printf %s '" + Buffer.from(value).toString("base64") + "' | base64 -d > " + (i ? "b" : "a") + ".pem"
     );
+    step = "164-client-cert-validity";
+    guard(writerClock !== undefined);
+    for (const cert of certs) await checkCertificate(cert, writerClock, "linux164");
+    const clientClock = sampleClock("win168").remote;
+    put.push("printf %s " + String(clientClock) + " > verifier-ms");
+    step = "certificates";
     const snapshot =
       "./node-v26.15.1-linux-x64/bin/node --input-type=module <<'JS'\n" +
       "import {readFileSync,writeFileSync,existsSync} from 'node:fs';import {createHash} from 'node:crypto';\n" +
@@ -303,9 +319,9 @@ async function main() {
     proc.stderr.on("data", read);
     let delivered = false;
     try {
-      const deadline = Date.now() + 240000;
+      const deadline = performance.now() + 240000;
       while (proc.exitCode === null && proc.signalCode === null) {
-        guard(Date.now() < deadline);
+        guard(performance.now() < deadline);
         const value = linux(
           "if test -f " +
             exchange +
@@ -317,14 +333,10 @@ async function main() {
         );
         if (value !== "WAIT") {
           const cert = publicCert.parse(value);
-          const parsed = new X509Certificate(cert);
-          const wait = activationDelay(
-            parsed.validFromDate.getTime(),
-            parsed.validToDate.getTime(),
-            sampleClock("win168").remote
-          );
-          if (wait) await pause(wait);
-          guard(Date.now() < deadline);
+          step = "168-server-cert-validity";
+          await checkCertificate(cert, clientClock, "win168");
+          guard(performance.now() < deadline);
+          step = "deliver-server-cert";
           desktop("deliver", { cert });
           delivered = true;
           console.log("164 + 168 CONNECTING");

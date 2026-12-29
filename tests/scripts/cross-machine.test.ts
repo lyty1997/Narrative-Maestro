@@ -29,7 +29,7 @@ import {
 import { receive } from "../../scripts/cross-machine/origin-control.ts";
 import { Limits, start, verifyCompleted, requireStopped } from "../../scripts/cross-machine/batch-policy.ts";
 import { Readable } from "node:stream";
-import { decode, identifiers, publicCert } from "../../scripts/cross-machine/live-link.ts";
+import { beginDesktop, decode, identifiers, publicCert } from "../../scripts/cross-machine/live-link.ts";
 import { registrarReady } from "../../scripts/cross-machine/origin-browser.ts";
 import { newDataset } from "../../scripts/cross-machine/seed.ts";
 import { checkOwnership, dataPlan, images, marker, services } from "../../scripts/cross-machine/data-plan.ts";
@@ -38,6 +38,7 @@ import { it, expect, vi } from "vitest";
 import {
   allocate,
   activationDelay,
+  verifierTime,
   verifyClocks,
   Blocked,
   inventory,
@@ -61,16 +62,75 @@ import {
 } from "../../scripts/cross-machine/suite.ts";
 
 const runId = "ab".repeat(12);
-it("两台来宾分别接近控制端也可能彼此超差，含往返不确定度检查后才准安装", () => {
+it("各端时区和墙钟独立，偏移与跳时不影响验收资格，缺失或损坏的样本仍失败", () => {
   const host = { sent: 10000, remote: 10000, received: 10100 };
-  verifyClocks(host, { ...host, remote: 5100 });
-  expect(() => {
-    verifyClocks({ ...host, remote: 12800 }, { ...host, remote: 7450 });
-  }).toThrow();
-  for (const invalid of [{ remote: 5099 }, { received: 9999 }, { remote: NaN }]) {
+  const t = Date.parse("2026-12-28T20:08:42+08:00");
+  expect(t).toBe(Date.parse("2026-12-28T07:08:42-05:00"));
+  for (const jump of [-31536000000, -172800000, -5400, 0, 310000, 172800000, 31536000000]) {
+    verifyClocks({ ...host, remote: t }, { ...host, remote: t + jump });
+    verifyClocks({ ...host, remote: t + jump }, { ...host, remote: t });
+    const { lab, info } = fixture();
+    verifySlot(lab, { ...info(), clock: t + jump });
+  }
+  for (const invalid of [
+    { remote: 0.1 },
+    { sent: -1 },
+    { received: 9999 },
+    { remote: NaN },
+    { remote: Date.UTC(1950, 0, 1) },
+    { remote: Date.UTC(10000, 0, 1) }
+  ]) {
     expect(() => {
       verifyClocks(host, { ...host, ...invalid });
     }).toThrow();
+  }
+});
+it("双向公开样本只接收可签发窗口内的完整 UTC 毫秒", () => {
+  const earliest = Date.UTC(1950, 0, 1) + 60000,
+    latest = Date.UTC(10000, 0, 1) - 3600001;
+  for (const time of [earliest, -1001, -1, 0, 1, latest]) expect(verifierTime(String(time))).toBe(time);
+  for (const raw of [
+    "",
+    "0 ",
+    "+1",
+    "01",
+    "-0",
+    "1.0",
+    "0\n",
+    "\u00b1",
+    "1e3",
+    String(earliest - 1),
+    String(latest + 1)
+  ])
+    expect(() => verifierTime(raw)).toThrow();
+});
+it("桌面回收和各批次等待不依赖墙钟", () => {
+  const read = (name: string) => readFileSync(join("scripts/cross-machine", name), "utf8");
+  const desktop = read("batch-desktop.ps1");
+  expect(desktop).not.toMatch(/Get-Date|\]::(?:Utc)?Now/iu);
+  expect(desktop).toContain("Stopwatch]::StartNew()");
+  expect(desktop).toContain("$elapsed.Elapsed.TotalSeconds -ge 95");
+  for (const name of ["origin-live", "origin-exchange", "windows-live", "run-batch"]) {
+    const text = read(name + ".ts");
+    expect(text).toContain("performance.now()");
+    expect(text).not.toMatch(/(?:=\s*|while\s*\(\s*|guard\s*\(\s*)Date\.now\(/u);
+  }
+});
+it("证书协商结束后两桌面按原始标识独立生成同名样书，拒绝附带对方稿件", () => {
+  const data = newDataset(runId);
+  for (const key of ["a", "b"] as const) {
+    const {
+      tenant,
+      account,
+      book: { project, chapter }
+    } = data[key];
+    const other = data[key === "a" ? "b" : "a"];
+    const body = { tenant, account, project, chapter, denied: [other.book.project, data.second.project] };
+    const raw = JSON.stringify({ run: runId, actor: key, n: 2, phase: "begin", body });
+    const result = beginDesktop(runId, key, decode(raw, runId, key, 2, "begin"));
+    expect(result.author).toEqual(data[key]);
+    expect(result.denied).toEqual(body.denied);
+    expect(() => beginDesktop(runId, key, { ...body, draft: other.book.draft })).toThrow();
   }
 });
 it("交付前按 Windows 实际读钟等待生效，拒绝过期、无效或超限证书", () => {
@@ -506,7 +566,7 @@ it("目标、清洁度和费用逐项偏离均在申请前停止", async () => {
     { budget: 1 },
     { desktop: false },
     { registrar: false },
-    { clock: Date.now() - 60000 }
+    { clock: NaN }
   ]) {
     await expect(
       runMatrix(lab, { ...slot, inspect: () => Promise.resolve({ ...info(), ...diff }) }, write, () =>

@@ -55,9 +55,9 @@ function Complete-LabStep([string] $name,[string] $step) {
     if($step -eq 'live' -and $cfg.creative) { $line+=' --workbench' }
     $job=Get-ScheduledTask -TaskName $task -TaskPath '\'
     if($job.Actions.Count -ne 1 -or $job.Actions[0].Execute -ne $node -or $job.Actions[0].Arguments -cne $line){throw 'task owner'}
-    $deadline=(Get-Date).AddSeconds(95)
+    $elapsed=[System.Diagnostics.Stopwatch]::StartNew()
     while((Get-ScheduledTask -TaskName $task -TaskPath '\').State -in 'Running','Queued'){
-        if((Get-Date) -gt $deadline){throw 'still active'}
+        if($elapsed.Elapsed.TotalSeconds -ge 95){throw 'still active'}
         Start-Sleep -Milliseconds 500
     }
     $code=(Get-ScheduledTaskInfo -TaskName $task -TaskPath '\').LastTaskResult
@@ -73,10 +73,12 @@ if($cfg.op -eq 'check' -or $cfg.op -eq 'start'){
     foreach($name in $names){Get-LabPrincipal $name | Out-Null}
     if(Test-Path -LiteralPath $slot){throw 'duplicate run'}
     if($cfg.op -eq 'check'){return}
+    if(!$cfg.offline -and ($cfg.writerClock -isnot [string] -or $cfg.writerClock -cnotmatch '\A(?:0|-?[1-9][0-9]{0,14})\z')){throw 'verifier sample'}
     New-Item -ItemType Directory -Path $slot | Out-Null
     icacls.exe $slot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
     if($LASTEXITCODE){throw 'slot acl'}
     Write-LabFile 'slot.json' ($cfg.slot | ConvertTo-Json -Depth 6 -Compress)
+    if(!$cfg.offline){Write-LabFile 'verifier-ms' $cfg.writerClock}
     foreach($name in $names){
         $out=Join-Path $slot $name
         $user=Get-LocalUser -Name $name

@@ -19,6 +19,7 @@ import { checkOwnership, dataPlan, images, services, tag, type Service } from ".
 import { guard, resources } from "./lab.ts";
 import { seedAuthors, seedRepositories } from "./seed.ts";
 import { pin, publicCert, trial } from "./live-link.ts";
+import { serverIdentity } from "./server-identity.ts";
 import {
   disabledRows,
   loadHistory,
@@ -51,33 +52,19 @@ function exchange(run: string, writer: string) {
   const a = certificate("a"),
     b = certificate("b");
   guard(pin(a) !== pin(b));
-  const out = spawnSync(
-    "/usr/bin/openssl",
-    [
-      "req",
-      "-newkey",
-      "rsa:2048",
-      "-x509",
-      "-noenc",
-      "-keyout",
-      "-",
-      "-out",
-      "-",
-      "-days",
-      "1",
-      "-subj",
-      "/CN=nm-" + run,
-      "-addext",
-      "subjectAltName=IP:" + z.ipv4().parse(writer)
-    ],
-    { encoding: "utf8", timeout: 15000 }
+  const path = join(dir, "verifier-ms");
+  const file = lstatSync(path);
+  guard(
+    file.isFile() &&
+      file.uid === uid &&
+      file.nlink === 1 &&
+      (file.mode & 0o077) === 0 &&
+      file.size > 0 &&
+      file.size <= 16
   );
-  guard(out.status === 0);
-  const idx = out.stdout.indexOf("-----BEGIN CERTIFICATE-----");
-  guard(idx > 0);
-  const cert = publicCert.parse(out.stdout.slice(idx).trim());
+  const { cert, key } = serverIdentity(run, writer, readFileSync(path, "utf8"));
   writeFileSync(join(dir, "server.pem"), cert, { flag: "wx", mode: 0o600, flush: true });
-  return { a, b, cert, key: out.stdout.slice(0, idx), client: z.ipv4().parse(process.env["NM_E03_CLIENT"]) };
+  return { a, b, cert, key, client: z.ipv4().parse(process.env["NM_E03_CLIENT"]) };
 }
 function docker(args: string[], input?: string) {
   const p = spawnSync(join(config, "bin/docker"), ["--host", "unix://" + socket, ...args], {
@@ -384,7 +371,9 @@ async function test() {
         const home = "/home/nm-lab-writer";
         const release = home + "/nm348-e02-ff2";
         // 只向服务账号的固定入口交付当轮应用连接。数据库管理员、Docker 和宿主环境不随行。
+        stage = "certificate";
         const tls = scope === "e03" ? exchange(run, z.ipv4().parse(process.argv[3])) : undefined;
+        stage = "origin";
         releasable = !tls;
         const args = [
           "-n",

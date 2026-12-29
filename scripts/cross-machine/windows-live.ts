@@ -3,47 +3,22 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：在 Windows 普通测试账号的交互桌面安装并首配，独立通过 Edge 和 MCP 完成单书只读验收。
  */
-import { spawnSync } from "node:child_process";
-import { X509Certificate } from "node:crypto";
+import { clientIdentity } from "./client-identity.ts";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { connect, createSecureContext } from "node:tls";
+import { connect } from "node:tls";
 import { checkedBytes, directory, inspect, readRegistration } from "../native/files.ts";
 import { offlineDiscovery } from "./client.ts";
 import { desktopRoot, install, pair, verifyMachine } from "./desktop.ts";
-import { codes, sample, type Actor } from "./fixture.ts";
+import { codes } from "./fixture.ts";
 import { guard, inventory, owner, type Check } from "./lab.ts";
-import { identifiers, link, peer, pin, port, publicCert, trial } from "./live-link.ts";
+import { beginDesktop, link, peer, pin, port, publicCert, tlsPolicy, trial } from "./live-link.ts";
 import { enrollment, permission, exerciseWorkbench } from "./workbench.ts";
 import { paired } from "./batch-policy.ts";
 import { digest } from "../native/package.ts";
-
-function ephemeral(actor: Actor) {
-  const cmd = `$ErrorActionPreference='Stop'
-$rsa=[System.Security.Cryptography.RSACng]::new(2048)
-$req=[System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=nm-test-client-${actor}',$rsa,[System.Security.Cryptography.HashAlgorithmName]::SHA256,[System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
-$now=[DateTimeOffset]::UtcNow
-$c=$req.CreateSelfSigned($now.AddMinutes(-1),$now.AddHours(1))
-[Console]::WriteLine([Convert]::ToBase64String($c.RawData))
-[Console]::WriteLine([Convert]::ToBase64String($c.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx,'')))
-$c.Dispose()
-$rsa.Dispose()`;
-  const result = spawnSync(
-    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", cmd],
-    { timeout: 20000, windowsHide: true, encoding: "utf8" }
-  );
-  guard(result.status === 0);
-  const [pub, pfx, ...rest] = result.stdout.trim().split(/\r?\n/u);
-  guard(pub && pfx && !rest.length);
-  const cert = publicCert.parse(new X509Certificate(Buffer.from(pub, "base64")).toString().trim());
-  const bundle = Buffer.from(pfx, "base64");
-  createSecureContext({ pfx: bundle, passphrase: "" });
-  return { cert, bundle };
-}
 
 let report: (stage: string) => void = () => undefined;
 let stage = "machine";
@@ -94,13 +69,14 @@ async function main() {
     return;
   }
   report("identity");
-  const { cert, bundle } = ephemeral(key);
+  const writerTime = checkedBytes(join(root, "verifier-ms")).toString("utf8");
+  const { cert, bundle } = clientIdentity(key, writerTime);
   writeFileSync(join(dir, "client.pem"), cert, { flag: "wx", flush: true });
   report("waiting");
   const path = join(root, "server.pem");
-  const until = Date.now() + 25 * 60_000;
+  const until = performance.now() + 25 * 60_000;
   while (!inspect(path)) {
-    guard(Date.now() < until);
+    guard(performance.now() < until);
     await delay(500);
   }
   const server = publicCert.parse(checkedBytes(path).toString("utf8").trim());
@@ -111,9 +87,7 @@ async function main() {
     pfx: bundle,
     passphrase: "",
     ca: server,
-    minVersion: "TLSv1.3",
-    maxVersion: "TLSv1.3",
-    rejectUnauthorized: true
+    ...tlsPolicy
   });
   try {
     await once(socket, "secureConnect", { signal: AbortSignal.timeout(15000) });
@@ -122,15 +96,7 @@ async function main() {
     report("ready");
     wire.send("ready");
     try {
-      const { tenant, account, project, chapter, denied } = identifiers.parse(await wire.read("begin"));
-      const workspace = "nm-" + key + "-" + run;
-      const author = {
-        tenant,
-        account,
-        workspace,
-        email: workspace + "@example.invalid",
-        book: { ...sample(run, key), project, chapter }
-      };
+      const { author, denied } = beginDesktop(run, key, await wire.read("begin"));
       report("codes");
       wire.send("installed");
       const input = codes.parse(await wire.read("codes"));

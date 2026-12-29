@@ -6,8 +6,8 @@
 import { X509Certificate } from "node:crypto";
 import type { TLSSocket } from "node:tls";
 import { z } from "zod";
-import { guard } from "./lab.ts";
-import type { Actor } from "./fixture.ts";
+import { activationDelay, guard } from "./lab.ts";
+import { sample, type Actor } from "./fixture.ts";
 
 export const port = 43628;
 export const trial = z.string().regex(/^[a-f0-9]{24}$/u);
@@ -20,6 +20,20 @@ export const identifiers = z
     denied: z.tuple([z.uuid(), z.uuid()])
   })
   .refine((x) => new Set([x.project, ...x.denied]).size === 3);
+
+// 握手后仅接收当轮标识。样书与账号仍由桌面按相同约定独立计算。
+export function beginDesktop(run: string, key: Actor, body: unknown) {
+  const { tenant, account, project, chapter, denied } = identifiers.parse(body);
+  const workspace = "nm-" + key + "-" + run;
+  const author = {
+    tenant,
+    account,
+    workspace,
+    email: workspace + "@example.invalid",
+    book: { ...sample(run, key), project, chapter }
+  };
+  return { author, denied };
+}
 export const publicCert = z
   .string()
   .max(4096)
@@ -27,6 +41,20 @@ export const publicCert = z
 export function pin(cert: string): string {
   return new X509Certificate(publicCert.parse(cert)).fingerprint256;
 }
+// 核实交换的叶证书确实按本轮样本签发。最终仍由双方的 TLS 栈根据各自的时钟验签。
+export function certificateDelay(cert: string, sample: number, current: number) {
+  const leaf = new X509Certificate(publicCert.parse(cert));
+  const from = leaf.validFromDate.getTime(),
+    until = leaf.validToDate.getTime();
+  const second = Math.floor(sample / 1000) * 1000;
+  guard(from === second - 60_000 && until === second + 3_600_000);
+  return activationDelay(from, until, current);
+}
+export const tlsPolicy = {
+  minVersion: "TLSv1.3",
+  maxVersion: "TLSv1.3",
+  rejectUnauthorized: true
+} as const;
 export function peer(socket: TLSSocket, address: string): string {
   guard(socket.authorized && socket.remoteAddress === address && socket.getProtocol() === "TLSv1.3");
   guard(!socket.isSessionReused());

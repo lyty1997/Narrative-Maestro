@@ -11,7 +11,7 @@ import postgres from "postgres";
 import { z } from "zod";
 import { actors, type Actor, type Dataset } from "./fixture.ts";
 import { guard } from "./lab.ts";
-import { link, peer, pin, port, publicCert, type Wire } from "./live-link.ts";
+import { link, peer, pin, port, publicCert, tlsPolicy, type Wire } from "./live-link.ts";
 import { references, referenceHash, type Refs } from "./removal-history.ts";
 import { receive } from "./origin-control.ts";
 import { completion, type Proof } from "./batch-policy.ts";
@@ -40,9 +40,7 @@ export async function connectDesktops(
       cert: c.cert,
       ca: [c.a, c.b],
       requestCert: true,
-      rejectUnauthorized: true,
-      minVersion: "TLSv1.3",
-      maxVersion: "TLSv1.3",
+      ...tlsPolicy,
       handshakeTimeout: 5000
     },
     (socket) => {
@@ -67,10 +65,10 @@ export async function connectDesktops(
     for (const s of sockets) s.destroy();
   }
   try {
-    const end = Date.now() + 300000;
+    const end = performance.now() + 300000;
     while (sessions.size < 2) {
       failure.signal.throwIfAborted();
-      guard(Date.now() < end);
+      guard(performance.now() < end);
       await delay(250, undefined, { signal });
     }
     server.close();
