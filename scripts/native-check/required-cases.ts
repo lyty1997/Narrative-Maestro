@@ -68,7 +68,29 @@ const integration = {
     "SSH Web only permits author operations with their exact verbs, ids and query forms",
     "SSH Web multiplexes streams, blocks header injection and revokes a live session"
   ),
-  "integration/web-worker": suite(1, "同源页面复用 Worker 登录，窗口不接收会话引用，注销后不沿用旧引用"),
+  "integration/web-worker": suite(
+    2,
+    "同源页面复用 Worker 登录，窗口不接收会话引用，注销后不沿用旧引用",
+    "退出结果未知只允许原轮次继续，换页、重建 Worker 和再次登录都不能代办"
+  ),
+  "integration/api-writer-generate": suite(
+    20,
+    "工作台在实际交付前复核原作者登录 正常",
+    ...[
+      "草稿正常",
+      "草稿过期",
+      "会话过期",
+      "空间变化",
+      "作者变化",
+      "复核异常",
+      "慢读",
+      "设备移除",
+      "并发注销",
+      "背压中注销",
+      "复核中注销",
+      "结束前过期"
+    ].map((condition) => "工作台在实际交付前复核原作者登录 " + condition)
+  ),
   "integration/web-channel": suite(
     5,
     "P02 rejects client targets, ambiguous routes, inactive and ownerless registrations",
@@ -76,7 +98,8 @@ const integration = {
     "P02 enforces the chunk boundary and releases a failed stream"
   ),
   "integration/web-contexts": suite(
-    5,
+    6,
+    "P06 原注销确认有界且重复核对不续期，不能挤占新登录",
     "P06 keeps pre-login references read-disabled and atomically rotates once",
     "P06 does not share author state across channels or resurrect a logged-out browser",
     "P06 rejects wrong owners, wrong tenants, stale CSRF and a late login"
@@ -97,6 +120,15 @@ const cleanup = suite(
 );
 
 const unit = {
+  "web/auth-feature-api": suite(
+    3,
+    "Auth feature typed API 工作台由原退出轮次跨消息端口续办，后续对账失败不再发送注销"
+  ),
+  "web/auth-session-controller": suite(
+    19,
+    "Auth session controller 工作台失去原登录引用时，匿名 401 不能证明主动退出成功",
+    "Auth session controller 被动过期的对账断线后只复核登录，不主动注销原委托"
+  ),
   "scripts/batch-lifetime": suite(
     14,
     "一次停机只转发一次，独立进程组退出且保留现场 取消先到",
@@ -293,7 +325,10 @@ const db = {
   "db-integration/author-setup": suite(1, "仅指定原站本人可签发，双击只交付一次，补发失效且已设密不可覆盖"),
   "db-integration/web-author": suite(1, "工作台登录只消费本设备归属的一次性设置码，换号并可重新登录"),
   "db-integration/web-workbench": suite(
-    2,
+    5,
+    "工作台跨页退出与原登录八小时委托的 MCP 取材 未送达",
+    "工作台跨页退出与原登录八小时委托的 MCP 取材 回执丢失",
+    "工作台跨页退出与原登录八小时委托的 MCP 取材 自然过期",
     "工作台编辑与原站差分，真实租约冲突跨 Worker 仍为 423",
     "分段验收在同一设备重登，生产额度拒绝、模拟争锁、恢复生产后仍拒绝"
   ),

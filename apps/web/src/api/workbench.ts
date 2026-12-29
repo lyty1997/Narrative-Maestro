@@ -10,7 +10,11 @@ export function isWorkbench() {
     typeof window !== "undefined" && /^http:\/\/nm-[a-f0-9]{32}\.localhost:\d+$/u.test(window.location.origin)
   );
 }
-export async function workbenchFetch(path: string, init: RequestInit): Promise<Response> {
+export async function workbenchFetch(
+  path: string,
+  init: RequestInit,
+  logoutEpoch?: string
+): Promise<Response> {
   if (!isWorkbench()) return globalThis.fetch(path, init);
   if (typeof SharedWorker === "undefined" || !window.isSecureContext)
     throw new TypeError("当前浏览器不支持工作台");
@@ -61,7 +65,9 @@ export async function workbenchFetch(path: string, init: RequestInit): Promise<R
         path,
         method: init.method ?? "GET",
         headers: Object.fromEntries(new Headers(init.headers)),
-        body: init.body
+        body: init.body,
+        // 仅在同源页面和 Worker 间核对本次退出，绝不向 HTTP 或 SSH 增加凭据或请求头。
+        ...(logoutEpoch && { logoutEpoch })
       },
       [port2]
     );

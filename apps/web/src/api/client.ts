@@ -570,7 +570,8 @@ function buildHeaders(prepared: PreparedRequest, csrfToken: string | undefined):
 async function fetchOnce(
   prepared: PreparedRequest,
   csrfToken?: string,
-  signal: AbortSignal | undefined = prepared.context.signal
+  signal: AbortSignal | undefined = prepared.context.signal,
+  logoutEpoch?: UUIDv7
 ): Promise<Response> {
   const init: RequestInit = {
     method: prepared.method,
@@ -584,12 +585,16 @@ async function fetchOnce(
     init.body = prepared.bodyText;
   }
   prepared.assertActive?.("sending");
-  return fetchBeforeResponse(prepared.path, init);
+  return fetchBeforeResponse(prepared.path, init, logoutEpoch);
 }
 
-async function fetchBeforeResponse(input: string, init: RequestInit): Promise<Response> {
+async function fetchBeforeResponse(
+  input: string,
+  init: RequestInit,
+  logoutEpoch?: UUIDv7
+): Promise<Response> {
   try {
-    return await workbenchFetch(input, init);
+    return await workbenchFetch(input, init, logoutEpoch);
   } catch (cause: unknown) {
     const signal = init.signal;
     if (signal?.aborted === true) {
@@ -1205,7 +1210,12 @@ export async function requestAuthLifecycleJson<
     prepared.context.signal === undefined ? [capability.signal] : [capability.signal, prepared.context.signal]
   );
   return runWithinAuthTransition(capability, async () => {
-    const response = await fetchOnce(prepared, undefined, signal);
+    const response = await fetchOnce(
+      prepared,
+      undefined,
+      signal,
+      capability.kind === "logout" ? capability.epochId : undefined
+    );
     try {
       if (!response.ok) {
         throw await apiErrorFromResponse(response);

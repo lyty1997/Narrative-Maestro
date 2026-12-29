@@ -25,5 +25,5 @@ export async function webDevice(f: CliFixture) {
     instance: "trial",
     generation: "1"
   };
-  return { a, binding, setup, email, password };
+  return { a, binding, setup, email, password, device: d };
 }

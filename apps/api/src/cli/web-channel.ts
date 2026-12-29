@@ -35,6 +35,8 @@ export interface WebBinding {
 export interface WebExchange {
   readonly trace: string;
   readonly binding?: WebBinding;
+  /** 仅由本次 deliver 创建。鉴权通过后仍须逐段核实原登录，注销同时取消背压等待。 */
+  readonly protect?: (lifetime: AbortSignal, verify: () => Promise<void>) => void;
   readonly input?: {
     channel: WebChannel;
     method: string;
@@ -161,18 +163,28 @@ export async function openWebChannel(
         await check(request);
         request.throwIfAborted();
         let response: Parameters<WebExchange["respond"]> | undefined;
+        let delivery = request;
+        let checkSession: (() => Promise<void>) | undefined;
         const meta = exchange && {
           ...exchange,
           binding: owner,
           trace: exchange.trace,
+          protect(lifetime: AbortSignal, verifySession: () => Promise<void>) {
+            requireValid(!response && !checkSession);
+            delivery = AbortSignal.any([request, lifetime]);
+            checkSession = verifySession;
+          },
           respond(...args: Parameters<WebExchange["respond"]>) {
             requireValid(!response);
             response = args;
           }
         };
         let sent = false;
-        // 响应头与首段正文同样要经过归属复核。
-        const publish = () => {
+        // 写出前才确认登录。不能在路由开始、设备查询或上一段背压等待之前预支本次权限。
+        const publish = async () => {
+          await check(delivery);
+          if (checkSession) await checkSession();
+          delivery.throwIfAborted();
           if (exchange && !sent) {
             requireValid(!!response);
             exchange.respond(...response);
@@ -181,15 +193,13 @@ export async function openWebChannel(
         };
         for await (const chunk of route.read(request, meta)) {
           requireValid(chunk.byteLength > 0 && chunk.byteLength <= 65536);
-          await check(request);
-          request.throwIfAborted();
-          publish();
-          await write(chunk, request);
-          request.throwIfAborted();
+          await publish();
+          delivery.throwIfAborted();
+          await write(chunk, delivery);
+          delivery.throwIfAborted();
           idle.refresh();
         }
-        await check(request);
-        publish();
+        await publish();
       } finally {
         clearTimeout(idle);
         finished.abort();

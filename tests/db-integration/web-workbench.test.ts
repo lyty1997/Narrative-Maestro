@@ -4,9 +4,11 @@
  * 文件摘要：由生产装配、真实工作台登录、PG 与 Valkey 对照原站和跨机编辑及争锁结果。
  */
 import crypto from "node:crypto";
+import { once } from "node:events";
+import { PassThrough } from "node:stream";
 import { it, expect } from "vitest";
 import { z } from "zod";
-import { createUuidV7 as uuid, WEB_LOGIN, WEB_LOGOUT, WEB_ME } from "@narrative-maestro/shared";
+import { createUuidV7 as uuid, WEB_LOGIN, WEB_LOGOUT, WEB_ME, WEB_REF } from "@narrative-maestro/shared";
 import { createApp } from "../../apps/api/src/app.ts";
 import { buildContainer } from "../../apps/api/src/container.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -14,8 +16,10 @@ import { authorRoute } from "../../apps/api/src/cli/web-adapter.ts";
 import { loopbackFetch, withWorkbenchLink } from "../helpers/workbench-link.ts";
 import { workbenchWorker } from "../helpers/workbench-worker.ts";
 import { openCliFixture } from "./cli-fixture.ts";
+import { entry, grantKey, previewPath, trusted } from "./cli-session-fixture.ts";
 import { webDevice } from "./web-device-fixture.ts";
 import { apiPhase } from "../../scripts/cross-machine/workbench-stages.ts";
+import { stdio } from "../../scripts/native/mcp.ts";
 
 const apiReply = z.object({
   data: z.unknown().optional(),
@@ -24,7 +28,7 @@ const apiReply = z.object({
 });
 const resource = z.object({ id: z.uuid() });
 function windowCall(port: MessagePort) {
-  return async (path: string, method = "GET", input?: object, key?: string) => {
+  return async (path: string, method = "GET", input?: object, key?: string, logoutEpoch = uuid()) => {
     const { port1, port2 } = new MessageChannel();
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -37,7 +41,16 @@ function windowCall(port: MessagePort) {
           resolve(msg.data);
         };
         port.postMessage(
-          { path, method, headers: key ? { "idempotency-key": key } : {}, body: JSON.stringify(input) },
+          {
+            path,
+            method,
+            headers: {
+              ...(key && { "idempotency-key": key }),
+              ...(path.endsWith("/cli-grants") && { "x-maestro-version": "3" })
+            },
+            body: JSON.stringify(input),
+            ...(path === WEB_LOGOUT && { logoutEpoch })
+          },
           [port2]
         );
       });
@@ -51,6 +64,182 @@ function windowCall(port: MessagePort) {
     }
   };
 }
+
+// 在内存中连接真实 MCP stdio 及写作机 v3 入口，只用夹具代替设备上的密钥存储与 SSH。
+async function mcpContext(project: string, read: () => Promise<{ status: number; body: unknown }>) {
+  const input = new PassThrough(),
+    output = new PassThrough();
+  let status = 0;
+  const done = stdio(
+    "1.0.0",
+    async (name, args) => {
+      if (name !== "context" || args["project_id"] !== project) throw Error();
+      const result = await read();
+      status = result.status;
+      const { data, error_code } = apiReply.parse(result.body);
+      return error_code ? { error_code } : data;
+    },
+    input,
+    output
+  );
+  try {
+    const reply = once(output, "data", { signal: AbortSignal.timeout(5000) });
+    input.write(
+      JSON.stringify({
+        id: 1,
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: {
+          name: "maestro_context",
+          arguments: { project_id: project },
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      }) + "\n"
+    );
+    const [chunk] = (await reply) as [Buffer];
+    const { result } = z
+      .object({
+        result: z.object({
+          isError: z.boolean().optional(),
+          structuredContent: z.unknown().optional(),
+          content: z.array(z.object({ text: z.string() })).length(1)
+        })
+      })
+      .parse(JSON.parse(chunk.toString()));
+    const body = apiReply.parse(JSON.parse(result.content[0]?.text ?? ""));
+    if (result.isError) {
+      expect(result.structuredContent === undefined && body.data === undefined).toBe(true);
+      expect(body.error_code).toBe("cli.grant_invalid");
+      expect(status).toBe(401);
+    } else {
+      expect(status).toBe(200);
+      expect(!!body.data && !!result.structuredContent).toBe(true);
+    }
+    return status;
+  } finally {
+    input.end();
+    await done;
+    output.destroy();
+  }
+}
+
+it.skipIf(typeof crypto.argon2 !== "function").each(["未送达", "回执丢失", "自然过期"] as const)(
+  "工作台跨页退出与原登录八小时委托的 MCP 取材 %s",
+  async (fault) => {
+    const f = await openCliFixture();
+    try {
+      const { a, binding, setup, email, password, device } = await webDevice(f);
+      const otherProject = uuid();
+      await f.admin`INSERT INTO projects(id,tenant_id,title,template_id,git_repo_path)
+        VALUES (${otherProject},${a.tenantId},'独立对照','xuanhuan',${otherProject})`;
+      const routes = (["GET", "POST"] as const).map((method) =>
+        authorRoute(method, f.browser.fetch, f.browser.session)
+      );
+      await withWorkbenchLink(
+        routes,
+        () => binding,
+        async ({ site }) => {
+          const send = loopbackFetch(site);
+          let original: string | null = null;
+          let retries = 0;
+          let same = false;
+          const open = workbenchWorker(async (path, init) => {
+            if (path !== WEB_LOGOUT) return send(path, init);
+            const ref = new Headers(init.headers).get(WEB_REF);
+            if (++retries === 1) {
+              original = ref;
+              if (fault === "回执丢失") {
+                const received = await send(path, init);
+                await received.arrayBuffer();
+              }
+              throw Error("模拟丢失");
+            }
+            same = !!original && ref === original;
+            return send(path, init);
+          });
+          const first = open(),
+            second = open(),
+            independent = workbenchWorker(send)();
+          const one = windowCall(first.port1),
+            resume = windowCall(second.port1),
+            other = windowCall(independent.port1);
+          try {
+            expect((await one(WEB_LOGIN, "POST", { email, password, setup_code: setup })).status).toBe(200);
+            expect((await other(WEB_LOGIN, "POST", { email, password })).status).toBe(200);
+            const grant = async (call: typeof one, project: string) => {
+              const p = entry("codex", "independent");
+              const request = (op: string, fields: object = {}) =>
+                trusted(f, device)({ ...p.frame(op, fields), v: 3 });
+              expect((await request("pair.begin", { pair_code: p.code, mode: "independent" })).status).toBe(
+                201
+              );
+              const created = await call(
+                "/api/v1/projects/" + project + "/cli-grants",
+                "POST",
+                {
+                  ...p.grant,
+                  expected_grant_id: null,
+                  period: { hours: 8 }
+                },
+                grantKey()
+              );
+              expect(created.status).toBe(201);
+              return () => mcpContext(project, () => request("context"));
+            };
+            const originalRead = await grant(one, a.project);
+            const independentRead = await grant(other, otherProject);
+            expect(await originalRead()).toBe(200);
+            expect(await independentRead()).toBe(200);
+            if (fault === "未送达") {
+              const refused = await one(previewPath, "POST", { pair_code: entry().code });
+              expect([refused.status, refused.error_code]).toEqual([401, "cli.grant_invalid"]);
+              expect((await resume(WEB_ME)).status).toBe(200);
+            }
+            if (fault === "自然过期") {
+              const updated =
+                await f.admin`UPDATE sessions s SET expires=clock_timestamp()-interval '1 second'
+              FROM cli_grants g WHERE g.project_id=${a.project} AND s.user_id=g.user_id
+                AND g.session_digest=encode(sha256(convert_to(s.session_token,'UTF8')),'hex')`;
+              expect(updated.count).toBe(1);
+              expect((await resume(WEB_ME)).status).toBe(401);
+              expect(await originalRead()).toBe(200);
+              expect(retries).toBe(0);
+            } else {
+              const epoch = uuid();
+              await expect(one(WEB_LOGOUT, "POST", undefined, undefined, epoch)).rejects.toThrow(
+                "未收到响应"
+              );
+              expect(await originalRead()).toBe(fault === "未送达" ? 200 : 401);
+              first.port1.close();
+              first.port2.close();
+              expect((await resume(WEB_LOGOUT, "POST", undefined, undefined, epoch)).status).toBe(200);
+              expect((await resume(WEB_ME)).status).toBe(401);
+              expect(await originalRead()).toBe(401);
+              expect([retries, same]).toEqual([2, true]);
+            }
+            expect((await other(WEB_ME)).status).toBe(200);
+            expect(await independentRead()).toBe(200);
+            const [row] =
+              await f.admin`SELECT count(*)::int AS total, count(revoked_at)::int AS revoked FROM cli_grants
+            WHERE project_id IN (${a.project},${otherProject}) AND period_kind='creation'`;
+            expect(row).toMatchObject({ total: 2, revoked: fault === "自然过期" ? 0 : 1 });
+          } finally {
+            for (const page of [first, second, independent]) {
+              page.port1.close();
+              page.port2.close();
+            }
+          }
+        }
+      );
+    } finally {
+      await f.close();
+    }
+  },
+  20000
+);
 
 it.skipIf(typeof crypto.argon2 !== "function")(
   "工作台编辑与原站差分，真实租约冲突跨 Worker 仍为 423",

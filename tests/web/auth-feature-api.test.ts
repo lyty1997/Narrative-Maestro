@@ -5,6 +5,8 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WEB_CSRF, WEB_LOGIN, WEB_LOGOUT, WEB_REF } from "@narrative-maestro/shared";
+import { workbenchWorker } from "../helpers/workbench-worker.ts";
 
 import {
   getDefaultAuthEpochCoordinator,
@@ -68,6 +70,69 @@ afterEach(async () => {
 });
 
 describe("Auth feature typed API", () => {
+  it("工作台由原退出轮次跨消息端口续办，后续对账失败不再发送注销", async () => {
+    const coordinator = getDefaultAuthEpochCoordinator();
+    await coordinator.start();
+    let attempts = 0;
+    const open = workbenchWorker((path, init) => {
+      const ref = new Headers(init.headers).get(WEB_REF);
+      if (path === WEB_LOGOUT) {
+        if (ref !== "author" || init.body !== undefined) throw Error();
+        if (++attempts === 1) return Promise.reject(Error("offline"));
+        return Promise.resolve(success({ ok: true }));
+      }
+      const response =
+        path === WEB_LOGIN
+          ? success({ user_id: USER_ID })
+          : path === WEB_CSRF
+            ? success({ csrf_token: "proof" })
+            : ref
+              ? success(SESSION)
+              : expired();
+      if (path === WEB_LOGIN || (path === WEB_CSRF && !ref))
+        response.headers.set(WEB_REF, path === WEB_LOGIN ? "author" : "anon");
+      return Promise.resolve(response);
+    });
+    const page = open();
+    vi.stubGlobal("window", {
+      location: { origin: "http://nm-" + "a".repeat(32) + ".localhost:12345" },
+      isSecureContext: true
+    });
+    vi.stubGlobal(
+      "SharedWorker",
+      class extends EventTarget {
+        readonly port = page.port1;
+      }
+    );
+    const context = { traceId: TRACE_ID };
+    try {
+      await coordinator.runTransition("login", async (capability) => {
+        await submitDevLogin({ email: "a@example.test", password: "test-only" }, context, capability);
+        expect(await reconcileCurrentAuthSession(context, capability)).toEqual(SESSION);
+        capability.commitSettled();
+      });
+      await coordinator.runTransition("logout", async (capability) => {
+        await expect(submitLogout(context, capability)).rejects.toThrow();
+      });
+      const epoch = coordinator.currentMarker().epoch_id;
+      await coordinator.resumeTransition(epoch, async (capability) => {
+        await submitLogout(context, capability);
+        // 模拟页面在收到注销响应、完成 /me 对账前退出。
+      });
+      await coordinator.resumeTransition(epoch, async (capability) => {
+        await submitLogout(context, capability);
+        await expect(reconcileCurrentAuthSession(context, capability)).rejects.toMatchObject({
+          errorCode: "auth.session_expired"
+        });
+        capability.commitSettled();
+      });
+      expect(attempts).toBe(2);
+    } finally {
+      page.port1.close();
+      page.port2.close();
+    }
+  });
+
   it("login capability 只发一次 credentials POST，随后 auth/me 校验并提交 settled", async () => {
     const calls: { input: string; method: string; body: string | undefined }[] = [];
     vi.stubGlobal(

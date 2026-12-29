@@ -4,6 +4,7 @@
  * 文件摘要：验证 Writer generate HTTP/SSE 边界、短重放与客户端 detach 语义。
  */
 
+import { EventEmitter, once } from "node:events";
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -16,9 +17,20 @@ import type {
   WriterGenerationObserver,
   WriterGenerationService
 } from "@narrative-maestro/core";
-import { WriterSseChunkSchema, type WriterSseChunk } from "@narrative-maestro/shared";
+import {
+  WriterSseChunkSchema,
+  type WriterSseChunk,
+  WEB_CSRF,
+  WEB_LOGIN,
+  WEB_LOGOUT,
+  WEB_REF,
+  createUuidV7
+} from "@narrative-maestro/shared";
+import { z } from "zod";
 
-import { createApp } from "../../apps/api/src/app.ts";
+import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
+import { openWebChannel } from "../../apps/api/src/cli/web-channel.ts";
+import { authorRoute } from "../../apps/api/src/cli/web-adapter.ts";
 import {
   createUnexpectedMaterialService,
   createUnexpectedChapterService
@@ -80,7 +92,7 @@ const ruleService: RuleService = {
 };
 const config = loadAppConfig({ NODE_ENV: "test" });
 
-function buildApp(writerGenerationService: WriterGenerationService) {
+function buildApp(writerGenerationService: WriterGenerationService, overrides: Partial<AppDeps> = {}) {
   return createApp({
     materialService: createUnexpectedMaterialService(),
     authService,
@@ -98,7 +110,8 @@ function buildApp(writerGenerationService: WriterGenerationService) {
     directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService,
     reviewerService: createUnexpectedReviewerService(),
-    config
+    config,
+    ...overrides
   });
 }
 
@@ -144,6 +157,262 @@ function successfulTerminal() {
     usageEventIds: [USAGE_ID]
   };
 }
+
+async function streamSuccess(observer: WriterGenerationObserver) {
+  await observer.onEvent({ type: "progress", taskId: TASK_ID, stage: "queued" });
+  await observer.onEvent({
+    type: "content",
+    taskId: TASK_ID,
+    text: "正文",
+    contentOffset: 2
+  });
+  await observer.onEvent({
+    type: "usage",
+    taskId: TASK_ID,
+    attempt: {
+      callId: CALL_ID,
+      usageEventId: USAGE_ID,
+      attemptNo: 1,
+      attemptStatus: "succeeded",
+      providerFamily: "mock",
+      modelUsed: "mock-writer",
+      inputTokens: 20,
+      outputTokens: 2,
+      cacheHitTokens: 0,
+      cacheCreationTokens: 0,
+      costMicrounits: 0,
+      currency: "CNY"
+    }
+  });
+  await observer.onEvent({ type: "progress", taskId: TASK_ID, stage: "completed" });
+  await observer.onEvent({ type: "terminal", taskId: TASK_ID, outcome: successfulTerminal() });
+}
+
+// 真实登录路由、API 中间件和 Writer 映射器。只替代底层身份、稿件存储与模型。
+async function authorDelivery(mode: string) {
+  const identity = {
+    instance: "fixture",
+    generation: "one",
+    device: "test",
+    fingerprint: "one",
+    account: user.id,
+    tenant: tenant.id
+  };
+  const token = "wm." + createUuidV7();
+  let allowed = true,
+    registered = true,
+    firstDelivered = false,
+    ends = 0,
+    starts = 0,
+    drafts = 0;
+  const gate = new EventEmitter();
+  const timeout = AbortSignal.timeout(3000);
+  const blocked = mode === "慢读" || mode === "背压中注销" || mode === "复核中注销";
+  let interrupted = false;
+  let generation: Promise<void> | undefined;
+  const app = buildApp(
+    {
+      startGeneration: (_ctx, _req, _command, _id, observer) => {
+        starts++;
+        let acknowledge: (() => void) | undefined;
+        const ready = new Promise<void>((resolve) => {
+          acknowledge = resolve;
+        });
+        generation = ready.then(() => streamSuccess(observer));
+        return Promise.resolve({
+          kind: "started",
+          taskId: TASK_ID,
+          completion: generation,
+          acknowledge() {
+            acknowledge?.();
+          }
+        });
+      },
+      close: () => Promise.resolve()
+    },
+    {
+      authService: {
+        ...authService,
+        startWebSession: () =>
+          Promise.resolve({ sessionToken: token, userId: user.id, expires: new Date(Date.now() + 60000) }),
+        resolveSession: (t) => {
+          if (t !== token || !allowed) return Promise.resolve(null);
+          if (mode === "空间变化" && firstDelivered)
+            return Promise.resolve({ user, tenant: { ...tenant, id: createUuidV7() } });
+          if (mode === "作者变化" && firstDelivered)
+            return Promise.resolve({ tenant, user: { ...user, id: createUuidV7() } });
+          if (mode === "复核异常" && firstDelivered) return Promise.reject(Error("模拟读取异常"));
+          if (mode === "复核中注销" && firstDelivered) {
+            // 即使查询快照仍返回原作者，等待期间已确认的注销也必须优先。
+            const resume = once(gate, "resume", { signal: timeout });
+            gate.emit("blocked");
+            return resume.then(() => ({ user, tenant }));
+          }
+          return Promise.resolve({ user, tenant });
+        },
+        endSession: (t) => {
+          if (t !== token) return reject();
+          ends++;
+          allowed = false;
+          return Promise.resolve();
+        }
+      },
+      valkeyClient: { eval: () => Promise.resolve([1, 0]) },
+      chapterService: {
+        ...chapterService,
+        getDraft: () => {
+          drafts++;
+          if (mode === "草稿过期") allowed = false;
+          return Promise.resolve({
+            id: CHAPTER_ID,
+            draftRevision: 1,
+            draftSessionId: TASK_ID,
+            draftContentTemp: "样例",
+            draftUpdatedAt: now,
+            draftBaseChapterRevision: 1,
+            draftBaseGitRef: null
+          });
+        }
+      }
+    }
+  );
+  const connection = new AbortController();
+  const channel = await openWebChannel(
+    { operation_id: createUuidV7(), origin_id: "c".repeat(32), local_port: 23456 },
+    connection.signal,
+    () => Promise.resolve(registered ? identity : undefined),
+    (["GET", "POST"] as const).map((method) => authorRoute(method, (req) => app.fetch(req), config.session))
+  );
+  let ref = "",
+    csrf = "";
+  async function call(
+    path: string,
+    method = "GET",
+    body = "",
+    onData?: (bytes: Uint8Array, signal: AbortSignal) => Promise<void>,
+    respond?: (status: number) => void
+  ) {
+    let status = 0,
+      text = "";
+    await channel.deliver(
+      channel.reply.channel_id,
+      method,
+      path,
+      connection.signal,
+      (part, signal) => {
+        if (onData) return onData(part, signal);
+        text += Buffer.from(part).toString();
+        return Promise.resolve();
+      },
+      {
+        trace: createUuidV7(),
+        input: {
+          channel,
+          path,
+          method,
+          headers: {
+            [WEB_REF]: ref,
+            "x-csrf-token": csrf,
+            ...(path.endsWith("/generate") && { "idempotency-key": "chapter.generate:" + createUuidV7() })
+          },
+          body: Buffer.from(body)
+        },
+        respond(code, headers) {
+          respond?.(code);
+          status = code;
+          if (headers[WEB_REF]) ref = headers[WEB_REF];
+        }
+      }
+    );
+    if (path === WEB_CSRF)
+      csrf = z.object({ data: z.object({ csrf_token: z.string() }) }).parse(JSON.parse(text)).data.csrf_token;
+    return status;
+  }
+  try {
+    expect(await call(WEB_CSRF)).toBe(200);
+    expect(
+      await call(WEB_LOGIN, "POST", JSON.stringify({ email: user.email, password: createUuidV7() }))
+    ).toBe(200);
+    expect(await call(WEB_CSRF)).toBe(200);
+    const root = "/api/v1/chapters/" + CHAPTER_ID;
+    const statuses: number[] = [],
+      received: string[] = [];
+    const draft = mode.startsWith("草稿");
+    const entered = blocked ? once(gate, "blocked", { signal: timeout }) : undefined;
+    const reading = call(
+      root + (draft ? "/draft" : "/generate"),
+      draft ? "GET" : "POST",
+      draft ? "" : requestBody(),
+      async (bytes, signal) => {
+        if (draft) {
+          received.push("draft");
+          return;
+        }
+        const raw = Buffer.from(bytes).toString();
+        const frame = WriterSseChunkSchema.parse(JSON.parse(raw.slice("data: ".length)));
+        received.push(frame.type);
+        if (mode === "结束前过期" && frame.type === "done") allowed = false;
+        if (received.length !== 1) return;
+        firstDelivered = true;
+        // 让后续内容在上游已排队，再改变原登录或设备的状态。
+        if (mode === "会话过期") allowed = false;
+        if (mode === "设备移除") registered = false;
+        if (mode === "并发注销") expect(await call(WEB_LOGOUT, "POST")).toBe(200);
+        if (mode === "慢读" || mode === "背压中注销") {
+          const resume = once(gate, "resume", { signal: AbortSignal.any([timeout, signal]) });
+          gate.emit("blocked");
+          try {
+            await resume;
+          } finally {
+            interrupted = signal.aborted;
+          }
+        }
+      },
+      (status) => {
+        statuses.push(status);
+      }
+    );
+    const checked =
+      mode === "正常" || mode === "草稿正常"
+        ? expect(reading).resolves.toBe(200)
+        : expect(reading).rejects.toThrow();
+    if (entered) {
+      await entered;
+      expect(received).toEqual(["progress"]);
+      if (mode === "慢读") allowed = false;
+      else expect(await call(WEB_LOGOUT, "POST")).toBe(200);
+      if (mode !== "背压中注销") gate.emit("resume");
+    }
+    await checked;
+    expect(timeout.aborted).toBe(false);
+    expect(interrupted).toBe(mode === "背压中注销");
+    expect(statuses).toEqual(mode === "草稿过期" ? [] : [200]);
+    const allFrames = ["progress", "content", "usage", "progress", "done"];
+    if (draft) expect(received).toEqual(mode === "草稿正常" ? ["draft"] : []);
+    else expect(received).toEqual(mode === "正常" || mode === "结束前过期" ? allFrames : ["progress"]);
+    expect([starts, drafts, ends]).toEqual([draft ? 0 : 1, draft ? 1 : 0, mode.endsWith("注销") ? 1 : 0]);
+  } finally {
+    gate.emit("resume");
+    connection.abort();
+    channel.close();
+    await generation;
+  }
+}
+it.each([
+  "正常",
+  "草稿正常",
+  "草稿过期",
+  "会话过期",
+  "空间变化",
+  "作者变化",
+  "复核异常",
+  "慢读",
+  "设备移除",
+  "并发注销",
+  "背压中注销",
+  "复核中注销",
+  "结束前过期"
+])("工作台在实际交付前复核原作者登录 %s", authorDelivery);
 
 describe("POST /api/v1/chapters/:chapterId/generate", () => {
   it.each([
@@ -208,33 +477,7 @@ describe("POST /api/v1/chapters/:chapterId/generate", () => {
           acknowledge: () => {
             acknowledged = true;
             void (async () => {
-              await observer.onEvent({ type: "progress", taskId: TASK_ID, stage: "queued" });
-              await observer.onEvent({
-                type: "content",
-                taskId: TASK_ID,
-                text: "正文",
-                contentOffset: 2
-              });
-              await observer.onEvent({
-                type: "usage",
-                taskId: TASK_ID,
-                attempt: {
-                  callId: CALL_ID,
-                  usageEventId: USAGE_ID,
-                  attemptNo: 1,
-                  attemptStatus: "succeeded",
-                  providerFamily: "mock",
-                  modelUsed: "mock-writer",
-                  inputTokens: 20,
-                  outputTokens: 2,
-                  cacheHitTokens: 0,
-                  cacheCreationTokens: 0,
-                  costMicrounits: 0,
-                  currency: "CNY"
-                }
-              });
-              await observer.onEvent({ type: "progress", taskId: TASK_ID, stage: "completed" });
-              await observer.onEvent({ type: "terminal", taskId: TASK_ID, outcome: successfulTerminal() });
+              await streamSuccess(observer);
               completionResolve?.();
             })();
           }

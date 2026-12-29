@@ -444,7 +444,8 @@ export function createAuthSessionController(
           await gateway.logout(context, capability);
         } catch (error: unknown) {
           if (isOwnershipLoss(error)) throw error;
-          if (!isSessionExpired(error)) {
+          // 工作台丢失引用也会变成匿名，不能据此证明原登录已撤权。
+          if (isWorkbench() || !isSessionExpired(error)) {
             transition({
               type: "logout_pending",
               epochId: capability.epochId,
@@ -605,7 +606,7 @@ export function createAuthSessionController(
     resumeLogout(): Promise<void> {
       if (state.kind !== "logout_pending" || stopped) return Promise.resolve();
       const { epochId, reason } = state;
-      return runExclusive(() => performLogout(epochId, reason, false));
+      return runExclusive(() => performLogout(epochId, reason, reason === "session_expired"));
     },
 
     handleSessionExpired(): Promise<void> {

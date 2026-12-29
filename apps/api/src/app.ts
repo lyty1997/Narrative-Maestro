@@ -27,7 +27,7 @@ import type {
 } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
-import { authBoundary } from "./middleware/auth-boundary.ts";
+import { authBoundary, requireAuthorSession } from "./middleware/auth-boundary.ts";
 import { guardCliGrantKeys } from "./lib/idempotency.ts";
 import { csrfProtection } from "./middleware/csrf.ts";
 import { onError } from "./middleware/error-handler.ts";
@@ -78,7 +78,9 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("*", requestContext);
   // body-limit 会替换原始 Request。仅在入口从进程内对象取一次归属，网络请求无法注入。
   app.use("*", async (c, next) => {
-    const binding = browserBinding(c.req.raw);
+    const binding = browserBinding(c.req.raw, (token, owner) =>
+      requireAuthorSession(deps.authService, token, owner)
+    );
     if (binding) c.set("webBinding", binding);
     await next();
   });

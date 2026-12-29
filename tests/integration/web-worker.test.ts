@@ -6,7 +6,77 @@
 
 import { workbenchWorker } from "../helpers/workbench-worker.ts";
 import { expect, it } from "vitest";
-import { WEB_CSRF, WEB_LOGIN, WEB_LOGOUT, WEB_ME, WEB_REF } from "@narrative-maestro/shared";
+import { createUuidV7, WEB_CSRF, WEB_LOGIN, WEB_LOGOUT, WEB_ME, WEB_REF } from "@narrative-maestro/shared";
+
+it("退出结果未知只允许原轮次继续，换页、重建 Worker 和再次登录都不能代办", async () => {
+  const epoch = createUuidV7();
+  let attempts = 0,
+    logins = 0,
+    rotate = false,
+    anonymous = 0;
+  const exits: string[] = [];
+  const fetch = (path: string, init: RequestInit) => {
+    const ref = new Headers(init.headers).get(WEB_REF);
+    const answer = (data: object, next?: string, status = 200) =>
+      Promise.resolve(Response.json({ data }, { status, headers: next ? { [WEB_REF]: next } : {} }));
+    if (path === WEB_CSRF)
+      return answer({ csrf_token: "proof" }, ref && !rotate ? undefined : "anonymous" + String(++anonymous));
+    if (path === WEB_LOGIN) {
+      if (ref !== "anonymous" + String(anonymous) || anonymous <= attempts) throw Error();
+      if (++attempts === 1) return answer({}, undefined, 429);
+      return answer({}, "active" + String(++logins));
+    }
+    if (path === WEB_LOGOUT) {
+      exits.push(ref ?? "");
+      return answer({ ok: exits.length !== 1 });
+    }
+    if (path === WEB_ME) return answer({}, undefined, ref === "active2" ? 200 : 401);
+    throw Error();
+  };
+  const open = workbenchWorker(fetch);
+  const a = open(),
+    b = open(),
+    lost = workbenchWorker(fetch)();
+  function call(page: MessageChannel, path: string, logoutEpoch?: string) {
+    const { port1, port2 } = new MessageChannel();
+    return new Promise<unknown>((resolve) => {
+      port1.onmessage = (e) => {
+        port1.close();
+        resolve(e.data);
+      };
+      page.port1.postMessage({ path, method: path === WEB_ME ? "GET" : "POST", headers: {}, logoutEpoch }, [
+        port2
+      ]);
+    });
+  }
+  try {
+    expect(await call(a, WEB_LOGIN)).toMatchObject({ status: 429 });
+    expect(await call(a, WEB_LOGIN)).toMatchObject({ status: 200 });
+    expect(await call(b, WEB_LOGOUT)).toBeNull();
+    rotate = true;
+    // 同一登录取防伪证明却收到新的匿名引用，不能降级注销。
+    expect(await call(a, WEB_LOGOUT, epoch)).toBeNull();
+    rotate = false;
+    expect(exits).toHaveLength(0);
+    expect(await call(b, WEB_LOGIN)).toBeNull();
+    expect(await call(a, WEB_ME)).toBeNull();
+    expect(await call(b, WEB_LOGOUT, createUuidV7())).toBeNull();
+    expect(await call(lost, WEB_LOGOUT, epoch)).toBeNull();
+    expect(await call(b, WEB_LOGOUT, epoch)).toBeNull();
+    expect(await call(b, WEB_LOGOUT, epoch)).toMatchObject({ status: 200 });
+    expect(await call(a, WEB_LOGOUT, epoch)).toMatchObject({ status: 200 });
+    expect(await call(b, WEB_LOGIN)).toMatchObject({ status: 200 });
+    expect(await call(a, WEB_LOGOUT, epoch)).toBeNull();
+    expect(await call(b, WEB_ME)).toMatchObject({ status: 200 });
+    expect(exits).toEqual(["active1", "active1"]);
+    expect(attempts).toBe(3);
+  } finally {
+    for (const page of [a, b, lost]) {
+      page.port1.close();
+      page.port2.close();
+    }
+  }
+});
 
 it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后不沿用旧引用", async () => {
   const requests: unknown[] = [];
@@ -35,7 +105,8 @@ it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后�
     if (path === WEB_CSRF && !ref) headers.set(WEB_REF, "anonymous");
     if (path === WEB_LOGIN) headers.set(WEB_REF, "author");
     if (malformed && path === WEB_CSRF) return Promise.resolve(Response.json({ data: {} }));
-    const data = path === WEB_CSRF ? { csrf_token: ref ? "rotated" : "first" } : {};
+    const data =
+      path === WEB_CSRF ? { csrf_token: ref ? "rotated" : "first" } : path === WEB_LOGOUT ? { ok: true } : {};
     return Promise.resolve(Response.json({ data }, { headers, status: path === WEB_ME && !ref ? 401 : 200 }));
   };
   const open = workbenchWorker(fetch);
@@ -47,9 +118,10 @@ it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后�
         port1.close();
         resolve(message.data);
       };
-      pages[page]?.port1.postMessage({ method, path, headers: { cookie: "ignored", [WEB_REF]: "ignored" } }, [
-        port2
-      ]);
+      pages[page]?.port1.postMessage(
+        { method, path, logoutEpoch: createUuidV7(), headers: { cookie: "ignored", [WEB_REF]: "ignored" } },
+        [port2]
+      );
     });
   }
   try {

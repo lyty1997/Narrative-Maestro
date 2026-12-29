@@ -19,6 +19,7 @@ import type { MiddlewareHandler } from "hono";
 import type { AuthService } from "@narrative-maestro/core";
 
 import type { AppConfig } from "../config/env.ts";
+import type { WebBinding } from "../cli/web-channel.ts";
 import { AppError } from "../lib/app-error.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -27,6 +28,18 @@ export function matchesSessionEntry(token: string, config: Readonly<AppConfig>, 
   if (bound) return token.startsWith("wm.");
   if (config.selfHostedOrigin) return token.startsWith("or.");
   return !token.startsWith("or.") && !token.startsWith("wm.");
+}
+
+// 已登录请求的准入和持续交付必须复核同一个登录，不按账号寻找其他可用会话。
+export async function requireAuthorSession(auth: AuthService, token: string, binding?: WebBinding) {
+  const resolved = await auth.resolveSession(token);
+  if (
+    resolved === null ||
+    (binding && (binding.account !== resolved.user.id || binding.tenant !== resolved.tenant.id))
+  ) {
+    throw new AppError("auth.session_expired", { logMessage: "session 无效 / 过期 / user 不存在" });
+  }
+  return resolved;
 }
 
 export function authBoundary(
@@ -48,13 +61,7 @@ export function authBoundary(
       )
         throw new AppError("auth.csrf_invalid");
     }
-    const resolved = await authService.resolveSession(token);
-    if (
-      resolved === null ||
-      (binding && (binding.account !== resolved.user.id || binding.tenant !== resolved.tenant.id))
-    ) {
-      throw new AppError("auth.session_expired", { logMessage: "session 无效 / 过期 / user 不存在" });
-    }
+    const resolved = await requireAuthorSession(authService, token, binding);
     c.set("sessionUser", resolved.user);
     c.set("sessionTenant", resolved.tenant);
     // TenantContext 由 owner tenant + user 派生；业务 service 据此设 RLS app.tenant_id / app.user_id。

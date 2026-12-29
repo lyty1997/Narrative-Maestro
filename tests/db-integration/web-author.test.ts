@@ -84,9 +84,19 @@ it.skipIf(typeof crypto.argon2 !== "function")(
       expect((await call(WEB_LOGOUT, ok.ref, "", {})).status).toBe(403);
       expect((await call(WEB_ME, ok.ref)).status).toBe(200);
       const token = csrf((await call(WEB_CSRF, ok.ref)).body);
+      const anonymous = await call(WEB_CSRF);
+      expect((await call(WEB_LOGOUT, "", "", {})).status).toBe(403);
+      expect((await call(WEB_LOGOUT, anonymous.ref, csrf(anonymous.body), {})).status).toBe(403);
+      expect((await call(WEB_ME, ok.ref)).status).toBe(200);
       expect((await call(WEB_LOGOUT, ok.ref, token, {})).status).toBe(200);
       expect((await call(WEB_ME, ok.ref)).status).toBe(401);
-      expect((await login({ email, password })).status).toBe(200);
+      const next = await login({ email, password });
+      expect(next.status).toBe(200);
+      expect((await call(WEB_LOGOUT, ok.ref, csrf(anonymous.body), {})).status).toBe(403);
+      // 原凭据只能确认原注销。相同作者的新登录不能代替原登录或被一并退出。
+      expect((await call(WEB_LOGOUT, ok.ref, token, {})).status).toBe(200);
+      expect((await call(WEB_ME, ok.ref)).status).toBe(401);
+      expect((await call(WEB_ME, next.ref)).status).toBe(200);
       channel.close();
     } finally {
       await f.close();

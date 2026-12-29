@@ -37,10 +37,16 @@ function matches(expected: string | undefined, supplied: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+// 回执只认原连接上的原引用和原防伪证明，既不能还原 Cookie，也不能用于登录或读取。
+function logoutKey(reference: string, csrf: string) {
+  return createHash("sha256").update(reference, "ascii").update("\0").update(csrf).digest("hex");
+}
+
 // 每条连接独占容器。引用只交 Worker，Cookie 只交写作机内部适配器。
 export class WebContexts {
   readonly #channel: WebChannel;
   readonly #entries = new Map<string, Entry>();
+  readonly #receipts = new Map<string, NodeJS.Timeout>();
   #pending = 0;
   constructor(channel: WebChannel) {
     this.#channel = channel;
@@ -49,6 +55,8 @@ export class WebContexts {
       "abort",
       () => {
         for (const key of this.#entries.keys()) this.#forget(key);
+        for (const timer of this.#receipts.values()) clearTimeout(timer);
+        this.#receipts.clear();
       },
       { once: true }
     );
@@ -118,8 +126,32 @@ export class WebContexts {
     if (!matches(this.#entries.get(lookupKey(reference))?.csrf, csrf)) return;
     return this.read(origin, reference);
   }
+  confirmedLogout(origin: string, reference: string, csrf: string): boolean {
+    return (
+      origin === this.#channel.origin &&
+      !this.#channel.signal.aborted &&
+      !!lookupKey(reference) &&
+      !!csrf &&
+      this.#receipts.has(logoutKey(reference, csrf))
+    );
+  }
   logout(origin: string, reference: string, csrf: string): boolean {
     if (!this.write(origin, reference, csrf)) return false;
+    // 此处只在上游注销事务已成功后执行。单独限制回执数量，不能挤占新登录。
+    const key = logoutKey(reference, csrf);
+    if (this.#receipts.size >= 32) {
+      const oldest = this.#receipts.keys().next().value;
+      if (oldest) {
+        clearTimeout(this.#receipts.get(oldest));
+        this.#receipts.delete(oldest);
+      }
+    }
+    this.#receipts.set(
+      key,
+      setTimeout(() => {
+        this.#receipts.delete(key);
+      }, CLI_IDLE_MS).unref()
+    );
     this.#forget(lookupKey(reference));
     return true;
   }

@@ -129,12 +129,45 @@ describe("P06", () => {
       expect(contexts.logout(origin, a.reference, a.csrf)).toBe(true);
       expect(session?.signal.aborted).toBe(true);
       expect(contexts.read(origin, a.reference)).toBeUndefined();
+      expect(contexts.confirmedLogout(origin, a.reference, a.csrf)).toBe(true);
+      expect(contexts.confirmedLogout(origin + "0", a.reference, a.csrf)).toBe(false);
+      expect(contexts.confirmedLogout(origin, a.reference, "wrong")).toBe(false);
+      expect(contexts.confirmedLogout(origin, b.reference, b.csrf)).toBe(false);
+      expect(second.contexts.confirmedLogout(origin, a.reference, a.csrf)).toBe(false);
       expect(contexts.read(origin, b.reference)).toBeDefined();
       first.link.abort();
       expect(contexts.read(origin, b.reference)).toBeUndefined();
+      expect(contexts.confirmedLogout(origin, a.reference, a.csrf)).toBe(false);
     } finally {
       first.link.abort();
       second.link.abort();
+    }
+  });
+  it("原注销确认有界且重复核对不续期，不能挤占新登录", async () => {
+    vi.useFakeTimers();
+    const { contexts, origin, link, start } = await fixture();
+    try {
+      const close = async () => {
+        const row = await contexts.login(origin, start(), "old", () => Promise.resolve(approved));
+        if (!row || !contexts.logout(origin, row.reference, row.csrf)) throw Error();
+        return () => contexts.confirmedLogout(origin, row.reference, row.csrf);
+      };
+      const first = await close();
+      for (let i = 0; i < 31; i++) await close();
+      expect(first()).toBe(true);
+      const last = await close();
+      expect(first()).toBe(false);
+      for (let i = 0; i < 32; i++) start();
+      vi.advanceTimersByTime(CLI_IDLE_MS - 1);
+      expect(last()).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(last()).toBe(false);
+      await close();
+      link.abort();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      link.abort();
+      vi.useRealTimers();
     }
   });
   it("rejects wrong owners, wrong tenants, stale CSRF and a late login", async () => {

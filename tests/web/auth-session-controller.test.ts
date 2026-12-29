@@ -253,6 +253,7 @@ async function createHarness(
 }
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   for (const harness of harnesses.splice(0)) {
     await harness.controller.dispose();
     harness.owner.getSnapshot().client.clear();
@@ -390,6 +391,40 @@ describe("Auth session controller", () => {
       epoch_id: pendingEpoch
     });
     expect(harness.owner.getSnapshot().generation).toBe(1);
+  });
+
+  it("工作台失去原登录引用时，匿名 401 不能证明主动退出成功", async () => {
+    const harness = await createHarness(new FakeOrigin(), "lost-reference", true);
+    vi.stubGlobal("window", { location: { origin: "http://nm-" + "a".repeat(32) + ".localhost:12345" } });
+    harness.gateway.logout.mockRejectedValue(apiError("auth.session_expired"));
+    harness.gateway.reconcile.mockRejectedValue(apiError("auth.session_expired"));
+    await harness.controller.logout();
+    const epoch = harness.coordinator.currentMarker().epoch_id;
+    await harness.controller.resumeLogout();
+    expect(harness.controller.getSnapshot()).toMatchObject({
+      kind: "logout_pending",
+      reason: "logout",
+      epochId: epoch
+    });
+    expect(harness.coordinator.currentMarker()).toMatchObject({ phase: "transitioning", epoch_id: epoch });
+    expect(harness.gateway.logout).toHaveBeenCalledTimes(2);
+    expect(harness.gateway.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("被动过期的对账断线后只复核登录，不主动注销原委托", async () => {
+    const harness = await createHarness(new FakeOrigin(), "expired-retry", true);
+    harness.gateway.reconcile
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(apiError("auth.session_expired"));
+    await harness.controller.handleSessionExpired(apiError("auth.session_expired"));
+    expect(harness.controller.getSnapshot()).toMatchObject({
+      kind: "logout_pending",
+      reason: "session_expired"
+    });
+    await harness.controller.resumeLogout();
+    expect(harness.controller.getSnapshot()).toMatchObject({ kind: "anonymous", reason: "session_expired" });
+    expect(harness.gateway.logout).not.toHaveBeenCalled();
+    expect(harness.gateway.reconcile).toHaveBeenCalledTimes(2);
   });
 
   it("业务 session_expired 进入 logout 类隔离，只以 auth/me 401 证明 anonymous", async () => {

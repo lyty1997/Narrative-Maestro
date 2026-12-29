@@ -11,11 +11,18 @@ import type { WebBinding, WebRoute, WebChannel } from "./web-channel.ts";
 import { WebContexts } from "./web-contexts.ts";
 import type { WorkbenchApi } from "./web-resources.ts";
 
-const requests = new WeakMap<Request, WebBinding | "invalid-csrf">();
-export function browserBinding(req: Request) {
-  const binding = requests.get(req);
-  if (binding === "invalid-csrf") throw new AppError("auth.csrf_invalid");
-  return binding;
+type VerifyAuthor = (token: string, owner: WebBinding) => Promise<unknown>;
+interface BrowserRequest {
+  readonly binding: WebBinding;
+  invalidCsrf?: boolean;
+  verify?: VerifyAuthor;
+}
+const requests = new WeakMap<Request, BrowserRequest>();
+export function browserBinding(req: Request, verify?: VerifyAuthor) {
+  const context = requests.get(req);
+  if (context && verify) context.verify = verify;
+  if (context?.invalidCsrf) throw new AppError("auth.csrf_invalid");
+  return context?.binding;
 }
 const contexts = new WeakMap<WebChannel, WebContexts>();
 function cookie(res: Response, key: string) {
@@ -40,6 +47,7 @@ export function authorRoute(
     async *read(signal, exchange) {
       if (!exchange?.input || !exchange.binding) throw Error();
       const binding = exchange.binding;
+      const context: BrowserRequest = { binding };
       const { headers: h, channel, path, body } = exchange.input;
       const { origin } = channel;
       const store = contexts.get(channel) ?? new WebContexts(channel);
@@ -67,7 +75,8 @@ export function authorRoute(
           signal: active ? AbortSignal.any([signal, active.signal]) : signal,
           ...(!rejectCsrf && body.length ? { body: new Uint8Array(body) } : {})
         });
-        requests.set(req, rejectCsrf ? "invalid-csrf" : binding);
+        context.invalidCsrf = rejectCsrf;
+        requests.set(req, context);
         return api(req);
       };
       const reply: Record<string, string> = { "content-type": "application/json" };
@@ -95,7 +104,10 @@ export function authorRoute(
           else if (result.ok) throw Error("登录上下文已失效");
         }
       } else {
-        if (active && method !== "GET" && !store.write(origin, ref, csrf)) {
+        // 普通原站允许匿名幂等注销。跨机只有原登录或已确认的同一次注销可以成功。
+        if (path === WEB_LOGOUT && !active && !store.confirmedLogout(origin, ref, csrf)) {
+          result = await call(true);
+        } else if (active && method !== "GET" && !store.write(origin, ref, csrf)) {
           result = await call(true);
         } else if (active) {
           headers.set(
@@ -109,7 +121,16 @@ export function authorRoute(
           if (!first) throw Error("请重新打开工作台");
           reply[WEB_REF] = first.reference;
         }
-        if (path === WEB_LOGOUT && result.ok && active) store.logout(origin, ref, csrf);
+        if (
+          path === WEB_LOGOUT &&
+          result.ok &&
+          active &&
+          !store.logout(origin, ref, csrf) &&
+          !store.confirmedLogout(origin, ref, csrf)
+        ) {
+          await result.body?.cancel();
+          throw Error("无法确认原登录注销");
+        }
       }
       if (!result) throw Error();
       if (writerStream(path) && result.ok) reply["content-type"] = "text/event-stream";
@@ -120,6 +141,17 @@ export function authorRoute(
       for (const k of ["x-request-id", "x-trace-id", "retry-after"]) {
         const v = result.headers.get(k);
         if (v) reply[k] = v;
+      }
+      // 401 需要原样交给浏览器清理登录。注销和登录轮换独立于业务响应的交付。
+      if (active && path.startsWith("/api/v1/") && result.status !== 401) {
+        if (!exchange.protect) {
+          await result.body?.cancel();
+          throw Error("工作台无法核实登录");
+        }
+        exchange.protect(active.signal, async () => {
+          if (!context.verify) throw Error("工作台无法核实登录");
+          await context.verify(active.session, binding);
+        });
       }
       exchange.respond(result.status, reply);
       if (!result.body) throw Error();
