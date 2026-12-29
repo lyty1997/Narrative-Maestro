@@ -244,7 +244,7 @@ it("将随包 Skill 的查书、核对、读稿与申请示例逐条送进真实
     output.destroy();
   }
 });
-it("兼容命令用原委托和作品编号核对单书，不能用选择器取代原委托", () => {
+it("兼容命令按原委托或同书选择器核对详情，禁止混用且旧版不接受选择器", () => {
   const session_id = uuid(),
     project_id = uuid();
   const command = { op: "project.show", project_id };
@@ -258,7 +258,11 @@ it("兼容命令用原委托和作品编号核对单书，不能用选择器取�
       () => session_id
     );
   expect(parse({ session_id })).toEqual({ session_id, command });
-  expect(() => parse({ scope: "project" })).toThrow();
+  expect(parse({ scope: "project" })).toEqual({ session_id, command });
+  expect(() => parse({ scope: "project", session_id })).toThrow();
+  expect(() =>
+    parseAction(JSON.stringify({ ...command, scope: "project" }), command.op, undefined, "antigravity")
+  ).toThrow();
 });
 it("接话指引分清授权状态的待答编号和历史中的原问题", () => {
   const { row } = temp();
@@ -276,6 +280,7 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
   const { row } = temp();
   const id = uuid(),
     session = uuid(),
+    project = uuid(),
     basis = uuid();
   const text = "我的候选行一\\n行二　";
   const commands = [
@@ -283,7 +288,7 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
       .toString()
       .matchAll(/`(\{"op":.*?\})`/gu)
   ].map((m) => m[1] ?? "");
-  expect(commands).toHaveLength(6);
+  expect(commands).toHaveLength(7);
   const front = commands.pop() ?? "";
   expect(CliCommandSchema.parse(JSON.parse(front))).toEqual({ op: "status" });
   expect(() => parseAction(front, "status", undefined, "antigravity")).toThrow();
@@ -292,14 +297,17 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
     const input = raw
       .replaceAll("原委托编号", session)
       .replaceAll("单书委托编号", session)
+      .replace("作品编号", project)
       .replace("新 UUIDv7", id)
       .replace("原操作号", id)
       .replace("原材料依据", basis)
       .replace("候选正文", text);
     const op = /^\{"op":"([a-z.]+)"/u.exec(input)?.[1] ?? "";
+    if (op === "project.show") return parseAction(input, op, undefined, "antigravity", true);
     return parseAction(input, op, op === "submit" ? "draft" : undefined, "antigravity");
   });
-  expect(calls[3]).toMatchObject({
+  expect(calls[2]).toStrictEqual({ book: project, command: { op: "project.show", project_id: project } });
+  expect(calls[4]).toMatchObject({
     session_id: session,
     command: {
       op: "submit",
@@ -310,7 +318,7 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
       text: "我的候选行一\n行二　"
     }
   });
-  expect(calls[4]).toMatchObject({ session_id: session, command: { op: "receipt", operation_id: id } });
+  expect(calls[5]).toMatchObject({ session_id: session, command: { op: "receipt", operation_id: id } });
 });
 it("作者选择前不写文件，专属目录可与共享 Skill 共存，取消、更新、回退和卸载不改共享内容", async () => {
   const { home, row, change, edit, shared, file, next } = temp();

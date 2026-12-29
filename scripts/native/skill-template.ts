@@ -62,7 +62,7 @@ ${literal(row.path)}
 | 参数 | 对象及用途 |
 |---|---|
 | auth status | \`{"op":"status","session_id":"原委托编号"}\`，待确认就停下。核对截止、范围、作品、章节、材料和允许的动作。单书的 \`director_chat\` 为 true 才能接话。记下 \`pending_turn_id\`、\`conversation_revision\` 和 \`basis_id\`。 |
-| project list 或 project search | 只查原单书委托。用 \`project.list\` 或 \`project.search\`，搜索另加 q。用 \`project show\` 时传 \`project.show\`、原 session_id 和该书 project_id。 |
+| project list 或 project search | 只查已获准的单书。用 \`project.list\` 或 \`project.search\`，搜索另加 q。用 \`project show\` 时传 \`project.show\`、原 session_id 和该书 project_id。v3 也可传 \`{"op":"project.show","scope":"project","project_id":"作品编号"}\`，此时不传 session_id。 |
 | context | \`{"op":"context","session_id":"单书委托编号"}\`。只读本次获准的材料，保留原 basis_id。材料不足请作者在网页调整。 |
 | director history | \`director.history\` 只读已分享的问答。状态中的待答编号和历史中的 \`pending_turn\` 都为空才表示没有待答问题。接话前核对 \`pending_turn.turn_id\`、\`pending_turn.expected_revision\` 和 \`pending_turn.basis_id\` 与状态中记下的三项逐一相符，再读 \`pending_turn.content\`。任一不符或会话版本变化就停下。 |
 | director chat | 只有获准接话、没有待答问题且作者明确要求提问时才用 \`director.chat\`。以 content 发送作者原问题，使用新的 UUID 作为 client_message_id，带原 basis_id、新 operation_id 和取自 conversation_revision 的 expected_revision。工具会去掉提问首尾空白。授权说明不自动变成提问。 |

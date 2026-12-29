@@ -72,7 +72,8 @@ export function parseAction(
       throw new InvalidInput();
     if (scope === "project") {
       book = z.uuid().toLowerCase().parse(fields["project_id"]);
-      delete fields["project_id"];
+      // 作品详情用同一个编号选择委托并指定查询目标。其余命令只在本机选书。
+      if (op !== "project.show") delete fields["project_id"];
     } else book = "catalog";
   }
   const command =

@@ -324,6 +324,57 @@ it("v3 不补默认助手，允许逐条自报。作用域解析只选择当前�
   ])
     expect(() => read({ session_id, ...extra })).toThrow();
 });
+it("v3 按书和按委托生成同一业务命令，只有作品详情保留作品编号", async () => {
+  const session_id = uuid();
+  const project_id = uuid();
+  const select = vi.fn((book: string) => {
+    expect(book).toBe(project_id);
+    return Promise.resolve(session_id);
+  });
+  const read = (cmd: string, fields: object) =>
+    invocation(
+      cmd.split(" "),
+      true,
+      "antigravity",
+      Readable.from([Buffer.from(JSON.stringify(fields) + "\n")]),
+      false,
+      true,
+      select
+    );
+  const commands = [
+    ["project show", { op: "project.show", project_id }],
+    ["project list", { op: "project.list" }],
+    ["project search", { op: "project.search", q: "渡口" }],
+    ["context", { op: "context" }],
+    ["auth status", { op: "status" }],
+    ["receipt", { op: "receipt", operation_id: uuid() }],
+    ["auth logout", { op: "auth.logout", operation_id: uuid() }]
+  ] as const;
+  for (const [cmd, command] of commands) {
+    const direct = await read(cmd, { session_id, ...command });
+    expect(direct).toStrictEqual({ session_id, command });
+    await expect(
+      read(cmd, { ...command, scope: "project", project_id: project_id.toUpperCase() })
+    ).resolves.toStrictEqual(direct);
+  }
+  expect(select).toHaveBeenCalledTimes(commands.length);
+  select.mockClear();
+  for (const extra of [
+    {},
+    { project_id: "bad" },
+    { session_id, project_id },
+    { project_id, tenant_id: uuid() }
+  ]) {
+    await expect(
+      read("project show", { op: "project.show", scope: "project", ...extra })
+    ).rejects.toBeInstanceOf(InvalidInput);
+  }
+  await expect(read("context", { op: "context", session_id, project_id })).rejects.toBeInstanceOf(
+    InvalidInput
+  );
+  expect(select).not.toHaveBeenCalled();
+});
+
 it("单次帧保留原文，规范化公开编号，拒绝多帧、覆盖字段、错署名与夹带凭据", async () => {
   const run = (cmd: string, data: string | Buffer, jsonl = true) =>
     invocation(cmd.split(" "), jsonl, "antigravity", Readable.from([Buffer.from(data)]), false);
