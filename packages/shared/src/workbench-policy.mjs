@@ -7,6 +7,11 @@ const id = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const sha = "[0-9a-fA-F]{7,64}";
 const project = "projects/" + id;
 const chapter = "chapters/" + id;
+// 页面和受限通道共用两种精确查询。不得拼入额外开关或任意查询串。
+export const workbenchQueries = Object.freeze({
+  adoptions: "include_adoptions=true",
+  eligibility: "include_draft_eligibility=true"
+});
 const plan = project + "/materials/chapter_plan/" + id;
 const limit = "\\?limit=[1-9][0-9]{0,2}";
 const cursor = "(?:&cursor=(?:[A-Za-z0-9_~.-]|%[0-9a-fA-F]{2}){1,2048})?";
@@ -29,7 +34,8 @@ const read = routes(
   plan + "/versions" + page,
   project + "/materials/(?:chapter_plan|manuscript)/" + id + "/versions/" + id,
   chapter + "\\?include_content=(?:true|false)",
-  chapter + "/(?:draft|plan|workbench\\?include_adoptions=true)",
+  chapter + "/(?:draft|plan)",
+  ...Object.values(workbenchQueries).map((query) => chapter + "/workbench\\?" + query),
   chapter + "/versions(?:" + page + "|/" + sha + ")",
   chapter + "/diff\\?base=" + sha + "&head=" + sha
 );

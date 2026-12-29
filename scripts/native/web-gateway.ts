@@ -13,6 +13,7 @@ import { Duplex, Readable, Writable } from "node:stream";
 import type { IncomingHttpHeaders, IncomingHttpStatusHeader } from "node:http2";
 import {
   CLI_REQUEST_MS,
+  ERROR_HTTP_STATUS,
   WEB_AUTHORITY,
   WEB_CHANNEL,
   WEB_FIELDS,
@@ -76,6 +77,13 @@ export async function negotiate(socket: Duplex, site: LocalSite, signal: AbortSi
   }
 }
 
+// 保留网关自身的 502。业务失败与原站共用同一映射，拒绝重定向和未知成功码。
+const apiStatuses = new Set([
+  200,
+  201,
+  502,
+  ...Object.values(ERROR_HTTP_STATUS).filter((status) => status >= 400 && status <= 599)
+]);
 export async function forwardRead(
   link: WebLink,
   req: IncomingMessage,
@@ -139,9 +147,7 @@ export async function forwardRead(
     const status = h[":status"];
     if (
       !status ||
-      (api
-        ? ![200, 201, 400, 401, 403, 404, 409, 413, 422, 429, 500, 502, 503].includes(status)
-        : status !== 200) ||
+      (api ? !apiStatuses.has(status) : status !== 200) ||
       h["content-type"]?.split(";")[0] !==
         (status === 200 && writerStream(path) ? "text/event-stream" : media) ||
       (media === "text/html" && !h["content-security-policy"])

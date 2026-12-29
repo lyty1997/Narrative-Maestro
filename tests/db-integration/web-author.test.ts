@@ -4,7 +4,6 @@
  * 文件摘要：验证真实工作台上下文、设密、会话轮换、跨账号拒绝和复用原登录流程。
  */
 
-import { createHash, randomBytes } from "node:crypto";
 import crypto from "node:crypto";
 import { it, expect } from "vitest";
 import { z } from "zod";
@@ -12,32 +11,15 @@ import { createUuidV7, WEB_REF, WEB_ME, WEB_CSRF, WEB_LOGIN, WEB_LOGOUT } from "
 import { authorRoute } from "../../apps/api/src/cli/web-adapter.ts";
 import { openWebChannel } from "../../apps/api/src/cli/web-channel.ts";
 import { openCliFixture } from "./cli-fixture.ts";
-import { device, entry } from "./cli-session-fixture.ts";
+import { webDevice } from "./web-device-fixture.ts";
 
 it.skipIf(typeof crypto.argon2 !== "function")(
   "工作台登录只消费本设备归属的一次性设置码，换号并可重新登录",
   async () => {
     const f = await openCliFixture();
     try {
-      const a = await f.author();
-      const d = await device(f, "Windows", entry("codex", "independent"));
-      const hash = (x: string) => createHash("sha256").update(x).digest("hex");
-      await f.admin`SELECT public.cli_bind_device_account(${d.deviceId},${a.tenantId},${a.userId},${hash(a.token)})`;
-      const setup = randomBytes(16).toString("base64url");
-      const password = randomBytes(20).toString("hex");
-      const email = z
-        .email()
-        .parse((await f.admin`SELECT email FROM users WHERE id=${a.userId}`)[0]?.["email"]);
-      await f.admin`SELECT * FROM public.issue_author_setup(${a.tenantId},${a.userId},null,${hash(setup)})`;
+      const { a, binding, setup, email, password } = await webDevice(f);
       const ctl = new AbortController();
-      const binding = {
-        device: d.deviceId,
-        account: a.userId,
-        tenant: a.tenantId,
-        fingerprint: "fixture-" + d.deviceId,
-        instance: "trial",
-        generation: "1"
-      };
       const channel = await openWebChannel(
         { operation_id: createUuidV7(), origin_id: "a".repeat(32), local_port: 12345 },
         ctl.signal,

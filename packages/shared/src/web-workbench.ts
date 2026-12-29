@@ -5,10 +5,13 @@
  */
 
 import { DRAFT_REQUEST_BYTES } from "./draft-ranges.ts";
-import { workbenchApi } from "./workbench-policy.mjs";
+import { workbenchApi, workbenchQueries } from "./workbench-policy.mjs";
 export { workbenchApi, writerStream } from "./workbench-policy.mjs";
 
 export const WEB_POLICY = "/packages/shared/src/workbench-policy.mjs";
+export function chapterWorkbenchPath(id: string, view: keyof typeof workbenchQueries): string {
+  return "/api/v1/chapters/" + id + "/workbench?" + workbenchQueries[view];
+}
 export const WEB_AUTHORITY = "workbench.localhost";
 export const WEB_OPEN = "web.open ";
 export const WEB_CHANNEL = "x-maestro-web-channel";

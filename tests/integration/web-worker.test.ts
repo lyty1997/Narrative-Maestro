@@ -4,22 +4,12 @@
  * 文件摘要：用两个独立页面端口验证登录轮换、授权前的防伪刷新、注销和受限请求。
  */
 
-import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
+import { workbenchWorker } from "../helpers/workbench-worker.ts";
 import { expect, it } from "vitest";
-import {
-  workbenchApi as allowed,
-  writerStream,
-  WEB_CSRF,
-  WEB_LOGIN,
-  WEB_LOGOUT,
-  WEB_ME,
-  WEB_REF
-} from "@narrative-maestro/shared";
+import { WEB_CSRF, WEB_LOGIN, WEB_LOGOUT, WEB_ME, WEB_REF } from "@narrative-maestro/shared";
 
 it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后不沿用旧引用", async () => {
   const requests: unknown[] = [];
-  const self: { onconnect?: (e: { ports: MessagePort[] }) => void } = {};
   const preview = "/api/v1/cli-pair-previews";
   const chapter = "/api/v1/chapters/01a00000-0000-7000-8000-000000000001";
   let output: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -48,18 +38,8 @@ it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后�
     const data = path === WEB_CSRF ? { csrf_token: ref ? "rotated" : "first" } : {};
     return Promise.resolve(Response.json({ data }, { headers, status: path === WEB_ME && !ref ? 401 : 200 }));
   };
-  const source = readFileSync(new URL("../../apps/web/public/maestro-worker.js", import.meta.url), "utf8");
-  runInNewContext(source.replace(/^import .*workbench-policy\.mjs";$/mu, ""), {
-    self,
-    Headers,
-    AbortController,
-    AbortSignal,
-    fetch,
-    allowed,
-    writerStream
-  });
-  const pages = [new MessageChannel(), new MessageChannel()];
-  for (const page of pages) self.onconnect?.({ ports: [page.port2] });
+  const open = workbenchWorker(fetch);
+  const pages = [open(), open()];
   function call(page: number, path: string, method = "POST") {
     const { port1, port2 } = new MessageChannel();
     return new Promise<unknown>((resolve) => {
@@ -80,6 +60,9 @@ it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后�
     const me = await call(1, WEB_ME, "GET");
     expect(me).toMatchObject({ status: 200 });
     expect(JSON.stringify(me)).not.toContain("author");
+    const eligibility = chapter + "/workbench?include_draft_eligibility=true";
+    expect(await call(0, eligibility, "GET")).toMatchObject({ status: 200 });
+    expect(await call(1, eligibility + "&include_adoptions=true", "GET")).toBeNull();
     expect(await call(1, preview)).toMatchObject({ status: 200 });
     expect(await call(1, "/api/auth/dev-login")).toBeNull();
     expect(await call(1, "/api/v1/account/author-setup")).toBeNull();
@@ -100,6 +83,7 @@ it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后�
       [WEB_CSRF, null, null, "omit", null],
       [WEB_LOGIN, "anonymous", "first", "omit", null],
       [WEB_ME, "author", null, "omit", null],
+      [eligibility, "author", null, "omit", null],
       [WEB_CSRF, "author", null, "omit", null],
       [preview, "author", "rotated", "omit", null],
       [chapter + "/generate", "author", "rotated", "omit", null],

@@ -5,27 +5,22 @@
  */
 
 import { once } from "node:events";
-import { Duplex, Readable, Writable } from "node:stream";
 import { get as httpGet, request, type IncomingMessage } from "node:http";
-import type { Socket } from "node:net";
-import { connect, createServer } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
   WEB_AUTHORITY,
   WEB_CHANNEL,
   WEB_PROJECTS,
   WEB_ME,
-  WEB_OPEN,
+  ERROR_HTTP_STATUS,
   createUuidV7,
   workbenchMedia,
   webLimit,
   workbenchApi,
   DRAFT_REQUEST_BYTES
 } from "@narrative-maestro/shared";
-import { listenWorkbench } from "../../scripts/native/web-listener.ts";
-import { negotiate, forwardRead, type WebLink } from "../../scripts/native/web-gateway.ts";
-import { openWebChannel, type WebRoute } from "../../apps/api/src/cli/web-channel.ts";
-import { serveWebStreams } from "../../apps/api/src/cli/web-stream.ts";
+import type { WebRoute } from "../../apps/api/src/cli/web-channel.ts";
+import { withWorkbenchLink } from "../helpers/workbench-link.ts";
 
 describe("SSH Web", () => {
   it("rejects unlisted, encoded, absolute or ambiguous targets", () => {
@@ -52,6 +47,7 @@ describe("SSH Web", () => {
         p + "/rules?limit=20&chapter_number=1&volume_id=" + id,
         c + "?include_content=true",
         c + "/workbench?include_adoptions=true",
+        c + "/workbench?include_draft_eligibility=true",
         c + "/versions?limit=20",
         c + "/diff?base=abcd123&head=123abcd"
       ],
@@ -73,6 +69,24 @@ describe("SSH Web", () => {
         expect(workbenchApi(method, path + "&target=x")).toBe(false);
       }
     expect(workbenchApi("POST", c + "/draft")).toBe(false);
+    for (const name of ["include_adoptions", "include_draft_eligibility"]) {
+      const path = c + "/workbench?" + name + "=";
+      for (const suffix of [
+        "",
+        "false",
+        "true&include_adoptions=true",
+        "true&include_draft_eligibility=true",
+        "true&",
+        "%74rue",
+        "true#x",
+        "true&project_id=" + id,
+        "true&include_content=true",
+        "true\n"
+      ])
+        expect(workbenchApi("GET", path + suffix)).toBe(false);
+      for (const verb of ["PATCH", "POST", "DELETE", "HEAD"])
+        expect(workbenchApi(verb, path + "true")).toBe(false);
+    }
     expect(workbenchApi("PATCH", c + "/publish")).toBe(false);
     expect(workbenchApi("GET", c + "/versions/HEAD")).toBe(false);
     expect(workbenchApi("POST", "/api/v1/account/author-setup")).toBe(false);
@@ -80,7 +94,6 @@ describe("SSH Web", () => {
     expect(webLimit(p + "/outlines")).toBe(256 * 1024);
   });
   it("multiplexes streams, blocks header injection and revokes a live session", async () => {
-    const life = new AbortController();
     const owner = {
       instance: "a",
       account: "b",
@@ -107,6 +120,20 @@ describe("SSH Web", () => {
       }
     }));
     const chapter = "/api/v1/chapters/" + createUuidV7();
+    const eligibility = chapter + "/workbench?include_draft_eligibility=true";
+    const adoptions = chapter + "/workbench?include_adoptions=true";
+    let failure: { status: number; body: string } | undefined;
+    parts.push({
+      method: "GET",
+      path: "/web-api",
+      stream: false,
+      async *read(_signal, exchange) {
+        if (!exchange?.input || ![eligibility, adoptions].includes(exchange.input.path) || !failure)
+          throw Error();
+        exchange.respond(failure.status, { "content-type": "application/json" });
+        yield await Promise.resolve(Buffer.from(failure.body));
+      }
+    });
     const patch = JSON.stringify({ text: "潮".repeat(28000) });
     let release = () => {
       return;
@@ -135,6 +162,11 @@ describe("SSH Web", () => {
       stream: false,
       async *read(_signal, exchange) {
         if (exchange?.input?.path === chapter + "/generate") {
+          if (failure) {
+            exchange.respond(failure.status, { "content-type": "application/json" });
+            yield Buffer.from(failure.body);
+            return;
+          }
           exchange.respond(200, { "content-type": "text/event-stream" });
           yield Buffer.from("data: first\n\n");
           await gate;
@@ -151,143 +183,128 @@ describe("SSH Web", () => {
         yield await Promise.resolve(Buffer.from("{}"));
       }
     });
-    let link: WebLink | undefined;
-    const site = await listenWorkbench(async (req, res, _site, signal) => {
-      if (!link) throw Error();
-      await forwardRead(link, req, res, signal);
-    });
-    const server = createServer();
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    const address = server.address();
-    if (!address || typeof address === "string") throw Error();
-    const connected = once(server, "connection");
-    const socket = connect(address.port, "127.0.0.1");
-    const [peer] = (await connected) as [Socket];
-    const io = Duplex.fromWeb({ readable: Readable.toWeb(socket), writable: Writable.toWeb(socket) });
-    io.on("error", () => {
-      socket.destroy();
-    });
-    const opened = negotiate(io, site, AbortSignal.timeout(5000));
-    const [line] = (await once(peer, "data")) as [Buffer];
-    const raw = String(line);
-    expect(raw.startsWith(WEB_OPEN)).toBe(true);
-    const channel = await openWebChannel(
-      JSON.parse(raw.slice(WEB_OPEN.length)),
-      life.signal,
-      () => Promise.resolve(revoked ? undefined : owner),
-      parts
-    );
-    const serving = serveWebStreams(peer, channel);
-    try {
-      link = await opened;
-      const get = async (path: string) => {
-        const req = httpGet({
+    await withWorkbenchLink(
+      parts,
+      () => (revoked ? undefined : owner),
+      async ({ site, channel, link }) => {
+        const get = async (path: string) => {
+          const req = httpGet({
+            host: "127.0.0.1",
+            port: site.port,
+            path,
+            headers: { "sec-fetch-site": "same-origin", host: new URL(site.origin).host }
+          });
+          const [res] = (await once(req, "response")) as [IncomingMessage];
+          let size = 0;
+          for await (const chunk of res) if (Buffer.isBuffer(chunk)) size += chunk.length;
+          return { status: res.statusCode, size, cookie: res.headers["set-cookie"] ?? null };
+        };
+        const denied = (headers: Record<string, string>) =>
+          new Promise<boolean>((resolve) => {
+            const s = link.session.request({
+              ":path": WEB_ME,
+              ":authority": WEB_AUTHORITY,
+              [WEB_CHANNEL]: link.channel,
+              "x-trace-id": createUuidV7(),
+              ...headers
+            });
+            s.once("response", () => {
+              resolve(false);
+            });
+            s.once("error", () => {
+              resolve(true);
+            });
+            s.once("close", () => {
+              resolve(true);
+            });
+            s.resume();
+          });
+        for (const bad of [
+          { ":authority": "elsewhere" },
+          { [WEB_CHANNEL]: "wrong" },
+          { cookie: "forged" },
+          { ":path": "/api/auth/dev-login" }
+        ])
+          expect(await denied(bad)).toBe(true);
+        const post = request({
           host: "127.0.0.1",
           port: site.port,
-          path,
-          headers: { "sec-fetch-site": "same-origin", host: new URL(site.origin).host }
-        });
-        const [res] = (await once(req, "response")) as [IncomingMessage];
-        let size = 0;
-        for await (const chunk of res) if (Buffer.isBuffer(chunk)) size += chunk.length;
-        return { status: res.statusCode, size, cookie: res.headers["set-cookie"] ?? null };
-      };
-      const denied = (headers: Record<string, string>) =>
-        new Promise<boolean>((resolve) => {
-          if (!link) throw Error();
-          const s = link.session.request({
-            ":path": WEB_ME,
-            ":authority": WEB_AUTHORITY,
-            [WEB_CHANNEL]: link.channel,
-            "x-trace-id": createUuidV7(),
-            ...headers
-          });
-          s.once("response", () => {
-            resolve(false);
-          });
-          s.once("error", () => {
-            resolve(true);
-          });
-          s.once("close", () => {
-            resolve(true);
-          });
-          s.resume();
-        });
-      for (const bad of [
-        { ":authority": "elsewhere" },
-        { [WEB_CHANNEL]: "wrong" },
-        { cookie: "forged" },
-        { ":path": "/api/auth/dev-login" }
-      ])
-        expect(await denied(bad)).toBe(true);
-      const post = request({
-        host: "127.0.0.1",
-        port: site.port,
-        path: "/api/auth/login",
-        method: "POST",
-        headers: {
-          "sec-fetch-site": "same-origin",
-          origin: site.origin,
-          host: new URL(site.origin).host,
-          "content-type": "application/json",
-          "content-length": "13"
-        }
-      });
-      post.end('{"test":true}');
-      const [reply] = (await once(post, "response")) as [IncomingMessage];
-      reply.resume();
-      expect(reply.statusCode).toBe(200);
-      expect(reply.headers["x-maestro-web-session"]).toBe("fixture");
-      expect(reply.headers["set-cookie"]).toBeUndefined();
-      const write = async (method: string, path: string, body: string) => {
-        const req = request({
-          host: "127.0.0.1",
-          port: site.port,
-          path,
-          method,
+          path: "/api/auth/login",
+          method: "POST",
           headers: {
             "sec-fetch-site": "same-origin",
             origin: site.origin,
             host: new URL(site.origin).host,
             "content-type": "application/json",
-            "content-length": String(Buffer.byteLength(body))
+            "content-length": "13"
           }
         });
-        const response = once(req, "response");
-        req.end(body);
-        const [res] = (await response) as [IncomingMessage];
-        return res;
-      };
-      const live = await write("POST", chapter + "/generate", "{}");
-      const chunks = live[Symbol.asyncIterator]();
-      try {
-        expect(live.headers["content-type"]).toBe("text/event-stream");
-        expect((await chunks.next()).value).toEqual(Buffer.from("data: first\n\n"));
-        const conflict = await write("PATCH", chapter + "/draft", patch);
-        expect(conflict.statusCode).toBe(409);
-        conflict.resume();
-      } finally {
-        release();
+        post.end('{"test":true}');
+        const [reply] = (await once(post, "response")) as [IncomingMessage];
+        reply.resume();
+        expect(reply.statusCode).toBe(200);
+        expect(reply.headers["x-maestro-web-session"]).toBe("fixture");
+        expect(reply.headers["set-cookie"]).toBeUndefined();
+        const write = async (method: string, path: string, body: string) => {
+          const req = request({
+            host: "127.0.0.1",
+            port: site.port,
+            path,
+            method,
+            headers: {
+              "sec-fetch-site": "same-origin",
+              origin: site.origin,
+              host: new URL(site.origin).host,
+              "content-type": "application/json",
+              "content-length": String(Buffer.byteLength(body))
+            }
+          });
+          const response = once(req, "response");
+          req.end(body);
+          const [res] = (await response) as [IncomingMessage];
+          return res;
+        };
+        const statuses = new Map(Object.entries(ERROR_HTTP_STATUS).map(([code, status]) => [status, code]));
+        for (const [status, error_code] of statuses) {
+          failure = { status, body: JSON.stringify({ error_code, params: {} }) };
+          for (const [method, path] of [
+            ["POST", chapter + "/generate"],
+            ["GET", adoptions],
+            ["GET", eligibility]
+          ] as const) {
+            const result = await write(method, path, method === "POST" ? "{}" : "");
+            let body = "";
+            for await (const chunk of result) body += String(chunk);
+            expect.soft([result.statusCode, body], method + " " + error_code).toEqual([status, failure.body]);
+          }
+        }
+        for (const status of [202, 302, 418]) {
+          failure = { status, body: "{}" };
+          expect((await get(eligibility)).status).toBe(502);
+        }
+        failure = undefined;
+        const live = await write("POST", chapter + "/generate", "{}");
+        const chunks = live[Symbol.asyncIterator]();
+        try {
+          expect(live.headers["content-type"]).toBe("text/event-stream");
+          expect((await chunks.next()).value).toEqual(Buffer.from("data: first\n\n"));
+          const conflict = await write("PATCH", chapter + "/draft", patch);
+          expect(conflict.statusCode).toBe(409);
+          conflict.resume();
+        } finally {
+          release();
+        }
+        expect((await chunks.next()).value).toEqual(Buffer.from("data: last\n\n"));
+        expect((await chunks.next()).done).toBe(true);
+        const results = await Promise.all([get(WEB_PROJECTS), get(WEB_ME)]);
+        expect(results).toEqual([
+          { status: 200, size: 65541, cookie: null },
+          { status: 401, size: 65541, cookie: null }
+        ]);
+        revoked = true;
+        expect(await denied({})).toBe(true);
+        expect(channel.signal.aborted).toBe(true);
       }
-      expect((await chunks.next()).value).toEqual(Buffer.from("data: last\n\n"));
-      expect((await chunks.next()).done).toBe(true);
-      const results = await Promise.all([get(WEB_PROJECTS), get(WEB_ME)]);
-      expect(results).toEqual([
-        { status: 200, size: 65541, cookie: null },
-        { status: 401, size: 65541, cookie: null }
-      ]);
-      revoked = true;
-      expect(await denied({})).toBe(true);
-      expect(channel.signal.aborted).toBe(true);
-    } finally {
-      life.abort();
-      link?.session.destroy();
-      socket.destroy();
-      peer.destroy();
-      server.close();
-      await site.close();
-      await serving;
-    }
+    );
   });
 });

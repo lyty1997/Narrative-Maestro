@@ -6,6 +6,7 @@
 
 import {
   ChapterWorkbenchSchema,
+  chapterWorkbenchPath,
   createUuidV7,
   DraftAdoptionReceiptSchema,
   DraftAdoptionRequestSchema,
@@ -25,7 +26,7 @@ const scope = z.strictObject({ projectId: UuidSchema, chapterId: UuidSchema });
 const readPolicy = { csrf: "none", idempotency: "forbidden", response: "json" } as const;
 const latest = defineEndpoint({
   method: "GET",
-  path: ({ chapterId }) => `/api/v1/chapters/${chapterId}/workbench?include_adoptions=true`,
+  path: ({ chapterId }) => chapterWorkbenchPath(chapterId, "adoptions"),
   requestSchema: scope,
   responseSchema: ChapterWorkbenchSchema,
   policy: readPolicy

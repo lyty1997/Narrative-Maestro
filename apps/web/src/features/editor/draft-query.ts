@@ -6,6 +6,7 @@
 
 import {
   ChapterWorkbenchSchema,
+  chapterWorkbenchPath,
   UuidSchema,
   createUuidV7,
   type DraftResource
@@ -31,7 +32,7 @@ import { consistentEditorRead, matchesEditorRead, sameEditorDraft, type EditorRe
 
 const eligibilityEndpoint = defineEndpoint({
   method: "GET",
-  path: (id) => "/api/v1/chapters/" + id + "/workbench?include_draft_eligibility=true",
+  path: (id) => chapterWorkbenchPath(id, "eligibility"),
   requestSchema: UuidSchema,
   responseSchema: ChapterWorkbenchSchema,
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
