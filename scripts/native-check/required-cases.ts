@@ -1,0 +1,270 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：独立列举联调关键用例的 Vitest 完整名称，防止同文件里的普通冒烟用例替代组合回归。
+ */
+
+export interface RequiredSuite {
+  minimum: number;
+  names: readonly string[];
+  separate?: string;
+}
+
+// 名称包括 describe 和参数化分支。下限额外防止整段删除，新增用例也必须执行。
+function suite(minimum: number, first: string, ...rest: string[]): RequiredSuite {
+  return { minimum, names: [first, ...rest] };
+}
+
+const linuxHandshake = "双向验签拒绝过期、尚未生效、地址错误或非本轮的客户端";
+const dualInstall = "M06 两个未配对安装目录分别从真实 JSON / TOML 登记启动，跨包对照";
+const tls = suite(
+  4,
+  "验证方偏移 -48 小时，按对方样本签发短期证书",
+  "验证方偏移 0 小时，按对方样本签发短期证书",
+  "验证方偏移 48 小时，按对方样本签发短期证书",
+  linuxHandshake
+);
+const contract = suite(
+  3,
+  "M06 同一夹具两宿主全量工具及错误响应一致，逐请求协议 false",
+  "M06 同一夹具两宿主全量工具及错误响应一致，逐请求协议 true",
+  dualInstall
+);
+
+const integration = {
+  "integration/cli-session": suite(
+    24,
+    "原号回执采用原记录，同为允许的主助手也不能替换历史子代理答案",
+    ...["撤权", "断线", "换书", "只读"].map(
+      (fault) => "前台写入后在线复核" + fault + "，未核实的回执不能解开原号"
+    ),
+    "结果未知后第一次查回也必须对应原回答 完整",
+    "历史仅能交付本人所选站内问答，对话权 true 不扩大范围",
+    "历史仅能交付本人所选站内问答，对话权 false 不扩大范围"
+  ),
+  "integration/cli-transport": suite(
+    22,
+    "#410 本机协作 旧前台写入已成功但状态复核断流，只能用原号查回",
+    "#410 本机协作 旧回环前台在取材响应与输出之间撤权，拒绝披露内容且不重读",
+    "#410 本机协作 首帧成功后读端关闭，交稿成功但回执无法写出时只提交一次并返回 1"
+  ),
+  "integration/cli-runtime-audit": suite(
+    2,
+    "#415 启动和退出均有完整的独立零计数，带模拟密钥的进程在就绪前停止",
+    "#415 吞掉异常也不能把尝试调用或启动进程报成零"
+  ),
+  "integration/web-editor": suite(
+    4,
+    "工作台从 BACKLOG 核实资格后打开手写，保存和采纳查询分别使用原契约",
+    "工作台从 DRAFTING 核实资格后打开手写，保存和采纳查询分别使用原契约",
+    "工作台生成争锁保留 423，章节页面说明正在生成且不重投",
+    "跨工作台完成前断流，页面先回读状态再凭原号查回唯一终态"
+  ),
+  "integration/web-stream": suite(
+    3,
+    "SSH Web rejects unlisted, encoded, absolute or ambiguous targets",
+    "SSH Web only permits author operations with their exact verbs, ids and query forms",
+    "SSH Web multiplexes streams, blocks header injection and revokes a live session"
+  ),
+  "integration/web-worker": suite(1, "同源页面复用 Worker 登录，窗口不接收会话引用，注销后不沿用旧引用"),
+  "integration/web-channel": suite(
+    5,
+    "P02 rejects client targets, ambiguous routes, inactive and ownerless registrations",
+    "P02 blocks late delivery on every ownership change or disconnect, even while the upstream waits",
+    "P02 enforces the chunk boundary and releases a failed stream"
+  ),
+  "integration/web-contexts": suite(
+    5,
+    "P06 keeps pre-login references read-disabled and atomically rotates once",
+    "P06 does not share author state across channels or resurrect a logged-out browser",
+    "P06 rejects wrong owners, wrong tenants, stale CSRF and a late login"
+  )
+};
+const unit = {
+  ...integration,
+  "scripts/required-matrix": suite(
+    7,
+    "同名文件各有 30 条无关的成功冒烟也不能顶替真实 PG 组合",
+    "仅豁免已列出的异平台对照，M06 双包或 Linux 双向验签未执行不能签收"
+  ),
+  "scripts/cross-machine-tls": tls,
+  "scripts/native-mcp-contract": { ...contract, separate: dualInstall },
+  "shared/unique-json": suite(
+    2,
+    "重复成员按解码后的对象内键名判断，文档处理顺序和原文标点不影响结果",
+    "深层扩展字段不依赖调用栈且仍检查叶子"
+  ),
+  "llm/deepseek-provider": suite(
+    26,
+    "DeepSeekProvider streaming 回放限流仅承认有界、单义、完整的 UTF-8 拒绝回执",
+    'DeepSeekProvider streaming 拒绝证据 "code":"other","\\u0063ode":"request_not_accepted" 只在明确的本地回放生效',
+    'DeepSeekProvider streaming 拒绝证据 "code":"request_not_accepted","code":"other" 只在明确的本地回放生效',
+    'DeepSeekProvider streaming 拒绝证据 "code":"request_not_accepted","code":"request_not_accepted" 只在明确的本地回放生效',
+    'DeepSeekProvider streaming 拒绝证据 "code":"request_not_accepted" 只在明确的本地回放生效',
+    "DeepSeekProvider streaming 任意嵌套层的转义等价字段不能被顺序或分片掩盖，正文中的冒号和引号不参与计数",
+    "DeepSeekProvider streaming 保持 JSON 数字语义，独立对象允许同名，单个对象内不允许折叠计数"
+  ),
+  "llm/local-provider": suite(
+    40,
+    "真实回环连接 按任务设置结构化输出，忽略思考字段，用量与结束选择同帧或分帧均只记一次",
+    "真实回环连接 拒绝重复用量",
+    "真实回环连接 拒绝重复计数",
+    "本机候选只走已登记的零价尝试 先登记后生成，断流留待核，旧库拒绝时不发请求"
+  ),
+  "scripts/native-independent": suite(
+    51,
+    "慢一天时取材交付前再次核实原授权与范围 撤权",
+    "慢一天时取材交付前再次核实原授权与范围 断线",
+    "慢一天时取材交付前再次核实原授权与范围 截止",
+    "慢一天时取材交付前再次核实原授权与范围 换依据",
+    "慢一天时取材交付前再次核实原授权与范围 延期",
+    "慢一天时取材交付前再次核实原授权与范围 新委托",
+    "回执送达后复核断线，保留原号且不能跨委托结清",
+    "回执送达后复核撤权，保留原号且不能跨委托结清",
+    "回执送达后复核换范围，保留原号且不能跨委托结清",
+    "回执送达后复核新委托，保留原号且不能跨委托结清",
+    "复核期间另一进程已确认延长，迟到的失权响应不能删除新凭据",
+    "MCP 拼接待查操作时拒绝旧截止的过时状态",
+    "MCP 拼接待查操作时拒绝旧待批的过时状态",
+    "MCP 拼接待查操作时拒绝换发的过时状态",
+    "1970 年前的本机时间不影响建立和读取委托",
+    "创建失败只清理当前尝试，不能清除已有同号凭据",
+    "中断的创建可回收，跳时和并行清理不会擦除仍在创建的委托",
+    "同书换发后 CLI、MCP 和管理窗口一致，仅退出失效委托 原先",
+    "同书换发后 CLI、MCP 和管理窗口一致，仅退出失效委托 反序",
+    "客户端偏移 310000 和跳时不改变写作机确认的待批与授权",
+    "客户端偏移 -86400000 和跳时不改变写作机确认的待批与授权",
+    "客户端偏移 172800000 和跳时不改变写作机确认的待批与授权",
+    "同一设备按书复核 断线，不按本机创建顺序猜测",
+    "同一设备按书复核 同书两份有效，不按本机创建顺序猜测",
+    "同一设备按书复核 换发，不按本机创建顺序猜测",
+    "同一设备按书复核 待查，不按本机创建顺序猜测",
+    "v3 仅列在线确认的同名书，失效的原授权和第三本书均不可读",
+    "核对第二本期间首本退出，书目不交付旧快照",
+    "核对第二本期间首本更换，书目不交付旧快照",
+    "核对第二本期间首本延长，书目不交付旧快照",
+    "同一委托按意图隔离未明写入，跨进程可独立查回，另一委托不可代查或重投",
+    "旧进程清理不能删除新入口的有效凭据",
+    "从系统存储读取期间已退出，不能把迟到的凭据交给调用方",
+    "登录写入系统存储期间切换入口，迟到的写入可回收",
+    "分次协作按服务端最新截止复核，不能重放旧状态",
+    "独立核验后发生退出，不交付旧状态或唤起提醒",
+    "独立核验后发生到期，不交付旧状态或唤起提醒",
+    "独立核验后发生网页延长，不交付旧状态或唤起提醒"
+  ),
+  "scripts/cross-machine": suite(
+    37,
+    "各端时区和墙钟独立，偏移与跳时不影响验收资格，缺失或损坏的样本仍失败",
+    "双向公开样本只接收可签发窗口内的完整 UTC 毫秒",
+    "桌面回收和各批次等待不依赖墙钟",
+    "证书协商结束后两桌面按原始标识独立生成同名样书，拒绝附带对方稿件",
+    "交付前按 Windows 实际读钟等待生效，拒绝过期、无效或超限证书",
+    "断线和单侧确认都不能作为双桌面停止的证据",
+    "本机批次按开始计轮，拒绝重放、倒退、超出 8 轮或满 8 小时的请求",
+    "两端证据绑定具体租户、作者、包和申请，额外设备或未停止时不得自动回收"
+  ),
+  "shared/cli-creation-period": suite(
+    3,
+    "周期严格二选一，不从空对象推断新版默认值",
+    "换时区表示同一时刻不算延长",
+    "授权输入换算 UTC 后仍须能写入和按四位年份回读"
+  ),
+  "web/cli-grant-editor": suite(8, "浏览器比写作机快一天，仍按本地时区提交自定义截止供写作机裁决")
+};
+const db = {
+  "db-integration/cli-contributions": suite(
+    15,
+    "#406 外部助手交回与回执 #414 真实写入已提交才断开，独立进程只查询，不补交或修改历史",
+    "#406 外部助手交回与回执 #414 核对期间授权到期，不能披露是否有回执，原记录存在 true",
+    "#406 外部助手交回与回执 #414 核对期间授权到期，不能披露是否有回执，原记录存在 false"
+  ),
+  "db-integration/origin-login": suite(
+    3,
+    "认证失败不签发会话，来源、体积和频控均先于凭据消费",
+    "邀请只消费一次，重装 API 后由指定本人发码，退出用原站密码登录",
+    "存量激活绑定指定账号和空间，错用途、过期、重放与重复签发均失败"
+  ),
+  "db-integration/origin-session-keys": suite(
+    3,
+    "原站仅持久化摘要；存储键不能登录或撤权，原 Cookie 退出撤销原授权",
+    "显式退出只撤销原登录的八小时委托，即使登录行已经自然清理",
+    "旧原站与跨机键同表升级，保留原登录期限及委托，非空回退失败且空表可升降升"
+  ),
+  "db-integration/author-setup": suite(1, "仅指定原站本人可签发，双击只交付一次，补发失效且已设密不可覆盖"),
+  "db-integration/web-author": suite(1, "工作台登录只消费本设备归属的一次性设置码，换号并可重新登录"),
+  "db-integration/web-workbench": suite(1, "工作台编辑与原站差分，真实租约冲突跨 Worker 仍为 423"),
+  "db-integration/cli-independent": suite(1, "从仓库外启动新进程跨密钥环重启、真实交稿和退出"),
+  "db-integration/cli-creation-period": suite(
+    1,
+    "八小时创作委托跨进程读取，网页过期保留，主动撤权失效，错租户拒绝"
+  ),
+  "db-integration/gateway-attempts": suite(
+    21,
+    "未受理后只重试一次，跨时段按物理调用锁价，重建连接、更换价格和重复调用不改变原账",
+    "裸限流保留待核，重连不再外发",
+    "矛盾拒绝保留待核，重连不再外发",
+    "反序拒绝保留待核，重连不再外发",
+    "矛盾用量保留待核，重连不再外发",
+    "反序用量保留待核，重连不再外发",
+    "default保留待核，重连不再外发",
+    "injected保留待核，重连不再外发",
+    "wrapper保留待核，重连不再外发",
+    "并发争用同一请求只允许一方派发，明确未受理最多两次",
+    "已产生响应但结算事务失败，流水、双月累计回滚且原登记待核",
+    "独立进程收到首字前崩溃，只凭逻辑请求 ID 可找回待核调用且不得重发"
+  ),
+  "db-integration/cli-activity-locks": suite(
+    21,
+    "project 事务在授权到期前开始，等到持锁时已过期便不能延长",
+    "原登录行在授权行之后等待，锁后必须再取当前时间",
+    "project 撤权先提交，排队的旧活动不可延时",
+    "数据库单独写入 contribution 等待原登录时过期，行策略拒绝迟到结果",
+    "角色不能绕过专用过程延长截止、伪造初值或更改授权范围",
+    "自定义微秒截止按回读值并发延期 custom",
+    "自定义微秒截止按回读值并发延期 extended",
+    "自定义微秒截止按回读值并发延期 existing",
+    "锁等待中存量授权只变化一微秒，回读毫秒未变也不能覆盖",
+    "跨时区与纳秒输入先向下取毫秒，禁止错租户和旧预期，重试回放原截止",
+    "八小时授权延长等待行锁后重新核对 expire",
+    "八小时授权延长等待行锁后重新核对 revoke",
+    "八小时授权延长等待行锁后重新核对 compete"
+  ),
+  "db-integration/cli-collaboration": suite(
+    3,
+    "单书按原截止结束，作者显式延长 false，旧书目和提醒不可续期",
+    "单书按原截止结束，作者显式延长 true，旧书目和提醒不可续期",
+    "同一设备保持写作超过两小时，另一登录不能保活，原登录结束立即失效"
+  ),
+  "db-integration/handwritten-draft": suite(
+    17,
+    "作者从空白手写与续写 仅本人明确请求才返回工作稿资格，兼容采纳读取，不修改章节和事件",
+    "作者从空白手写与续写 只开页面不写，重启服务回读换行和空稿，明确丢弃才变成无稿",
+    "旧式直写与工作稿隔离 DRAFTING 已终结"
+  ),
+  "db-integration/draft-adoption": suite(
+    26,
+    "按码点只替换钥匙，保留原稿和建议。同键重放及重登不增加采纳、用量或编辑版本",
+    "按需在同一快照读取本章最近采纳，重登只取关联，不能拼入读取中途采纳的新版"
+  ),
+  "db-integration/cli-shared-v3": suite(
+    2,
+    "工作台不依赖委托，只认同一设备和指纹的有效作者",
+    "同名书分租户，网页只可批准本设备归属，跨连接共用同一授权，撤权后拒绝"
+  ),
+  "db-integration/cli-devices": suite(
+    8,
+    "交错操作，另一窗口为 codex，同名跨作者，原稿和倒序交回各归原书",
+    "交错操作，另一窗口为 antigravity，同名跨作者，原稿和倒序交回各归原书",
+    "仅有公开码、设备、别处的证明、非原入口或旧路由都不能取得授权",
+    "同一 Codex 委托逐轮声明，旧回执不改签，撤权优先于重放"
+  )
+};
+
+// 普通 CI 没有两份未配对的 Windows 安装。仅独立 m06 报告可以签收双包契约，真实宿主另验。
+export const matrices = {
+  unit,
+  integration,
+  db,
+  windows: { "scripts/cross-machine-tls": { ...tls, separate: linuxHandshake } },
+  m06: { "scripts/native-mcp-contract": contract }
+} satisfies Record<string, Record<string, RequiredSuite>>;
