@@ -33,6 +33,7 @@ import { digest } from "../native/package.ts";
 import { fileHash } from "../native/files.ts";
 import { receive } from "./origin-control.ts";
 import { referenceHash } from "./removal-history.ts";
+import { watchWorker, watchTermination } from "./batch-lifetime.ts";
 
 const directory = dirname(batchSocket);
 const worker = join(directory, "worker.mjs");
@@ -148,13 +149,7 @@ async function run(
       }
     }
   );
-  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
-  const stop = () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-  };
-  child.once("error", stop);
-  child.stdin.on("error", stop);
-  child.stderr.on("error", stop);
+  const workerRun = watchWorker(child, socket, signal);
   child.stderr.on("data", (b: Buffer) => {
     if (b.length > 1024) return;
     for (const line of b.toString("utf8").split("\n")) {
@@ -166,33 +161,24 @@ async function run(
         console.log(line);
     }
   });
-  signal.addEventListener("abort", stop, { once: true });
-  const disconnected = new AbortController();
-  const disconnect = () => {
-    disconnected.abort();
-    stop();
-  };
-  socket.once("close", disconnect);
   const line = (n: number) => receive(child.stdout.iterator({ destroyOnReturn: false }), n);
   try {
+    const active = workerRun.signal;
+    active.throwIfAborted();
     child.stdin.write(input + "\n");
     const proof: unknown = JSON.parse(await line(4096));
-    signal.throwIfAborted();
+    active.throwIfAborted();
     guard(connected() && limits.remaining(now()) > 0);
-    const after = await retire(
-      p,
-      job,
-      baseline,
-      proof,
-      AbortSignal.any([signal, disconnected.signal]),
-      limits
-    );
+    const after = await retire(p, job, baseline, proof, active, limits);
+    active.throwIfAborted();
     child.stdin.write("REMOVED\n");
     const hash = await line(65);
+    active.throwIfAborted();
     guard(hash === referenceHash(after.removed ?? []));
     child.stdin.end(hash + "\n");
-    const status = await closed;
-    guard((status === 0 || status === 73) && isDeepStrictEqual(empty(p), after));
+    const status = await workerRun.closed;
+    active.throwIfAborted();
+    guard(connected() && (status === 0 || status === 73) && isDeepStrictEqual(empty(p), after));
     socket.end(String(status) + " " + hash + "\n");
     console.log(
       status === 0
@@ -201,11 +187,7 @@ async function run(
     );
     return after;
   } finally {
-    signal.removeEventListener("abort", stop);
-    socket.off("close", disconnect);
-    child.stdin.destroy();
-    stop();
-    await closed;
+    await workerRun.close();
   }
 }
 
@@ -232,10 +214,11 @@ async function batch() {
   console.log("Windows", p.slot.packages.windows, "\nCross", p.slot.packages.linux, "\nWorker", p.worker);
   const reader = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    guard((await reader.question("Type BATCH to start: ")) === "BATCH");
+    guard((await reader.question("Type BATCH to start: ", { signal: shutdown.signal })) === "BATCH");
   } finally {
     reader.close();
   }
+  shutdown.signal.throwIfAborted();
   const limits = new Limits(now());
   const signal = shutdown.signal;
   let busy: Promise<void> | undefined;
@@ -291,13 +274,12 @@ async function batch() {
     rmdirSync(directory);
   }
 }
-for (const s of ["SIGHUP", "SIGINT", "SIGTERM"] as const)
-  process.once(s, () => {
-    shutdown.abort();
-  });
+const unwatch = watchTermination(shutdown);
 try {
   await batch();
 } catch {
   console.error("BATCH BLOCKED: verify local console, instance, installation and registry.");
   process.exitCode = 1;
+} finally {
+  unwatch();
 }

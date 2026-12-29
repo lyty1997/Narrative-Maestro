@@ -17,9 +17,13 @@ export function registrarReady(
   return socket.gid === gid && (socket.mode & 0o777) === 0o660;
 }
 
-export function launchOriginBrowser() {
+export function launchOriginBrowser(managed = false) {
   if (process.platform !== "linux" || !process.getuid?.() || process.env["MOZ_DISABLE_CONTENT_SANDBOX"]) {
     throw Error("请在启用浏览器沙箱的 Linux 普通账号下检查原站");
   }
-  return firefox.launch({ headless: true });
+  // 批次执行器自己接管信号。Playwright 默认 SIGINT 处理会直接退出父进程。
+  return firefox.launch({
+    headless: true,
+    ...(managed && { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false })
+  });
 }

@@ -105,15 +105,28 @@ export function decode(frame: string, run: string, actor: Actor, n: number, phas
     })
     .parse(JSON.parse(frame)).body;
 }
-export function link(socket: TLSSocket, run: string, actor: Actor) {
+export function link(socket: TLSSocket, run: string, actor: Actor, controller = new AbortController()) {
+  const { signal } = controller;
+  signal.throwIfAborted();
+  guard(!socket.destroyed);
   let seq = 0;
   let stopRequested = false;
   let stopped = false;
   let buffer = "";
   const stream = socket.setEncoding("utf8")[Symbol.asyncIterator]();
-  socket.on("error", () => socket.destroy());
+  const destroy = () => {
+    socket.destroy();
+  };
+  socket.on("error", destroy);
+  // 只有核实过的桌面加入本轮。未确认的断开必须唤醒另一端和向上游传递取消。
+  signal.addEventListener("abort", destroy, { once: true });
+  socket.once("close", () => {
+    signal.removeEventListener("abort", destroy);
+    if (!stopped && !stopRequested) controller.abort();
+  });
   socket.setTimeout(12 * 60_000, () => socket.destroy());
   return {
+    signal,
     get stopRequested() {
       return stopRequested;
     },
@@ -121,13 +134,16 @@ export function link(socket: TLSSocket, run: string, actor: Actor) {
       return stopped;
     },
     send(phase: Phase, body: unknown = true) {
+      signal.throwIfAborted();
       const frame = JSON.stringify({ run, actor, n: ++seq, phase, body });
       guard(!socket.destroyed && Buffer.byteLength(frame) <= 8192);
       socket.write(frame + "\n");
     },
     async read(phase: Phase) {
+      signal.throwIfAborted();
       while (!buffer.includes("\n")) {
         const next = await stream.next();
+        signal.throwIfAborted();
         guard(!next.done && typeof next.value === "string");
         buffer += next.value;
         guard(buffer.length <= 16384);

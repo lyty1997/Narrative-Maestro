@@ -97,6 +97,22 @@ const cleanup = suite(
 );
 
 const unit = {
+  "scripts/batch-lifetime": suite(
+    14,
+    "一次停机只转发一次，独立进程组退出且保留现场 取消先到",
+    "一次停机只转发一次，独立进程组退出且保留现场 断开先到",
+    "中止两端的在途读帧，不能作为停止证明 桌面离线",
+    "中止两端的在途读帧，不能作为停止证明 批次终止",
+    "已停止桌面正常离开不打断另一端，只有两份确认可回收",
+    "取消后已缓冲的下一帧也不能继续创作",
+    "停止后不得从撤权核验进入创作",
+    ...["start", "pause", "close", "resume"].map(
+      (step) => "撤销创作不得拉起下一进程，已启动服务仍要关闭 " + step
+    ),
+    "浏览器退出一次，清理异常不能被取消吞掉",
+    "真实双向 TLS 桌面收尾 正常确认",
+    "真实双向 TLS 桌面收尾 未确认断开"
+  ),
   "scripts/writer-observation": suite(
     27,
     "争锁、暂停、重新生成和成功查回须为同章四请求三个操作",
@@ -321,7 +337,8 @@ export const matrices = {
   db,
   windows: {
     "scripts/cross-machine-tls": { ...tls, separate: linuxHandshake },
-    "scripts/session-cleanup": cleanup
+    "scripts/session-cleanup": cleanup,
+    "scripts/writer-observation": unit["scripts/writer-observation"]
   },
   m06: { "scripts/native-mcp-contract": contract }
 } satisfies Record<string, Record<string, RequiredSuite>>;

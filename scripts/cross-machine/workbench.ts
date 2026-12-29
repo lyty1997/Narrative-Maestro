@@ -14,8 +14,14 @@ import { guard, type Check } from "./lab.ts";
 import { endCreation, firstLogin, share, type Author, type Reopen } from "./pages.ts";
 import { editorRound } from "./creative.ts";
 import type { Steps } from "./editor-exercises.ts";
+import { closeOnAbort } from "./batch-lifetime.ts";
 
-async function workbench<T>(d: Device, act: (page: Page) => Promise<T>): Promise<T> {
+async function workbench<T>(
+  d: Device,
+  signal: AbortSignal | undefined,
+  act: (page: Page) => Promise<T>
+): Promise<T> {
+  signal?.throwIfAborted();
   checkDevice(d);
   const proc = spawn(d.exe, ["__workbench"], {
     cwd: dirname(d.exe),
@@ -37,23 +43,33 @@ async function workbench<T>(d: Device, act: (page: Page) => Promise<T>): Promise
     lines.close();
   });
   try {
-    const ready = await Promise.race([once(lines, "line", { signal: AbortSignal.timeout(30000) }), closed]);
+    const until = AbortSignal.timeout(30000);
+    const ready = await Promise.race([
+      once(lines, "line", { signal: signal ? AbortSignal.any([until, signal]) : until }),
+      closed
+    ]);
+    signal?.throwIfAborted();
     const url: unknown = ready?.[0];
     guard(typeof url === "string" && /^http:\/\/nm-[a-f0-9]{32}\.localhost:\d{1,5}$/u.test(url));
     const browser = await chromium.launch({ channel: "msedge", chromiumSandbox: true });
+    const closeBrowser = closeOnAbort(signal, () => browser.close());
     try {
+      signal?.throwIfAborted();
       const context = await browser.newContext({ acceptDownloads: false });
       try {
         const page = await context.newPage();
         page.setDefaultTimeout(15000);
         await page.goto(url + "/projects");
         guard(new URL(page.url()).origin === url);
-        return await act(page);
+        signal?.throwIfAborted();
+        const result = await act(page);
+        signal?.throwIfAborted();
+        return result;
       } finally {
         await context.close();
       }
     } finally {
-      await browser.close();
+      await closeBrowser();
     }
   } finally {
     proc.stdin.end();
@@ -66,13 +82,15 @@ export async function enrollment(
   d: Device,
   a: Author,
   codes: { old: string; setup: string },
-  report?: (stage: string) => void
+  report?: (stage: string) => void,
+  signal?: AbortSignal
 ) {
+  signal?.throwIfAborted();
   const secret = randomBytes(30).toString("base64url");
   let reopen: Reopen | undefined;
   await check("empty", () => empty(d));
   await check("password", async () => {
-    reopen = await workbench(d, (p) => firstLogin(p, a, secret, codes.old, codes.setup, report));
+    reopen = await workbench(d, signal, (p) => firstLogin(p, a, secret, codes.old, codes.setup, report));
   });
   guard(reopen);
   return reopen;
@@ -84,27 +102,35 @@ export async function permission(
   reopen: Reopen,
   deniedBooks: string[],
   unchanged: (action: () => Promise<void>) => Promise<void>,
-  report?: (stage: string) => void
+  report?: (stage: string) => void,
+  signal?: AbortSignal
 ) {
+  signal?.throwIfAborted();
   const b = a.book;
   await check("empty", () => empty(d));
   await check("grant", async () => {
+    signal?.throwIfAborted();
     const cancelled = await request(d, b);
-    await workbench(d, async (page) => {
+    await workbench(d, signal, async (page) => {
       await reopen(page);
       await share(page, b, cancelled, "cancel", report);
     });
     // 当前页面只能取消本次核对，不能当作服务端明确拒绝。
+    signal?.throwIfAborted();
     await empty(d);
   });
+  signal?.throwIfAborted();
   const pending = await request(d, b);
   await check("grant", () =>
-    workbench(d, async (page) => {
+    workbench(d, signal, async (page) => {
       await reopen(page);
       await share(page, b, pending, "approve", report);
     })
   );
-  const read = () => readOnly(d, b, pending.session_id);
+  const read = () => {
+    signal?.throwIfAborted();
+    return readOnly(d, b, pending.session_id);
+  };
   await check("reopen", async () => {
     await read();
   });
@@ -122,24 +148,28 @@ export async function exerciseWorkbench(
   reopen: Reopen,
   last: boolean,
   report: (step: string) => void,
-  wire: Steps
+  wire: Steps & { signal: AbortSignal }
 ) {
+  const { signal } = wire;
   report("end-grant");
-  await workbench(d, async (page) => {
+  await workbench(d, signal, async (page) => {
     await reopen(page);
     await endCreation(page, author.book);
   });
+  signal.throwIfAborted();
   report("check-revoked");
   await invoke(d, "context", { project_id: author.book.project }, "cli.grant_invalid");
+  signal.throwIfAborted();
   await empty(d);
   wire.send("revoked");
   if (last) {
     const open = async <T>(act: (p: Page) => Promise<T>) =>
-      workbench(d, async (page) => {
+      workbench(d, signal, async (page) => {
         await reopen(page);
         return await act(page);
       });
     await editorRound(open, author, report, wire);
+    signal.throwIfAborted();
     report("final-empty");
     await empty(d);
     wire.send("restored");

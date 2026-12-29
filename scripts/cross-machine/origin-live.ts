@@ -9,6 +9,7 @@ import { readFileSync, lstatSync, realpathSync } from "node:fs";
 import { userInfo, homedir } from "node:os";
 import { join } from "node:path";
 import { free, live, supervise } from "./workbench-service.ts";
+import { watchTermination, closeOnAbort } from "./batch-lifetime.ts";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -39,10 +40,8 @@ const loopback = "http://127.0.0.1:";
 const webPort = 13480;
 const apiPort = 13481;
 const stopped = new AbortController();
-for (const s of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
-  process.once(s, () => {
-    stopped.abort();
-  });
+const controlled = process.argv[2] === "--batch" || process.argv[2] === "--exchange";
+const unwatch = watchTermination(stopped, controlled ? process.stdin : undefined);
 let step = "identity";
 const outcome = { cleared: false };
 const input = z.strictObject({
@@ -70,10 +69,12 @@ function validateUrl(url: string, user: string, database: string) {
   );
 }
 async function service(dir: "api" | "web", extra: NodeJS.ProcessEnv) {
+  stopped.signal.throwIfAborted();
   const api = dir === "api";
   const port = api ? apiPort : webPort;
   step = dir + "-port";
   await free(port);
+  stopped.signal.throwIfAborted();
   step = dir + "-start";
   const proc = spawn(
     process.execPath,
@@ -102,7 +103,7 @@ async function service(dir: "api" | "web", extra: NodeJS.ProcessEnv) {
       guard(live(proc));
       const response = await fetch(loopback + String(port) + (api ? "/healthz" : "/login"), {
         redirect: "error",
-        signal: AbortSignal.timeout(30000)
+        signal: AbortSignal.any([stopped.signal, AbortSignal.timeout(30000)])
       }).catch(() => undefined);
       if (response) {
         try {
@@ -112,12 +113,13 @@ async function service(dir: "api" | "web", extra: NodeJS.ProcessEnv) {
               await response.json()
             );
           else guard((await response.text()).includes("/_next/"));
+          stopped.signal.throwIfAborted();
           return close;
         } finally {
           await response.body?.cancel().catch(() => undefined);
         }
       }
-      await delay(250);
+      await delay(250, undefined, { signal: stopped.signal });
     }
     throw Error();
   } catch (error) {
@@ -185,7 +187,7 @@ async function main() {
     if (settings.tls) {
       step = "desktops";
       console.error("WAITING_FOR_WINDOWS");
-      desktops = await connectDesktops(run, writer, settings.tls, stopped.signal);
+      desktops = await connectDesktops(run, writer, settings.tls, stopped);
       console.error("WINDOWS_READY");
     }
     for (const key of actors) {
@@ -233,8 +235,11 @@ async function main() {
           }
         }
         step = "firefox";
-        const browser = await launchOriginBrowser();
+        stopped.signal.throwIfAborted();
+        const browser = await launchOriginBrowser(true);
+        const closeBrowser = closeOnAbort(stopped.signal, () => browser.close());
         try {
+          stopped.signal.throwIfAborted();
           const context = await browser.newContext({ acceptDownloads: false });
           try {
             const page = await context.newPage();
@@ -280,7 +285,7 @@ async function main() {
             await context.close();
           }
         } finally {
-          await browser.close();
+          await closeBrowser();
         }
       } finally {
         await stopApi();
@@ -289,57 +294,67 @@ async function main() {
     if (desktops) {
       stopBusiness = await service("api", common);
       const confirm = async () => {
+        stopped.signal.throwIfAborted();
         step = "bindings";
         guard(registry().length === 2 && new Set(ids.values()).size === 2);
         for (const k of actors) await confirmOwner(settings.systemUrl, data, k, z.uuid().parse(ids.get(k)));
       };
       const connected = desktops;
       const progress = (label: string) => {
+        stopped.signal.throwIfAborted();
         step = "creative-" + label;
       };
-      await exerciseStages(workbench, {
-        bindings: confirm,
-        read: async (k, revoked) => {
-          await business(
-            connected[k],
-            settings.appUrl,
-            data,
-            (s) => {
-              step = s + "-" + k;
-            },
-            revoked
-          );
-          console.error("READ_ONLY_OK_" + k);
+      await exerciseStages(
+        workbench,
+        {
+          bindings: confirm,
+          read: async (k, revoked) => {
+            await business(
+              connected[k],
+              settings.appUrl,
+              data,
+              (s) => {
+                step = s + "-" + k;
+              },
+              revoked
+            );
+            console.error("READ_ONLY_OK_" + k);
+          },
+          verifyRevocation: async (k) => verifyRevoked(settings.appUrl, data[k]),
+          verifySamples: async () => {
+            await observe(settings.appUrl, data);
+          },
+          productionDone: () => {
+            console.error("E03 PRODUCTION REVOKED");
+          },
+          creative: async () => {
+            guard(stopBusiness && workbench);
+            await stopBusiness();
+            stopBusiness = undefined;
+            const target = await runEditor(
+              {
+                start: () => service("api", { ...runtime, ...apiPhase("creative", settings.pair) }),
+                bindings: confirm,
+                pause: (stop) =>
+                  pauseRound(settings.appUrl, runtime.VALKEY_URL, run, data.b, connected.b, stop, progress),
+                resume: (saved) => resumeRound(settings.appUrl, data.b, saved, connected.b, progress),
+                restoreProduction: async () => {
+                  const failedAt = step;
+                  stopBusiness = await service("api", common);
+                  step = failedAt;
+                }
+              },
+              stopped.signal
+            );
+            await confirm();
+            for (const k of actors) await verifyRevoked(settings.appUrl, data[k]);
+            await observe(settings.appUrl, data, target);
+            console.error("E04 MOCK VERIFIED");
+          }
         },
-        verifyRevocation: async (k) => verifyRevoked(settings.appUrl, data[k]),
-        verifySamples: async () => {
-          await observe(settings.appUrl, data);
-        },
-        productionDone: () => {
-          console.error("E03 PRODUCTION REVOKED");
-        },
-        creative: async () => {
-          guard(stopBusiness && workbench);
-          await stopBusiness();
-          stopBusiness = undefined;
-          const target = await runEditor({
-            start: () => service("api", { ...runtime, ...apiPhase("creative", settings.pair) }),
-            bindings: confirm,
-            pause: (stop) =>
-              pauseRound(settings.appUrl, runtime.VALKEY_URL, run, data.b, connected.b, stop, progress),
-            resume: (saved) => resumeRound(settings.appUrl, data.b, saved, connected.b, progress),
-            restoreProduction: async () => {
-              const failedAt = step;
-              stopBusiness = await service("api", common);
-              step = failedAt;
-            }
-          });
-          await confirm();
-          for (const k of actors) await verifyRevoked(settings.appUrl, data[k]);
-          await observe(settings.appUrl, data, target);
-          console.error("E04 MOCK VERIFIED");
-        }
-      });
+        stopped.signal
+      );
+      stopped.signal.throwIfAborted();
       console.error("E03 BUSINESS OK");
     }
   } finally {
@@ -348,6 +363,7 @@ async function main() {
     try {
       if (desktops) {
         try {
+          stopped.signal.throwIfAborted();
           for (const key of actors) {
             const wire = desktops[key];
             if (!wire.stopped) {
@@ -361,6 +377,7 @@ async function main() {
         }
       }
       if (settings.tls) {
+        stopped.signal.throwIfAborted();
         if (batch) requireStopped(desktops);
         if (!stopBusiness && (batch || registry().length)) stopBusiness = await service("api", common);
         step = "remove";
@@ -380,6 +397,7 @@ async function main() {
         await stopWeb();
       }
     }
+    stopped.signal.throwIfAborted();
     if (settings.pair) {
       step = "verify-removal-history";
       requireFreshInstance(history);
@@ -398,5 +416,6 @@ try {
   process.exitCode = outcome.cleared ? 73 : 1;
 } finally {
   // 失败时尚未读到末次回执。父进程在等归属证明，不能再反过来等父进程关闭输入。
-  if (process.argv[2] === "--batch" || process.argv[2] === "--exchange") process.stdin.destroy();
+  if (controlled) process.stdin.destroy();
+  unwatch();
 }

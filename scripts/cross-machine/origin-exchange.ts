@@ -30,8 +30,10 @@ export async function connectDesktops(
   run: string,
   writer: string,
   c: z.infer<typeof credentials>,
-  signal: AbortSignal
+  controller: AbortController
 ) {
+  const { signal } = controller;
+  signal.throwIfAborted();
   const sessions = new Map<Actor, Wire>();
   const sockets = new Set<TLSSocket>();
   const server = createServer(
@@ -49,7 +51,7 @@ export async function connectDesktops(
         const key = actors.find((k) => pin(c[k]) === id);
         guard(key && !sessions.has(key) && server.listening);
         sockets.add(socket);
-        sessions.set(key, link(socket, run, key));
+        sessions.set(key, link(socket, run, key, controller));
       } catch {
         socket.destroy();
       }
@@ -59,7 +61,7 @@ export async function connectDesktops(
   server.on("error", () => {
     failure.abort();
   });
-  server.listen(port, writer);
+  server.listen({ port, host: writer, signal });
   function close() {
     if (server.listening) server.close();
     for (const s of sockets) s.destroy();
@@ -76,6 +78,7 @@ export async function connectDesktops(
       b = sessions.get("b");
     guard(a && b);
     await Promise.all([a.ack("ready"), b.ack("ready")]);
+    signal.throwIfAborted();
     return { a, b, close };
   } catch (error) {
     close();
@@ -204,11 +207,13 @@ export async function awaitRemoval(
   ids: Map<string, string>,
   batch?: { run: string; proofs: Map<string, Proof> }
 ) {
+  signal.throwIfAborted();
   const { devices, removed } = readRegistry();
   guard(referenceHash(removed ?? []) === referenceHash(prior) && devices.length <= 2);
   // 浏览器可能在激活后、回报编号前断开。仍要以本轮两个账户的服务器绑定核对归属。
   const owners = new Set<string>();
   for (const d of devices) {
+    signal.throwIfAborted();
     const sql = postgres(url, { max: 1, onnotice: () => undefined });
     try {
       const rows =
@@ -222,6 +227,7 @@ export async function awaitRemoval(
       await sql.end({ timeout: 2 });
     }
   }
+  signal.throwIfAborted();
   for (const k of ids.keys()) guard(owners.has(k));
   const expected = references.parse([...prior, ...devices]);
   if (batch) {
@@ -245,6 +251,7 @@ export async function awaitRemoval(
       guard(referenceHash([...now.devices, ...(now.removed ?? [])]) === referenceHash(expected));
     }
   }
+  signal.throwIfAborted();
   // 管理器写入移除清单后还要做最后一次 API 回读。不得用定时器宣告成功。
   requireFreshInstance(expected);
   const hash = referenceHash(expected);

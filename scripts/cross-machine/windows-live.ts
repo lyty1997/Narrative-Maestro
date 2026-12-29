@@ -107,7 +107,7 @@ async function main() {
         "paired",
         paired.parse({ id: device.device, request, pack: { build, round, sha256: lease.sha256 } })
       );
-      const reopen = await enrollment(check, device, author, input, report);
+      const reopen = await enrollment(check, device, author, input, report, wire.signal);
       report("enrolled");
       wire.send("enrolled", device.device);
       guard((await wire.read("verify")) === (creative ? "workbench" : true));
@@ -127,7 +127,8 @@ async function main() {
             await wire.ack("stable");
           }
         },
-        report
+        report,
+        wire.signal
       );
       report("verified");
       if (creative) await exerciseWorkbench(device, author, reopen, key === "b", report, wire);

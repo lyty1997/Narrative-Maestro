@@ -6,6 +6,9 @@
 
 import { fork } from "node:child_process";
 import { once } from "node:events";
+import { Socket } from "node:net";
+import { TLSSocket } from "node:tls";
+import { link } from "../../scripts/cross-machine/live-link.ts";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { z } from "zod";
@@ -183,6 +186,41 @@ it.runIf(enabled)(
           });
           expect(ready).toBe(false);
         });
+        // 控制端在本轮确实持有行锁时取消。丢弃半帧，验证解锁后可立即写锁，
+        // 不能退化成等桌面读帧或 PG 空闲超时才释放。
+        const scope = new AbortController();
+        const socket = new TLSSocket(new Socket());
+        const desktop = link(socket, "ab".repeat(12), "b", scope);
+        let interrupted = false;
+        const probe = () =>
+          f.admin.begin(async (tx) => {
+            const rows =
+              await tx`select id from quota_monthly_buckets where project_id=${target.project} for update nowait`;
+            return rows.length;
+          });
+        try {
+          await expect(
+            duringPreview(
+              url,
+              identity,
+              target,
+              async () => {
+                await expect(probe()).rejects.toMatchObject({ code: "55P03" });
+                const pending = desktop.ack("preview", 15000);
+                socket.push("{");
+                scope.abort();
+                interrupted = socket.destroyed;
+                await pending;
+              },
+              stop
+            )
+          ).rejects.toThrow();
+          expect(interrupted).toBe(true);
+          expect(scope.signal.aborted).toBe(true);
+          expect(await probe()).toBe(1);
+        } finally {
+          socket.destroy();
+        }
         const offline = () => Promise.reject(Error("桌面断链"));
         await expect(duringPreview(url, identity, target, offline, stop)).rejects.toThrow("桌面断链");
         await expect(duringPreview(url, identity, target, report, stop)).rejects.toThrow(
@@ -191,11 +229,7 @@ it.runIf(enabled)(
         expect(ready).toBe(true);
         expect(attempts).toBe(0);
         expect(server.running()).toBe(true);
-        await f.admin.begin(async (tx) => {
-          const rows =
-            await tx`select id from quota_monthly_buckets where project_id=${target.project} for update nowait`;
-          expect(rows).toHaveLength(1);
-        });
+        expect(await probe()).toBe(1);
       } finally {
         await server.close();
       }

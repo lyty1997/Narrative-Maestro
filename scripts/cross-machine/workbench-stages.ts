@@ -35,14 +35,17 @@ interface Stages {
   creative(): Promise<void>;
 }
 
-export async function exerciseStages(workbench: boolean, actions: Stages) {
+export async function exerciseStages(workbench: boolean, actions: Stages, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   await actions.bindings();
   for (const actor of actors) {
+    signal?.throwIfAborted();
     let revoked = false;
     await actions.read(
       actor,
       workbench
         ? async () => {
+            signal?.throwIfAborted();
             guard(!revoked);
             revoked = true;
             await actions.verifyRevocation(actor);
@@ -50,15 +53,19 @@ export async function exerciseStages(workbench: boolean, actions: Stages) {
               await actions.verifyRevocation("a");
               await actions.bindings();
               await actions.verifySamples();
+              signal?.throwIfAborted();
               actions.productionDone();
+              signal?.throwIfAborted();
               await actions.creative();
             }
           }
         : undefined
     );
+    signal?.throwIfAborted();
     guard(revoked === workbench);
   }
   await actions.bindings();
+  signal?.throwIfAborted();
 }
 
 type Close = () => Promise<void>;
@@ -71,21 +78,30 @@ interface TestRounds<T> {
 }
 
 // 只有首轮正常退出才可重启后查回。失败也须先结束本轮 API，再交给生产入口复核与回收。
-export async function runEditor<T>(rounds: TestRounds<T>) {
+export async function runEditor<T>(rounds: TestRounds<T>, signal?: AbortSignal) {
   async function run<R>(task: (stop: Close) => Promise<R>) {
+    signal?.throwIfAborted();
     const close = await rounds.start();
     try {
+      signal?.throwIfAborted();
       await rounds.bindings();
-      return await task(close.stopWriter);
+      signal?.throwIfAborted();
+      return await task(async () => {
+        signal?.throwIfAborted();
+        await close.stopWriter();
+      });
     } finally {
       await close();
     }
   }
+  let target: T;
   try {
-    const target = await run((stop) => rounds.pause(stop));
+    target = await run((stop) => rounds.pause(stop));
     await run(() => rounds.resume(target));
-    return target;
   } finally {
-    await rounds.restoreProduction();
+    // 普通业务失败仍须重新核验。批次取消则只关闭已有服务，保留现场。
+    if (!signal?.aborted) await rounds.restoreProduction();
   }
+  signal?.throwIfAborted();
+  return target;
 }
