@@ -16,11 +16,11 @@ import { guard } from "../../scripts/cross-machine/lab.ts";
 const listener = `
  const server=require("node:net").createServer(s=>s.destroy());
  setTimeout(()=>process.exit(2),15000).unref();
- process.once("SIGTERM",()=>server.close(()=>setTimeout(()=>process.exit(0),150)));
+ process.once("SIGTERM",()=>server.close(()=>setTimeout(()=>process.exit(Number(process.argv[1])),150)));
  server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
 `;
 async function start(api: boolean) {
-  const child = spawn(process.execPath, ["-e", listener], {
+  const child = spawn(process.execPath, ["-e", listener, api ? "0" : "143"], {
     detached: true,
     stdio: ["ignore", "pipe", "ignore"],
     env: { NODE_ENV: "test" }

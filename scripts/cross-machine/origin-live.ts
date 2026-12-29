@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { readFileSync, lstatSync, realpathSync } from "node:fs";
 import { userInfo, homedir } from "node:os";
 import { join } from "node:path";
-import { free, live, supervise } from "./workbench-service.ts";
+import { closeServices, free, live, supervise } from "./workbench-service.ts";
 import { watchTermination, closeOnAbort } from "./batch-lifetime.ts";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
@@ -391,11 +391,9 @@ async function main() {
         );
       }
     } finally {
-      try {
-        await stopBusiness?.();
-      } finally {
-        await stopWeb();
-      }
+      await closeServices(stopBusiness, stopWeb, (failure) => {
+        step = failure;
+      });
     }
     stopped.signal.throwIfAborted();
     if (settings.pair) {

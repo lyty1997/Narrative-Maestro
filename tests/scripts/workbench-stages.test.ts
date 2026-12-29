@@ -16,6 +16,71 @@ import {
   runEditor
 } from "../../scripts/cross-machine/workbench-stages.ts";
 import { checkChapter } from "../../scripts/cross-machine/workbench-evidence.ts";
+import { closeServices, verifyExit } from "../../scripts/cross-machine/workbench-service.ts";
+import { originFailure } from "../../scripts/cross-machine/origin-result.ts";
+
+it("主动关停只接受 Next 的 143 和 API 的 0，信号中止和强退不能签收", () => {
+  for (const api of [false, true]) {
+    const normal = { exitCode: api ? 0 : 143, signalCode: null };
+    verifyExit(normal, api, "requested");
+    expect(() => {
+      verifyExit(normal, !api, "requested");
+    }).toThrow();
+    for (const state of ["running", "forced"] as const)
+      expect(() => {
+        verifyExit(normal, api, state);
+      }).toThrow();
+    for (const exitCode of [1, 130, null])
+      expect(() => {
+        verifyExit({ exitCode, signalCode: null }, api, "requested");
+      }).toThrow();
+    for (const signalCode of ["SIGTERM", "SIGKILL"] as const)
+      expect(() => {
+        verifyExit({ exitCode: null, signalCode }, api, "requested");
+      }).toThrow();
+  }
+});
+
+it("移除后的服务关停失败归属原服务，API 失败也要回收 Web", async () => {
+  for (const fault of ["none", "api-stop", "web-stop"]) {
+    const calls: string[] = [];
+    const close = (name: string) => () => {
+      calls.push(name);
+      return name === fault ? Promise.reject(Error(name)) : Promise.resolve();
+    };
+    const result = closeServices(close("api-stop"), close("web-stop"), (step) =>
+      calls.push(step + "-failed")
+    );
+    if (fault === "none") await expect(result).resolves.toBeUndefined();
+    else await expect(result).rejects.toThrow(fault);
+    expect(calls).toEqual([
+      "api-stop",
+      ...(fault === "api-stop" ? ["api-stop-failed"] : []),
+      "web-stop",
+      ...(fault === "web-stop" ? ["web-stop-failed"] : [])
+    ]);
+  }
+});
+
+it("已交付证书后报告写作机实际失败阶段，不回显其他输出", () => {
+  const step = "deliver-server-cert";
+  const raw = 'ignored\r\n{"scope":"e03","failed":"origin"}\r\n';
+  expect(originFailure(raw, true, step)).toStrictEqual({
+    step: "164-origin",
+    phase: "origin",
+    reason: undefined
+  });
+  expect(originFailure(raw, false, step).step).toBe(step);
+  expect(
+    originFailure('{"scope":"e03","failed":"history-save","reason":"ENOSPC"}', true, step)
+  ).toStrictEqual({ step: "164-history-save", phase: "history-save", reason: "ENOSPC" });
+  for (const text of ["", "ignored", '{"scope":"e03","failed":"origin","reason":"not a code"}'])
+    expect(originFailure(text, true, step)).toStrictEqual({
+      step: "164-result",
+      phase: undefined,
+      reason: undefined
+    });
+});
 
 it("每位作者在跨网关连续登录时独立计时，失败也扣减且不重试", async () => {
   let elapsed = 0;

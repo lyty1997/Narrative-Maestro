@@ -12,6 +12,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { z } from "zod";
 import { guard, inventory, owner, verifierTime, verifyClocks } from "./lab.ts";
 import { certificateDelay, publicCert, trial } from "./live-link.ts";
+import { originFailure } from "./origin-result.ts";
 import { digest } from "../native/package.ts";
 
 const manifest = z.strictObject({
@@ -216,6 +217,7 @@ async function main() {
   step = "164-previous-run";
   if (legacy) guard(state === "READY" || state === "CLOSED");
   let passed = false;
+  let failedStep: string | undefined;
   if (!legacy) {
     step = "install";
     desktop("start", { writerClock: writerClock?.toString() });
@@ -339,6 +341,7 @@ async function main() {
           step = "deliver-server-cert";
           desktop("deliver", { cert });
           delivered = true;
+          step = "164-result";
           console.log("164 + 168 CONNECTING");
           break;
         }
@@ -357,9 +360,10 @@ async function main() {
         );
       console.log("164", passed ? "BUSINESS OK" : "BUSINESS FAILED", clean ? "CLEAN" : "HOLD");
       if (!passed) {
-        const failed =
-          /^\{"scope":"e03","failed":"([a-z0-9-]{1,48})"(?:,"reason":"([A-Z0-9_]{3,24})")?\}$/mu.exec(out);
-        if (failed) console.error("164", failed[1], failed[2] ?? "");
+        const failed = originFailure(out, delivered, step);
+        failedStep = failed.step;
+        step = failedStep;
+        if (failed.phase) console.error("164", failed.phase, failed.reason ?? "");
         if (!clean) console.error("168", ...progress().map((r) => r.stage));
       }
       guard(clean && /\bDISABLED_VERIFIED \d+\b/u.test(out));
@@ -394,7 +398,7 @@ async function main() {
   guard(terminal.filter((v) => /^nm-lab-[ab] clean 0$/u.test(v)).length === 2);
   console.log("168 CLEAN");
   if (!legacy) {
-    step = "business";
+    step = failedStep ?? "business";
     guard(
       passed &&
         (creative

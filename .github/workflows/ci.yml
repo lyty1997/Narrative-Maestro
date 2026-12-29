@@ -122,6 +122,9 @@ jobs:
       - name: Verify app builds
         run: pnpm build
 
+      - name: Verify graceful shutdown of the built production site
+        run: node --experimental-strip-types scripts/native-check/next-shutdown.ts
+
   diagrams:
     name: Archify and PlantUML diagrams
     runs-on: ubuntu-latest
