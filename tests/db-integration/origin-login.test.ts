@@ -10,6 +10,7 @@ import { createUuidV7, workbenchApi } from "@narrative-maestro/shared";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { openCliFixture, type CliFixture } from "./cli-fixture.ts";
+import { roles } from "./test-roles.ts";
 
 const digest = (s: string) => createHash("sha256").update(s, "ascii").digest("hex");
 const fresh = () => randomBytes(16).toString("base64url");
@@ -135,7 +136,7 @@ production("邀请只消费一次，重装 API 后由指定本人发码，退出
     await f.admin`DELETE FROM origin_credentials WHERE user_id=${state.user.id}`;
     expect((await next(me, undefined, cookies(again))).status).toBe(401);
     const [row] =
-      await f.admin`SELECT used_by=${state.user.id} AS used,NOT has_table_privilege(${z.string().parse(process.env["NM_TEST_APP_ROLE"])},'invite_codes','SELECT') AS blocked FROM invite_codes WHERE digest=${digest(invite)}`;
+      await f.admin`SELECT used_by=${state.user.id} AS used,NOT has_table_privilege(${roles.app},'invite_codes','SELECT') AS blocked FROM invite_codes WHERE digest=${digest(invite)}`;
     expect(row).toMatchObject({ used: true, blocked: true });
   } finally {
     await f.close();
