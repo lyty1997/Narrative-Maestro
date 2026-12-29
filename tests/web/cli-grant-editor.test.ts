@@ -98,6 +98,40 @@ it.each([2, 8, 24, 0])("共享设备确认页显式提交创作周期 %i", async
   });
 });
 
+it("浏览器比写作机快一天，仍按本地时区提交自定义截止供写作机裁决", async () => {
+  const date = "2031-03-17T08:20";
+  const chosen = Date.parse(date);
+  const now = vi.spyOn(Date, "now").mockReturnValue(chosen + 86400000);
+  try {
+    planReview({
+      session_id: createUuidV7(),
+      sharing: "device",
+      mode: "independent",
+      device_name: "试用电脑",
+      pending_until: new Date(chosen - 3600000).toISOString()
+    });
+    const submit = vi.fn();
+    const view = render(editor({ choices: [], targets: [] }, submit));
+    fireEvent.change(view.getByLabelText("作品分享码"), { target: { value: "A".repeat(43) } });
+    fireEvent.change(view.getByLabelText("想请助手做什么"), { target: { value: "只读核对" } });
+    fireEvent.click(view.getByRole("button", { name: "核对授权" }));
+    fireEvent.click(await view.findByLabelText("自定义截止"));
+    const confirm = view.getByRole("button", { name: "确认授权" });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(view.getByLabelText("截止时间"), { target: { value: date } });
+    expect(confirm).toBeEnabled();
+    expect(view.getByRole("group", { name: "本次创作时长" }).querySelector("time")).toHaveAttribute(
+      "dateTime",
+      new Date(chosen).toISOString()
+    );
+    fireEvent.click(confirm);
+    expect(submit).toHaveBeenCalledOnce();
+    expect(submit.mock.calls[0]?.[0]).toMatchObject({ period: { until: new Date(chosen).toISOString() } });
+  } finally {
+    now.mockRestore();
+  }
+});
+
 it("告诉作者哪些步骤能启用起草和审阅，选章不自动分享正文，三种成果可一起勾选", async () => {
   const preview: CliPreview = {
     session_id: createUuidV7(),

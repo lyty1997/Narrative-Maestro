@@ -26,7 +26,11 @@ const HistoryIds = z
   .array(UuidSchema.toLowerCase())
   .refine((ids) => ids.length % 2 === 0 && new Set(ids).size === ids.length);
 // 自定义截止按数据库实际签发时刻判断，浏览器时钟不参与授权裁决。
-const GrantInstant = IsoDateSchema.refine((value) => Number.isFinite(Date.parse(value)));
+const GrantInstant = IsoDateSchema.refine((value) => {
+  // 时区偏移可能把四位年份推到公元 0 年或五位年份，无法经 PG 和响应 schema 往返。
+  const year = new Date(value).getUTCFullYear();
+  return year >= 1 && year <= 9999;
+});
 export const CliGrantPeriodSchema = z.union([
   z.strictObject({ hours: z.literal([2, 8, 24]) }),
   z.strictObject({ until: GrantInstant })

@@ -20,3 +20,17 @@ it("换时区表示同一时刻不算延长", () => {
   expect(extend("2030-01-02T00:00:00Z")).toBe(false);
   expect(extend("2030-01-02T00:00:01Z")).toBe(true);
 });
+
+it("授权输入换算 UTC 后仍须能写入和按四位年份回读", () => {
+  for (const invalid of ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-08:00"]) {
+    expect(CliGrantPeriodSchema.safeParse({ until: invalid }).success).toBe(false);
+    expect(CliGrantExtendSchema.safeParse({ expected_expires_at: invalid, expires_at: until }).success).toBe(
+      false
+    );
+    expect(CliGrantExtendSchema.safeParse({ expected_expires_at: until, expires_at: invalid }).success).toBe(
+      false
+    );
+  }
+  for (const valid of ["0001-01-01T00:00:00Z", "9999-12-31T23:59:59.999999999Z"])
+    expect(CliGrantPeriodSchema.safeParse({ until: valid }).success).toBe(true);
+});

@@ -57,6 +57,9 @@ const Target = z.strictObject({
   hasDraft: z.boolean()
 });
 const owner = and(eq(grants.tenantId, tenantId), eq(grants.userId, userId));
+// 使用与授权回读相同的 UTC 毫秒。不能先交给 PG 解析后再截断，
+// 超过六位的小数可能已经被数据库舍入到了下一毫秒。
+const wireInstant = (value: string): string => new Date(value).toISOString();
 const receiptFields = {
   id: contributions.id,
   operationId: contributions.operationId,
@@ -212,7 +215,7 @@ export class PgCliRepository implements CliRepository {
           expiresAt:
             "hours" in period
               ? sql`${issued}::timestamptz + make_interval(hours => ${period.hours}::integer)`
-              : sql`${period.until}::timestamptz`
+              : sql`${wireInstant(period.until)}::timestamptz`
         }),
         projectId: input.projectId,
         chapterId: input.chapterId,
@@ -232,8 +235,21 @@ export class PgCliRepository implements CliRepository {
     if (!created) throw new DomainError("cli.pair_used");
   }
   async extend(projectId: string, id: string, expected: string, expires: string) {
+    // 历史截止可能精确到微秒。仅在其毫秒表示匹配时取回原值，保留数据库精度，
+    // 由 cli_extend_period 获锁后再次严格比较。并发延期必定跨越毫秒边界。
+    const original = this.tx
+      .select({ at: grants.expiresAt })
+      .from(grants)
+      .where(
+        and(
+          owner,
+          eq(grants.projectId, projectId),
+          eq(grants.id, id),
+          sql`date_trunc('milliseconds',${grants.expiresAt}) = ${wireInstant(expected)}::timestamptz`
+        )
+      );
     const [row] = await this.tx.execute(sql`SELECT public.cli_extend_period(
-      ${projectId}::uuid,${id}::uuid,${expected}::timestamptz,${expires}::timestamptz) AS updated`);
+      ${projectId}::uuid,${id}::uuid,(${original}),${wireInstant(expires)}::timestamptz) AS updated`);
     return row?.["updated"] === true;
   }
   private byCode(pairCode: string) {

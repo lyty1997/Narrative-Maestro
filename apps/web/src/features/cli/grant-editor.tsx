@@ -94,7 +94,8 @@ export function GrantEditor({
   const [hours, setHours] = React.useState<2 | 8 | 24 | 0>(8);
   const [until, setUntil] = React.useState("");
   const deadline = hours ? Date.now() + hours * 3600000 : Date.parse(until);
-  const validPeriod = Number.isFinite(deadline) && deadline > Date.now();
+  // 浏览器墙钟可能与写作机不同，是否仍在未来由写作机裁决。
+  const validPeriod = Number.isFinite(deadline);
   const { code, preview, previous, assistant } = pair;
   const [question, setQuestion] = React.useState("");
   const [history, setHistory] = React.useState<SharedPair[]>([]);
