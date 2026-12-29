@@ -72,6 +72,24 @@ it("同名文件各有 30 条无关的成功冒烟也不能顶替真实 PG 组�
   expect(() => requireMatrix(result("integration"), "unit")).toThrow();
 });
 
+it("两个平台都要求执行同号查回的网络结束与断流反例", () => {
+  for (const profile of ["unit", "windows"] as const) {
+    const report = result(profile);
+    const row = report.testResults.find((f) => f.name.endsWith("writer-observation.test.ts"));
+    for (const fault of ["渲染进程取消", "无分块结束符", "提前取消", "结束事件矛盾", "同号重试"]) {
+      const test = row?.assertionResults.find((t) => t.fullName.endsWith(" " + fault));
+      if (!test) throw Error("缺少同号查回必测项 " + fault);
+      test.status = "skipped";
+      expect(() => requireMatrix(report, profile)).toThrow(/未执行/);
+      test.status = "passed";
+      const name = test.fullName;
+      test.fullName = "其他冒烟";
+      expect(() => requireMatrix(report, profile)).toThrow(/关键用例/);
+      test.fullName = name;
+    }
+  }
+});
+
 it("仅豁免已列出的异平台对照，M06 双包或 Linux 双向验签未执行不能签收", () => {
   const full = result("unit");
   const skipped: string[] = [];

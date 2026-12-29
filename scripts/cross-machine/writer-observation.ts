@@ -4,12 +4,12 @@
  * 文件摘要：在隔离 Edge 的共享 Worker 内旁听生成请求，不改写流量，仅在内存对照操作摘要和网络完成状态。
  */
 import { createHash } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import type { Page } from "playwright-core";
 import { z } from "zod";
 import { parseSse } from "../../apps/web/src/api/sse.ts";
 import { WriterSseChunkSchema, WRITER_SSE_FRAMING_LIMITS } from "../../packages/shared/src/api/llm-stream.ts";
 import { guard } from "./lab.ts";
+import { bounded, startLoading, type ReplayRequest } from "./writer-loading.ts";
 
 interface Previous {
   chapter: string;
@@ -21,21 +21,41 @@ interface Attempt {
   key: string;
   status?: number;
   end?: string;
+  sent: number;
+  headers?: number;
+  bytes: number;
+  abortedAt?: number;
 }
+type Mark = (stage: string) => void;
 const event = z.object({
   method: z.string(),
   params: z.object({
     requestId: z.string().min(1),
+    timestamp: z.number().optional(),
+    dataLength: z.int().nonnegative().optional(),
+    type: z.string().optional(),
+    errorText: z.string().optional(),
+    canceled: z.boolean().optional(),
+    blockedReason: z.unknown().optional(),
+    corsErrorStatus: z.unknown().optional(),
     request: z.unknown().optional(),
     response: z.unknown().optional()
   })
 });
+const tracked = new Set([
+  "Network.requestWillBeSent",
+  "Network.responseReceived",
+  "Network.dataReceived",
+  "Network.loadingFinished",
+  "Network.loadingFailed"
+]);
 const request = z.object({ url: z.string(), method: z.string(), headers: z.record(z.string(), z.unknown()) });
 const response = z.object({
   url: z.string(),
   status: z.number(),
   mimeType: z.string(),
   fromDiskCache: z.boolean().optional(),
+  fromPrefetchCache: z.boolean().optional(),
   fromServiceWorker: z.boolean().optional()
 });
 
@@ -52,9 +72,18 @@ export function writerRound(page: URL, project: string, previous?: Previous) {
   const route = page.origin + "/api/v1/chapters/" + chapter + "/generate";
   const attempts: Attempt[] = [];
   let closing = false;
+  let verified = false;
   function record(frame: unknown) {
+    if (
+      !frame ||
+      typeof frame !== "object" ||
+      !("method" in frame) ||
+      typeof frame.method !== "string" ||
+      !tracked.has(frame.method)
+    )
+      return;
     const parsed = event.safeParse(frame);
-    if (!parsed.success) return;
+    guard(parsed.success);
     const { method, params } = parsed.data;
     const id = params.requestId;
     const attempt = attempts.find((a) => a.id === id);
@@ -77,17 +106,41 @@ export function writerRound(page: URL, project: string, previous?: Previous) {
         guard(!previous.keys.includes(digest));
         if (attempts.length) guard(closing && digest === attempts[0]?.key);
       } else guard(digest !== attempts[0]?.key);
-      attempts.push({ id, key: digest });
+      attempts.push({ id, key: digest, sent: params.timestamp ?? 0, bytes: 0 });
     } else if (attempt && method === "Network.responseReceived") {
       const res = response.safeParse(params.response);
-      guard(res.success && res.data.url === route && !res.data.fromDiskCache && !res.data.fromServiceWorker);
+      guard(
+        res.success &&
+          res.data.url === route &&
+          !res.data.fromDiskCache &&
+          !res.data.fromPrefetchCache &&
+          !res.data.fromServiceWorker
+      );
       const expected = previous || attempt !== attempts[0] ? 200 : 423;
       guard(!attempt.status && !attempt.end && res.data.status === expected);
       guard(res.data.mimeType === (expected === 423 ? "application/json" : "text/event-stream"));
       attempt.status = res.data.status;
+      attempt.headers = params.timestamp ?? 0;
+    } else if (attempt && previous && attempt === attempts[1] && method === "Network.dataReceived") {
+      guard(attempt.status === 200 && !attempt.end && params.dataLength !== undefined);
+      attempt.bytes += params.dataLength;
+      guard(attempt.bytes <= 65536);
     } else if (attempt && (method === "Network.loadingFinished" || method === "Network.loadingFailed")) {
       guard(attempt.status && !attempt.end);
       attempt.end = method;
+      if (previous && attempt === attempts[1] && method === "Network.loadingFailed") {
+        // 转交 ReadableStream 可能让渲染进程报告取消。它只能进入独立复核，
+        // 不能证明网络正常结束。显式断流、策略阻断或缺失原因直接拒绝。
+        guard(
+          params.type === "Fetch" &&
+            params.canceled === true &&
+            params.errorText === "net::ERR_ABORTED" &&
+            params.timestamp !== undefined &&
+            params.blockedReason === undefined &&
+            params.corsErrorStatus === undefined
+        );
+        attempt.abortedAt = params.timestamp;
+      }
     }
   }
   return {
@@ -96,18 +149,33 @@ export function writerRound(page: URL, project: string, previous?: Previous) {
       guard(previous && !closing && attempts.length === 1 && attempts[0]?.status === 200 && !attempts[0].end);
       closing = true;
     },
-    replay() {
+    ended: () => !!attempts[1]?.end,
+    async replay(receive: (request: ReplayRequest) => Promise<unknown>, report?: Mark) {
       const last = attempts[1];
-      guard(previous && closing && last?.status === 200 && last.end === "Network.loadingFinished");
-      return last.id;
+      guard(
+        previous &&
+          closing &&
+          !verified &&
+          last?.status === 200 &&
+          last.headers &&
+          (last.end === "Network.loadingFinished" || last.abortedAt !== undefined)
+      );
+      const value = await receive({
+        id: last.id,
+        route,
+        sent: last.sent,
+        headers: last.headers,
+        ...(last.abortedAt === undefined ? {} : { abortedAt: last.abortedAt })
+      });
+      report?.("writer-replay-stream");
+      const size = await verifyReplay(value, chapter);
+      report?.("writer-replay-bytes");
+      guard(size === last.bytes);
+      verified = true;
     },
     finish() {
       guard(attempts.length === 2 && attempts.every((a) => a.status));
-      guard(
-        previous
-          ? closing && attempts[1]?.end === "Network.loadingFinished"
-          : attempts[0]?.end === "Network.loadingFinished"
-      );
+      guard(previous ? closing && verified : attempts[0]?.end === "Network.loadingFinished");
       return { chapter, project, keys: attempts.map((a) => a.key) };
     }
   };
@@ -116,7 +184,11 @@ export function writerRound(page: URL, project: string, previous?: Previous) {
 export async function verifyReplay(value: unknown, chapter: string) {
   const body = z.object({ body: z.string().max(65536), base64Encoded: z.boolean() }).safeParse(value);
   guard(body.success);
-  const stream = new Response(Buffer.from(body.data.body, body.data.base64Encoded ? "base64" : "utf8")).body;
+  const bytes = Buffer.from(body.data.body, body.data.base64Encoded ? "base64" : "utf8");
+  guard(
+    bytes.length <= 65536 && bytes.toString(body.data.base64Encoded ? "base64" : "utf8") === body.data.body
+  );
+  const stream = new Response(bytes).body;
   guard(stream);
   const events = [];
   for await (const chunk of parseSse(stream, WriterSseChunkSchema, { limits: WRITER_SSE_FRAMING_LIMITS })) {
@@ -136,6 +208,7 @@ export async function verifyReplay(value: unknown, chapter: string) {
       first.task_id === last.task_id &&
       first.trace_id === last.trace_id
   );
+  return bytes.length;
 }
 
 // Playwright 的页面和上下文网络事件均不覆盖 SharedWorker。仅附着这个新浏览器
@@ -144,59 +217,142 @@ export async function observeWriter(
   page: Page,
   project: string,
   previous: Previous | undefined,
-  act: (closing: () => void) => Promise<void>
+  act: (closing: () => void) => Promise<void>,
+  report?: Mark
 ) {
   const location = new URL(page.url());
   const browser = page.context().browser();
   guard(browser && !process.env["DEBUG"] && !process.env["PWDEBUG"]);
+  guard(
+    /^http:\/\/nm-[a-f0-9]{32}\.localhost:\d+$/u.test(location.origin) &&
+      browser.contexts().length === 1 &&
+      page
+        .context()
+        .pages()
+        .every((p) => new URL(p.url()).origin === location.origin)
+  );
   const evidence = writerRound(location, project, previous);
+  if (previous) report?.("writer-replay-browser");
   const cdp = await browser.newBrowserCDPSession();
+  let stopLoading: Awaited<ReturnType<typeof startLoading>> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let attached: string | undefined;
   try {
-    const { targetInfos } = await cdp.send("Target.getTargets");
-    const workers = targetInfos.filter(
-      (t) => t.type === "shared_worker" && t.url === location.origin + "/maestro-worker.js"
-    );
+    if (previous) report?.("writer-replay-targets");
+    const { targetInfos } = await bounded(cdp.send("Target.getTargets"), performance.now() + 3000);
+    const workers = targetInfos.filter((t) => t.type === "shared_worker");
     const worker = workers[0];
-    guard(worker && workers.length === 1);
-    const { sessionId } = await cdp.send("Target.attachToTarget", {
-      targetId: worker.targetId,
-      flatten: false
-    });
+    if (previous) report?.("writer-replay-worker");
+    guard(worker && workers.length === 1 && worker.url === location.origin + "/maestro-worker.js");
+    if (previous) report?.("writer-replay-attach");
+    const { sessionId } = await bounded(
+      cdp.send("Target.attachToTarget", {
+        targetId: worker.targetId,
+        flatten: false
+      }),
+      performance.now() + 3000
+    );
+    attached = sessionId;
     let failed = false;
+    const valid = () => !failed;
     let seq = 0;
-    let answer: unknown;
-    cdp.on("Target.receivedMessageFromTarget", ({ sessionId: from, message }) => {
+    let onAnswer: ((result: unknown) => void) | undefined;
+    let onTerminal: (() => void) | undefined;
+    const terminal = new Promise<void>((resolve) => {
+      onTerminal = resolve;
+    });
+    function listen({ sessionId: from, message }: { sessionId: string; message: string }) {
       if (failed || from !== sessionId) return;
       try {
         const frame: unknown = JSON.parse(message);
         if (frame && typeof frame === "object" && "id" in frame) {
-          guard(frame.id === seq && "result" in frame && frame.result !== undefined && !("error" in frame));
-          answer = frame.result;
-        } else evidence.record(frame);
+          guard(
+            onAnswer &&
+              frame.id === seq &&
+              "result" in frame &&
+              frame.result !== undefined &&
+              !("error" in frame)
+          );
+          onAnswer(frame.result);
+          onAnswer = undefined;
+        } else {
+          evidence.record(frame);
+          if (evidence.ended()) onTerminal?.();
+        }
       } catch {
         failed = true;
+        onTerminal?.();
+        onAnswer?.(undefined);
       }
-    });
-    async function command(method: string, params: Record<string, unknown> = {}) {
-      answer = undefined;
-      const message = JSON.stringify({ id: ++seq, method, params });
-      const end = performance.now() + 3000;
-      await cdp.send("Target.sendMessageToTarget", { sessionId, message });
-      while (!failed && answer === undefined && performance.now() < end) await delay(10);
-      guard(!failed && answer !== undefined);
-      return answer as unknown;
     }
+    cdp.on("Target.receivedMessageFromTarget", listen);
+    unsubscribe = () => {
+      cdp.off("Target.receivedMessageFromTarget", listen);
+    };
+    async function command(
+      method: string,
+      params: Record<string, unknown> = {},
+      end = performance.now() + 3000
+    ) {
+      guard(valid() && !onAnswer && performance.now() < end);
+      // 命令的内层答复可能早于外层 send 返回；必须先登记，且只接收本命令的一次答复。
+      const pending = new Promise<unknown>((resolve) => {
+        onAnswer = resolve;
+      });
+      const message = JSON.stringify({ id: ++seq, method, params });
+      await bounded(cdp.send("Target.sendMessageToTarget", { sessionId, message }), end);
+      const answer = await bounded(pending, end);
+      guard(valid() && answer !== undefined);
+      return answer;
+    }
+    if (previous) report?.("writer-replay-listen");
     await command("Network.enable", { maxPostDataSize: 0 });
-    await act(evidence.closing);
-    // 只读取已核实同号的第四条短回放。HTTP 200 也可能返回流内失败，不能据此签收。
     if (previous) {
-      const requestId = evidence.replay();
-      await verifyReplay(await command("Network.getResponseBody", { requestId }), previous.chapter);
+      report?.("writer-replay-cache");
+      await command("Network.configureDurableMessages", {
+        maxTotalBufferSize: 524288,
+        maxResourceBufferSize: 65536
+      });
+      report?.("writer-replay-trace");
+      stopLoading = await startLoading(cdp);
+      report?.("writer-replay-armed");
+    }
+    await act(evidence.closing);
+    if (stopLoading) {
+      // UI 和 Worker 的事件通道独立。等迟到的终态与读回、验流共用原有 3 秒预算。
+      const end = performance.now() + 3000;
+      const collect = stopLoading;
+      report?.("writer-replay-pending");
+      await bounded(terminal, end);
+      report?.("writer-replay-request");
+      guard(valid() && evidence.ended() && page.url() === location.href);
+      await evidence.replay(async (request) => {
+        report?.("writer-replay-loading");
+        await collect(request, end);
+        report?.("writer-replay-body");
+        return command("Network.getResponseBody", { requestId: request.id }, end);
+      }, report);
+      guard(valid() && performance.now() < end);
+      report?.("writer-replay-close");
+      await command("Network.configureDurableMessages");
     }
     await command("Network.disable");
-    await cdp.send("Target.detachFromTarget", { sessionId });
+    guard(valid());
     return evidence.finish();
   } finally {
-    await cdp.detach();
+    unsubscribe?.();
+    try {
+      await stopLoading?.();
+    } finally {
+      try {
+        if (attached)
+          await bounded(
+            cdp.send("Target.detachFromTarget", { sessionId: attached }),
+            performance.now() + 3000
+          );
+      } finally {
+        await cdp.detach();
+      }
+    }
   }
 }

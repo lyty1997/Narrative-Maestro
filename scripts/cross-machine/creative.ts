@@ -229,12 +229,17 @@ export async function writeChapter(p: Page, saved: Prepared, report: Mark, wire:
   const { project, path } = saved;
   let approved: Awaited<ReturnType<typeof review>> | undefined;
   await freshTab(p, async (tab) => {
-    await observeWriter(tab, project.id, saved.attempts, async (closing) => {
-      await preview(tab, closing, wire, report);
-      report("writer-result");
-      await button(tab, "准备审核决定").waitFor({ timeout: 45000 });
-      report("writer-replay");
-    });
+    await observeWriter(
+      tab,
+      project.id,
+      saved.attempts,
+      async (closing) => {
+        await preview(tab, closing, wire, report);
+        report("writer-result");
+        await button(tab, "准备审核决定").waitFor({ timeout: 45000 });
+      },
+      report
+    );
     approved = await review(tab, report);
   });
   guard(approved);
