@@ -6,7 +6,9 @@
 import type { Locator, Page } from "playwright-core";
 import { z } from "zod";
 import { guard } from "./lab.ts";
+import { creativeTitle } from "./fixture.ts";
 import { button, type Author } from "./pages.ts";
+import { freshTab, handwrite, conflict, preview, type Steps } from "./editor-exercises.ts";
 
 type Mark = (step: string) => void;
 const form = (p: Page, name: string) => p.getByRole("form", { name, exact: true });
@@ -27,21 +29,10 @@ const ready = (p: Page) =>
   p.locator(
     '[data-director-stage-slot="true"][data-has-successful-pair="true"][data-main-turn-pending="false"]'
   );
-async function freshTab(page: Page, verify: (p: Page) => Promise<void>) {
-  const tab = await page.context().newPage();
-  try {
-    tab.setDefaultTimeout(20000);
-    await tab.goto(page.url());
-    guard(tab.url() === page.url());
-    await verify(tab);
-  } finally {
-    await tab.close();
-  }
-}
 async function book(page: Page, author: Author, report: Mark) {
   const run = /^nm-b-([0-9a-f]{24})$/u.exec(author.workspace)?.[1];
   guard(run && author.email === author.workspace + "@example.invalid");
-  const title = "雾港来信·" + run;
+  const title = creativeTitle(run);
   report("create-book");
   guard((await bookLink(page, title).count()) === 0);
   const create = form(page, "创建作品");
@@ -64,6 +55,18 @@ async function book(page: Page, author: Author, report: Mark) {
   });
   await advance.click();
   return { id, title };
+}
+
+type Open = <T>(visit: (page: Page) => Promise<T>) => Promise<T>;
+
+export async function editorRound(open: Open, author: Author, report: Mark, wire: Steps) {
+  await wire.ack("creative");
+  const prepared = await open((page) => prepareChapter(page, author, report, wire));
+  // 预览出现时已通知写作机。旧浏览器与网关也已退出，双方均完成后才能重登。
+  await wire.ack("paused");
+  const saved = await open((page) => writeChapter(page, prepared, report, wire));
+  report("restore-reopen");
+  await open((page) => checkRestored(page, saved, report));
 }
 async function plan(page: Page, report: Mark) {
   report("outline");
@@ -117,8 +120,7 @@ async function plan(page: Page, report: Mark) {
   await button(page, "生成章节").waitFor();
 }
 async function review(page: Page, report: Mark) {
-  report("writer");
-  await button(page, "生成章节").click();
+  report("writer-result");
   const prepare = button(page, "准备审核决定");
   await prepare.waitFor({ timeout: 45000 });
   report("review");
@@ -197,13 +199,40 @@ async function restore(page: Page, first: string, original: string, report: Mark
   await page.getByText(/已恢复正文并保存为新版本/u).waitFor();
   return second;
 }
-export async function writeChapter(p: Page, a: Author, report: Mark) {
+export async function prepareChapter(p: Page, a: Author, report: Mark, wire: Steps) {
   const project = await book(p, a, report);
   await plan(p, report);
   const path = new URL(p.url()).hash;
   guard(path.startsWith("#/projects/" + project.id + "/chapters/"));
   z.uuid().parse(path.split("/").at(-1));
-  const { first, original } = await review(p, report);
+  await handwrite(p, false, report);
+  await freshTab(p, (tab) => conflict(tab, wire, report));
+  await freshTab(p, (tab) => preview(tab, true, wire, report));
+  return { project, path };
+}
+type Prepared = Awaited<ReturnType<typeof prepareChapter>>;
+
+async function reopen(p: Page, { project, path }: Prepared) {
+  const link = bookLink(p, project.title);
+  await link.waitFor();
+  guard((await link.getAttribute("href"))?.split("/").includes(project.id));
+  await link.click();
+  await navigate(p, "章节创作");
+  await p.getByRole("link", { name: new RegExp(chapterName, "u") }).click();
+  guard(new URL(p.url()).hash === path);
+}
+
+export async function writeChapter(p: Page, saved: Prepared, report: Mark, wire: Steps) {
+  await reopen(p, saved);
+  await handwrite(p, true, report);
+  const { project, path } = saved;
+  let approved: Awaited<ReturnType<typeof review>> | undefined;
+  await freshTab(p, async (tab) => {
+    await preview(tab, false, wire, report);
+    approved = await review(tab, report);
+  });
+  guard(approved);
+  const { first, original } = approved;
   report("approved");
   let second = "";
   await freshTab(p, async (tab) => {
@@ -218,15 +247,10 @@ export async function writeChapter(p: Page, a: Author, report: Mark) {
   return { project, path, original, first, second };
 }
 export async function checkRestored(p: Page, saved: Awaited<ReturnType<typeof writeChapter>>, report: Mark) {
-  const { project, path, original, first, second } = saved;
-  const link = bookLink(p, project.title);
-  await link.waitFor();
-  guard((await link.getAttribute("href"))?.split("/").includes(project.id));
-  await link.click();
-  await navigate(p, "章节创作");
-  await p.getByRole("link", { name: new RegExp(chapterName, "u") }).click();
+  const { original, first, second } = saved;
+  await reopen(p, saved);
   await body(p).waitFor();
-  guard(new URL(p.url()).hash === path && (await body(p).textContent()) === original);
+  guard((await body(p).textContent()) === original);
   report("history-reopen");
   await button(p, "查看版本历史").click();
   const rows = history(p).getByRole("listitem");

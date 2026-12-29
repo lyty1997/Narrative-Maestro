@@ -16,6 +16,7 @@ runtime=/home/nm-lab-writer/nm348-e02-ff2/runtime59/node_modules/playwright-core
 settings=(--platform=node --format=esm --target=node26 --bundle --minify)
 "$tool" scripts/cross-machine/origin-live.ts "${settings[@]}" \
   --alias:playwright-core="$runtime" --external:"$runtime" \
+  --alias:@node-rs/xxhash=./scripts/cross-machine/no-redis-digest.ts \
   --banner:js='import {createRequire} from "node:module";const require=createRequire(import.meta.url);' \
   --metafile="$build/worker.json" --outfile="$build/worker.mjs"
 "$tool" scripts/cross-machine/batch-console.ts "${settings[@]}" \

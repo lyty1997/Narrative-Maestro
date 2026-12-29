@@ -11,10 +11,11 @@ import { randomBytes } from "node:crypto";
 import { chromium, type Page } from "playwright-core";
 import { checkDevice, checkIsolation, empty, invoke, request, readOnly, type Device } from "./client.ts";
 import { guard, type Check } from "./lab.ts";
-import { endCreation, firstLogin, relogin, share, type Author } from "./pages.ts";
-import { writeChapter, checkRestored } from "./creative.ts";
+import { endCreation, firstLogin, share, type Author, type Reopen } from "./pages.ts";
+import { editorRound } from "./creative.ts";
+import type { Steps } from "./editor-exercises.ts";
 
-async function workbench(d: Device, act: (page: Page) => Promise<void>) {
+async function workbench<T>(d: Device, act: (page: Page) => Promise<T>): Promise<T> {
   checkDevice(d);
   const proc = spawn(d.exe, ["__workbench"], {
     cwd: dirname(d.exe),
@@ -47,7 +48,7 @@ async function workbench(d: Device, act: (page: Page) => Promise<void>) {
         page.setDefaultTimeout(15000);
         await page.goto(url + "/projects");
         guard(new URL(page.url()).origin === url);
-        await act(page);
+        return await act(page);
       } finally {
         await context.close();
       }
@@ -68,17 +69,19 @@ export async function enrollment(
   report?: (stage: string) => void
 ) {
   const secret = randomBytes(30).toString("base64url");
+  let reopen: Reopen | undefined;
   await check("empty", () => empty(d));
-  await check("password", () =>
-    workbench(d, (p) => firstLogin(p, a, secret, codes.old, codes.setup, report))
-  );
-  return secret;
+  await check("password", async () => {
+    reopen = await workbench(d, (p) => firstLogin(p, a, secret, codes.old, codes.setup, report));
+  });
+  guard(reopen);
+  return reopen;
 }
 export async function permission(
   check: Check,
   d: Device,
   a: Author,
-  password: string,
+  reopen: Reopen,
   deniedBooks: string[],
   unchanged: (action: () => Promise<void>) => Promise<void>,
   report?: (stage: string) => void
@@ -88,7 +91,7 @@ export async function permission(
   await check("grant", async () => {
     const cancelled = await request(d, b);
     await workbench(d, async (page) => {
-      await relogin(page, a, password);
+      await reopen(page);
       await share(page, b, cancelled, "cancel", report);
     });
     // 当前页面只能取消本次核对，不能当作服务端明确拒绝。
@@ -97,7 +100,7 @@ export async function permission(
   const pending = await request(d, b);
   await check("grant", () =>
     workbench(d, async (page) => {
-      await relogin(page, a, password);
+      await reopen(page);
       await share(page, b, pending, "approve", report);
     })
   );
@@ -116,32 +119,30 @@ export async function permission(
 export async function exerciseWorkbench(
   d: Device,
   author: Author,
-  password: string,
+  reopen: Reopen,
   last: boolean,
-  report: (step: string) => void
+  report: (step: string) => void,
+  wire: Steps
 ) {
   report("end-grant");
   await workbench(d, async (page) => {
-    await relogin(page, author, password);
+    await reopen(page);
     await endCreation(page, author.book);
   });
   report("check-revoked");
   await invoke(d, "context", { project_id: author.book.project }, "cli.grant_invalid");
   await empty(d);
-  if (!last) return;
-  const open = async (act: (p: Page) => Promise<void>) =>
-    workbench(d, async (page) => {
-      await relogin(page, author, password);
-      await act(page);
-    });
-  let result: Awaited<ReturnType<typeof writeChapter>> | undefined;
-  await open(async (page) => {
-    result = await writeChapter(page, author, report);
-  });
-  const saved = result;
-  guard(saved);
-  report("restore-reopen");
-  await open((page) => checkRestored(page, saved, report));
-  report("final-empty");
-  await empty(d);
+  wire.send("revoked");
+  if (last) {
+    const open = async <T>(act: (p: Page) => Promise<T>) =>
+      workbench(d, async (page) => {
+        await reopen(page);
+        return await act(page);
+      });
+    await editorRound(open, author, report, wire);
+    report("final-empty");
+    await empty(d);
+    wire.send("restored");
+  }
+  await wire.ack("recorded");
 }

@@ -7,7 +7,7 @@ import { relative } from "node:path";
 import { createVitest, parseCLI } from "vitest/node";
 import { z } from "zod";
 
-const suites = ["chapter-publish-e2e", "writer-generate-e2e"].map(
+const suites = ["chapter-publish-e2e", "writer-generate-e2e", "web-writer-pause-e2e"].map(
   (name) => `tests/db-integration/${name}.test.ts`
 );
 

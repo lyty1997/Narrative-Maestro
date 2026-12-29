@@ -15,8 +15,13 @@ import { loopbackFetch, withWorkbenchLink } from "../helpers/workbench-link.ts";
 import { workbenchWorker } from "../helpers/workbench-worker.ts";
 import { openCliFixture } from "./cli-fixture.ts";
 import { webDevice } from "./web-device-fixture.ts";
+import { apiPhase } from "../../scripts/cross-machine/workbench-stages.ts";
 
-const apiReply = z.object({ data: z.unknown().optional(), error_code: z.string().optional() });
+const apiReply = z.object({
+  data: z.unknown().optional(),
+  error_code: z.string().optional(),
+  params: z.object({ dependency: z.string().optional() }).optional()
+});
 const resource = z.object({ id: z.uuid() });
 function windowCall(port: MessagePort) {
   return async (path: string, method = "GET", input?: object, key?: string) => {
@@ -177,4 +182,114 @@ it.skipIf(typeof crypto.argon2 !== "function")(
     }
   },
   20000
+);
+
+it.skipIf(typeof crypto.argon2 !== "function")(
+  "分段验收在同一设备重登，生产额度拒绝、模拟争锁、恢复生产后仍拒绝",
+  async () => {
+    const f = await openCliFixture();
+    try {
+      const { a, binding, email, password, setup } = await webDevice(f);
+      const volume = z
+        .uuid()
+        .parse((await f.admin`SELECT volume_id FROM chapters WHERE id=${a.chapter}`)[0]?.["volume_id"]);
+      const project = "/api/v1/projects/" + a.project;
+      let target: { chapter: string; rule: string } | undefined;
+      for (const stage of ["production", "creative", "production"] as const) {
+        const env = apiPhase(stage, true);
+        const config = loadAppConfig(env);
+        expect(config.devCredentials.enabled).toBe(false);
+        expect(config.authorSetupAdmin).toBeUndefined();
+        const services = await buildContainer(config, {
+          ...process.env,
+          ...env,
+          GITEA_BASE_URL: "http://127.0.0.1:1",
+          GITEA_ADMIN_TOKEN: "test-dummy-token",
+          GITEA_ORG: "nm-platform"
+        });
+        try {
+          const app = createApp({ ...services, config });
+          const owner = async () => {
+            const actor = await services.cliService.pairing.webOwner(binding.device, binding.fingerprint);
+            return actor?.userId === a.userId && actor.tenantId === a.tenantId ? binding : undefined;
+          };
+          const parts = (["GET", "POST"] as const).map((method) =>
+            authorRoute(method, (req) => app.fetch(req), config.session)
+          );
+          await withWorkbenchLink(parts, owner, async ({ site }) => {
+            const ports = workbenchWorker(loopbackFetch(site))();
+            const call = windowCall(ports.port1);
+            try {
+              expect((await call(WEB_ME)).status).toBe(401);
+              expect(
+                (
+                  await call(WEB_LOGIN, "POST", {
+                    email,
+                    password,
+                    ...(!target ? { setup_code: setup } : {})
+                  })
+                ).status
+              ).toBe(200);
+              if (!target) {
+                const rule = await call(
+                  project + "/rules",
+                  "POST",
+                  { chapter_number: 2, volume_id: volume, detailed_outline: "一次相遇" },
+                  "rule.create:" + uuid()
+                );
+                const chapter = await call(
+                  project + "/chapters",
+                  "POST",
+                  { chapter_number: 2, title: "清晨" },
+                  "chapter.create:" + uuid()
+                );
+                expect([rule.status, chapter.status]).toEqual([201, 201]);
+                target = { rule: resource.parse(rule.data).id, chapter: resource.parse(chapter.data).id };
+              }
+              const held = await services.chapterStreamLeaseService.acquire(a.tenantId, target.chapter);
+              if (!held.acquired) throw Error("未获得隔离测试租约");
+              try {
+                const result = await call(
+                  "/api/v1/chapters/" + target.chapter + "/generate",
+                  "POST",
+                  {
+                    chapter_revision: 1,
+                    rule_id: target.rule,
+                    rule_revision: 1
+                  },
+                  "chapter.generate:" + uuid()
+                );
+                expect(result).toMatchObject(
+                  stage === "production"
+                    ? {
+                        status: 503,
+                        error_code: "system.dependency_unavailable",
+                        params: { dependency: "quota" }
+                      }
+                    : { status: 423, error_code: "chapter.streaming_locked" }
+                );
+              } finally {
+                await services.chapterStreamLeaseService.release(held.lease);
+              }
+              expect((await call(WEB_LOGOUT, "POST", {})).status).toBe(200);
+              expect((await call(WEB_ME)).status).toBe(401);
+            } finally {
+              ports.port1.close();
+              ports.port2.close();
+            }
+          });
+        } finally {
+          await services.close();
+        }
+      }
+      const [counts] = await f.admin`SELECT
+        (SELECT count(*)::int FROM llm_usage_events WHERE project_id=${a.project}) AS usage,
+        (SELECT count(*)::int FROM llm_gateway_attempts WHERE project_id=${a.project}) AS attempts,
+        (SELECT count(*)::int FROM chapter_versions WHERE project_id=${a.project}) AS versions`;
+      expect(counts).toEqual({ usage: 0, attempts: 0, versions: 0 });
+    } finally {
+      await f.close();
+    }
+  },
+  30000
 );

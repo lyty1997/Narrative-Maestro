@@ -19,6 +19,7 @@ import { listenCliTransport } from "../../apps/api/src/cli/transport.ts";
 import { privateVault, testVaultAvailable } from "../../scripts/native-check/keyring.ts";
 import { encode, receipt, installPath, digest } from "../../scripts/native/package.ts";
 import { fileHash } from "../../scripts/native/files.ts";
+import { verifyRevoked } from "../../scripts/cross-machine/workbench-evidence.ts";
 import { sampleDevice } from "../scripts/device-sample.ts";
 import { openCliFixture, revokeSingle } from "./cli-fixture.ts";
 import { grantKey, originHeaders } from "./cli-session-fixture.ts";
@@ -181,7 +182,18 @@ it.runIf(process.platform === "linux" && testVaultAvailable())(
           await read();
           await read();
           if (mode === "revoke") {
+            const url = z.string().parse(process.env["APP_DATABASE_URL"]);
+            const author = {
+              tenant: a.tenantId,
+              account: a.userId,
+              book: { project: a.project, chapter: a.chapter, revision: 2 }
+            };
+            await expect(verifyRevoked(url, author)).rejects.toThrow("隔离测试断言未满足");
             await revokeSingle(f, a, gid);
+            await verifyRevoked(url, author);
+            await expect(
+              verifyRevoked(url, { ...author, tenant: b.tenantId, account: b.userId })
+            ).rejects.toThrow("隔离测试断言未满足");
             expect(await call("context", p.session_id)).toHaveProperty("error_code", "cli.grant_invalid");
           } else {
             await f.admin`update sessions set expires=now()-interval '1 minute' where user_id=${a.userId}`;

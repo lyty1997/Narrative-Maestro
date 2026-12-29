@@ -392,8 +392,14 @@ async function test() {
           release + (tls ? "/runtime59/origin-" + run + ".mjs" : "/runtime59/origin-live.mjs")
         ];
         const history = references.parse(prior?.rows ?? []);
+        const batch = tls ? process.env["NM_E03_BATCH"] : undefined;
+        const options =
+          batch === undefined
+            ? undefined
+            : pack.extend({ workbench: z.boolean().optional() }).parse(JSON.parse(batch));
         const input = JSON.stringify({
           ...seed,
+          ...(options?.workbench && { workbench: true }),
           run,
           cache: plan.secrets.valkey,
           token,
@@ -403,13 +409,19 @@ async function test() {
           prior: tls || scope === "pairing" ? history : undefined
         });
         if (tls) {
-          const batch = process.env["NM_E03_BATCH"];
           const who = (k: "a" | "b") => ({ account: seed.data[k].account, tenant: seed.data[k].tenant });
-          if (batch !== undefined) console.log("BATCH: waiting for verified desktops and origin");
-          const result =
-            batch === undefined
-              ? await runOrigin([...args, "--exchange"], input, referenceHash(history))
-              : await runBatch({ run, pack: pack.parse(JSON.parse(batch)), a: who("a"), b: who("b") }, input);
+          if (options) console.log("BATCH: waiting for verified desktops and origin");
+          const result = options
+            ? await runBatch(
+                {
+                  run,
+                  pack: { build: options.build, round: options.round, sha256: options.sha256 },
+                  a: who("a"),
+                  b: who("b")
+                },
+                input
+              )
+            : await runOrigin([...args, "--exchange"], input, referenceHash(history));
           stage = "history-save";
           guard(checkService(plan, "postgres") === pg);
           const { sql, expected } = database(plan, run, ports.postgres, pg);

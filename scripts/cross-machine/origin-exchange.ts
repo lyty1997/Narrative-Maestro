@@ -116,7 +116,7 @@ export async function confirmOwner(url: string, data: Dataset, k: Actor, id: str
 }
 
 // 通过应用角色分别核对两个租户，防止查询无可见行时误判成零副作用。
-async function observe(url: string, data: Dataset) {
+export async function observe(url: string, data: Dataset, created?: { project: string; chapter: string }) {
   const sql = postgres(url, { max: 1, onnotice: () => undefined });
   try {
     const snapshots = [];
@@ -124,15 +124,22 @@ async function observe(url: string, data: Dataset) {
       const user = data[k];
       const snapshot = await sql.begin("isolation level repeatable read read only", async (tx) => {
         await tx`select set_config('app.tenant_id',${user.tenant},true),set_config('app.user_id',${user.account},true)`;
-        const rows = await tx`select id,project_id,draft_revision,draft_content_temp from chapters`;
+        const rows = await tx`select p.id as project_id,p.title,c.id,c.draft_revision,c.draft_content_temp,
+          c.status='BACKLOG' and c.git_ref is null as untouched
+          from projects p left join chapters c on c.project_id=p.id`;
         const books = k === "a" ? [user.book, data.second] : [user.book];
+        const extra = k === "b" ? created : undefined;
+        if (extra)
+          guard(rows.some((row) => row["id"] === extra.chapter && row["project_id"] === extra.project));
         guard(
-          rows.length === books.length &&
+          rows.length === books.length + Number(!!extra) &&
             books.every((book) =>
               rows.some(
                 (row) =>
                   row["id"] === book.chapter &&
                   row["project_id"] === book.project &&
+                  row["title"] === book.title &&
+                  row["untouched"] === true &&
                   Number(row["draft_revision"]) === book.revision &&
                   row["draft_content_temp"] === book.draft
               )
@@ -145,7 +152,8 @@ async function observe(url: string, data: Dataset) {
           (select count(*)::int from writing_attempts) as tasks,
           (select count(*)::int from chapter_decisions) as decisions,
           (select count(*)::int from llm_usage_events) as usage`;
-        guard(counts?.["usage"] === 0 && counts["contributions"] === 0);
+        guard(counts?.["usage"] === (extra ? 4 : 0) && counts["contributions"] === 0);
+        guard(counts["versions"] === (extra ? 3 : 0) && counts["decisions"] === Number(!!extra));
         return counts;
       });
       snapshots.push(snapshot);
@@ -155,9 +163,15 @@ async function observe(url: string, data: Dataset) {
     await sql.end({ timeout: 2 });
   }
 }
-export async function business(wire: Wire, url: string, data: Dataset, progress: (stage: string) => void) {
+export async function business(
+  wire: Wire,
+  url: string,
+  data: Dataset,
+  progress: (stage: string) => void,
+  afterRevocation?: () => Promise<void>
+) {
   progress("grant");
-  wire.send("verify");
+  wire.send("verify", afterRevocation ? "workbench" : true);
   await wire.ack("before");
   progress("before");
   const before = await observe(url, data);
@@ -170,6 +184,12 @@ export async function business(wire: Wire, url: string, data: Dataset, progress:
     guard(isDeepStrictEqual(before, await observe(url, data)));
   }
   wire.send("stable");
+  if (afterRevocation) {
+    progress("revoke");
+    await wire.ack("revoked");
+    await afterRevocation();
+    wire.send("recorded");
+  }
   progress("readback");
   await wire.ack("done");
   wire.send("stop");

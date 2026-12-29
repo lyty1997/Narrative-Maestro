@@ -289,7 +289,7 @@ async function main() {
       "export NM_E03_RUN=" +
       run +
       " NM_E03_CLIENT=192.168.0.168 NM_E03_BATCH='" +
-      JSON.stringify({ build, round, sha256: slot.packages[build] }) +
+      JSON.stringify({ build, round, sha256: slot.packages[build], workbench: creative }) +
       "'\n" +
       "exec bash " +
       script +
@@ -402,7 +402,8 @@ async function main() {
           : rows.every((r) => r.stage === "done")) &&
         terminal.filter((v) => /^nm-lab-[ab] live 0$/u.test(v)).length === 2
     );
-    console.log(creative ? "WORKBENCH RESTORE OK" : "E03 READ ONLY OK");
+    console.log(creative ? "E03 PRODUCTION READ ONLY AND REVOKE OK" : "E03 READ ONLY OK");
+    if (creative) console.log("E04 TEST API MOCK WORKBENCH RESTORE OK");
   }
 }
 try {

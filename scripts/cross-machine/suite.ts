@@ -75,7 +75,7 @@ export function windowsWorker(
   pinned: Inventory
 ): Worker {
   const vm = k === "a" ? pinned : { ...pinned, windows: pinned.windowsB, windowsB: pinned.windows };
-  let access: { device: Device; password: string } | undefined;
+  let access: { device: Device; reopen: Awaited<ReturnType<typeof enrollment>> } | undefined;
   return {
     async start(check) {
       guard(!access);
@@ -94,8 +94,8 @@ export function windowsWorker(
           device = await pair(vm, o, entry, valid.pairing, k === "b");
         });
         guard(device);
-        const password = await enrollment(check, device, user, valid);
-        access = { device, password };
+        const reopen = await enrollment(check, device, user, valid);
+        access = { device, reopen };
         return device.device;
       } finally {
         await lab.finish(o, k);
@@ -105,7 +105,7 @@ export function windowsWorker(
       const current = access;
       access = undefined;
       guard(current);
-      await permission(check, current.device, user, current.password, others, assertUnchanged);
+      await permission(check, current.device, user, current.reopen, others, assertUnchanged);
     }
   };
 }

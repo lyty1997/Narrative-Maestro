@@ -26,6 +26,11 @@ const author = z.strictObject({
 export const dataset = z.strictObject({ a: author, b: author, second: book });
 export type Dataset = z.infer<typeof dataset>;
 
+export function creativeTitle(run: string) {
+  guard(/^[a-f0-9]{24}$/u.test(run));
+  return "雾港来信·" + run;
+}
+
 // 不接收任意故事或账号。控制端与夹具端独立计算期望，只有数据库分配的 ID 由夹具返回。
 export function sample(run: string, key: Actor | "second") {
   guard(/^[a-f0-9]{24}$/u.test(run));

@@ -73,6 +73,21 @@ export const phases = z.enum([
   "checked",
   "after",
   "stable",
+  "revoked",
+  "creative",
+  "lock",
+  "locked",
+  "rejected",
+  "released",
+  "pause",
+  "held",
+  "preview",
+  "paused",
+  "interrupt",
+  "interrupted",
+  "reconcile",
+  "restored",
+  "recorded",
   "done",
   "stop",
   "stopped"
@@ -127,8 +142,19 @@ export function link(socket: TLSSocket, run: string, actor: Actor) {
       if (phase === "stopped" && result === true) stopped = true;
       return result;
     },
-    async ack(phase: Phase) {
-      guard((await this.read(phase)) === true);
+    async ack(phase: Phase, budgetMs?: number) {
+      if (budgetMs === undefined) {
+        guard((await this.read(phase)) === true);
+        return;
+      }
+      // 等待中仍可能收到半帧。锁内用整帧的单调期限，超时后废弃连接和未完成的读取。
+      const until = performance.now() + budgetMs;
+      const timer = setTimeout(() => socket.destroy(), budgetMs);
+      try {
+        guard((await this.read(phase)) === true && performance.now() < until);
+      } finally {
+        clearTimeout(timer);
+      }
     },
     close() {
       socket.end();

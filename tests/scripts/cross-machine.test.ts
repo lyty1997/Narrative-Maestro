@@ -7,6 +7,7 @@ import { logPath, parseLog, readOnlyReport, resumeCleanup } from "../../scripts/
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { isBuiltin } from "node:module";
 import { randomUUID } from "node:crypto";
 import { build } from "esbuild";
 import postgres from "postgres";
@@ -461,6 +462,29 @@ it("Linux 原站单独打包无需 Windows 执行器或 MCP 客户端", async ()
   );
   expect(dependencies).toContain("playwright-core");
   expect(dependencies.some((name) => name.startsWith("@modelcontextprotocol/"))).toBe(false);
+});
+it("批次执行器包含真实租约且只留指定浏览器依赖，不能从来宾加载可选摘要扩展", async () => {
+  const digest = "./scripts/cross-machine/no-redis-digest.ts";
+  const script = readFileSync("scripts/cross-machine/pack-batch.sh", "utf8");
+  expect(script).toContain("--alias:@node-rs/xxhash=" + digest);
+  const { metafile } = await build({
+    entryPoints: ["scripts/cross-machine/origin-live.ts"],
+    alias: { "@node-rs/xxhash": digest },
+    external: ["playwright-core"],
+    bundle: true,
+    platform: "node",
+    target: "node26",
+    format: "esm",
+    metafile: true,
+    write: false
+  });
+  const inputs = Object.keys(metafile.inputs).map((p) => p.replaceAll("\\", "/"));
+  expect(inputs).toContain("packages/core/src/services/chapter-stream-lease.ts");
+  expect(inputs).toContain(digest.slice(2));
+  const external = Object.values(metafile.outputs)
+    .flatMap((out) => out.imports.map((i) => i.path))
+    .filter((p) => !isBuiltin(p));
+  expect(external).toEqual(["playwright-core"]);
 });
 it("Linux 保留原机名，完整实例、普通身份、地址和主机公钥须逐一吻合", () => {
   const { lab } = fixture();

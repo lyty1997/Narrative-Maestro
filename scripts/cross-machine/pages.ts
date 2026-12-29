@@ -6,6 +6,7 @@
 import type { Locator, Page } from "playwright-core";
 import { z } from "zod";
 import { guard } from "./lab.ts";
+import { loginBudget } from "./login-budget.ts";
 import type { Book } from "./client.ts";
 
 export const button = (scope: Page | Locator, name: string) =>
@@ -157,29 +158,42 @@ export async function firstLogin(
   setup: string,
   report?: Progress
 ) {
+  const attempt = loginBudget();
   report?.("setup-form");
   await button(page, "首次登录，设置密码").click();
   report?.("old-code");
-  await credentials(page, author.email, password, old);
-  await page.getByRole("alert").filter({ hasText: "登录未完成。请核对邮箱、密码或设置码。" }).waitFor();
+  await attempt(async () => {
+    await credentials(page, author.email, password, old);
+    await page.getByRole("alert").filter({ hasText: "登录未完成。请核对邮箱、密码或设置码。" }).waitFor();
+  });
   // 登录过渡页会卸载表单。失败后重新挂载时默认显示普通登录。
   report?.("setup-return");
   if (!(await page.locator("input[name=code]").isVisible())) await button(page, "首次登录，设置密码").click();
   await page.locator("input[name=confirm]").waitFor();
   report?.("setup-submit");
-  await credentials(page, author.email, password, setup);
-  report?.("first-book");
-  await confirmBook(page, author.book);
+  await attempt(async () => {
+    await credentials(page, author.email, password, setup);
+    report?.("first-book");
+    await confirmBook(page, author.book);
+  });
   report?.("logout");
   await button(page, "退出登录").click();
   await button(page, "首次登录，设置密码").waitFor();
   report?.("relogin");
-  await relogin(page, author, password);
+  const reopen = (next: Page) =>
+    attempt(async () => {
+      // 只在新的登录页判断本次失败。首次设密提交期间，旧码的提示可能仍在等待卸载。
+      const error = next.getByRole("alert").filter({ hasText: "登录未完成" });
+      await error.waitFor({ state: "hidden" });
+      await credentials(next, author.email, password);
+      await link(next, author.book).or(error).first().waitFor();
+      guard(!(await error.isVisible()));
+      await confirmBook(next, author.book);
+    });
+  await reopen(page);
+  return reopen;
 }
-export async function relogin(page: Page, author: Author, password: string) {
-  await credentials(page, author.email, password);
-  await confirmBook(page, author.book);
-}
+export type Reopen = Awaited<ReturnType<typeof firstLogin>>;
 
 export async function endCreation(page: Page, b: Book) {
   await confirmBook(page, b);

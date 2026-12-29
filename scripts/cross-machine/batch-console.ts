@@ -159,7 +159,7 @@ async function run(
     if (b.length > 1024) return;
     for (const line of b.toString("utf8").split("\n")) {
       if (
-        /^(?:WAITING_FOR_WINDOWS|WINDOWS_READY|AUTHOR_OK_[ab]|READ_ONLY_OK_[ab]|E03 BUSINESS OK|DEVICES_CLEARED|(?:LAST_STEP|ORIGIN_FAILED)_[a-z0-9-]{1,48})$/u.test(
+        /^(?:WAITING_FOR_WINDOWS|WINDOWS_READY|AUTHOR_OK_[ab]|READ_ONLY_OK_[ab]|E03 BUSINESS OK|E03 PRODUCTION REVOKED|E04 MOCK VERIFIED|DEVICES_CLEARED|(?:LAST_STEP|ORIGIN_FAILED)_[a-z0-9-]{1,48})$/u.test(
           line
         )
       )

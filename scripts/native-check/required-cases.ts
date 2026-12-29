@@ -97,6 +97,19 @@ const cleanup = suite(
 );
 
 const unit = {
+  "scripts/workbench-stages": suite(
+    27,
+    "每位作者在跨网关连续登录时独立计时，失败也扣减且不重试",
+    "登录期间不积累未确认额度，同一作者不得并发发起",
+    "原站保持生产，测试阶段只能使用本机协作与模拟渠道",
+    "双作者均撤权并复核样书才切换，纯只读轮次不切换",
+    "生产核验失败禁止创作 skip-b",
+    "暂停时先停接再释放锁，正常退出后才重启并重新核验",
+    "阶段故障不能签收，恢复生产前收回已启动进程 close1",
+    "恢复时计数符合也须为已通过且生成结束，暂停时不得留在流式",
+    "锁内等待整帧受限，销毁连接且不能吞掉后续帧 半帧",
+    "锁内等待整帧受限，销毁连接且不能吞掉后续帧 断链"
+  ),
   "scripts/session-cleanup": cleanup,
   ...integration,
   "scripts/required-matrix": suite(
@@ -171,7 +184,8 @@ const unit = {
     "独立核验后发生网页延长，不交付旧状态或唤起提醒"
   ),
   "scripts/cross-machine": suite(
-    37,
+    38,
+    "批次执行器包含真实租约且只留指定浏览器依赖，不能从来宾加载可选摘要扩展",
     "各端时区和墙钟独立，偏移与跳时不影响验收资格，缺失或损坏的样本仍失败",
     "双向公开样本只接收可签发窗口内的完整 UTC 毫秒",
     "桌面回收和各批次等待不依赖墙钟",
@@ -190,6 +204,12 @@ const unit = {
   "web/cli-grant-editor": suite(8, "浏览器比写作机快一天，仍按本地时区提交自定义截止供写作机裁决")
 };
 const db = {
+  "db-integration/web-writer-pause-e2e": suite(
+    3,
+    "锁等待超时、桌面断链与伪预览均释放本轮事务且不启动取消",
+    "锁内 SIGTERM，解锁后正常退出，重启只读暂停并按原号查回 保持连接",
+    "锁内 SIGTERM，解锁后正常退出，重启只读暂停并按原号查回 预览后断开"
+  ),
   "db-integration/cli-contributions": suite(
     15,
     "#406 外部助手交回与回执 #414 真实写入已提交才断开，独立进程只查询，不补交或修改历史",
@@ -210,7 +230,11 @@ const db = {
   ),
   "db-integration/author-setup": suite(1, "仅指定原站本人可签发，双击只交付一次，补发失效且已设密不可覆盖"),
   "db-integration/web-author": suite(1, "工作台登录只消费本设备归属的一次性设置码，换号并可重新登录"),
-  "db-integration/web-workbench": suite(1, "工作台编辑与原站差分，真实租约冲突跨 Worker 仍为 423"),
+  "db-integration/web-workbench": suite(
+    2,
+    "工作台编辑与原站差分，真实租约冲突跨 Worker 仍为 423",
+    "分段验收在同一设备重登，生产额度拒绝、模拟争锁、恢复生产后仍拒绝"
+  ),
   "db-integration/cli-independent": suite(1, "从仓库外启动新进程跨密钥环重启、真实交稿和退出"),
   "db-integration/cli-creation-period": suite(
     1,

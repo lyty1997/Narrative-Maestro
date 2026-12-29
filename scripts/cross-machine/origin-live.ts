@@ -4,11 +4,11 @@
  * 文件摘要：串行启动双租户原站和 API，仅向当轮已认证的桌面交付测试码，等待本机确认回收。
  */
 import { randomBytes } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFileSync, lstatSync, realpathSync } from "node:fs";
 import { userInfo, homedir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
+import { free, live, supervise } from "./workbench-service.ts";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -21,6 +21,7 @@ import {
   business,
   confirmOwner,
   connectDesktops,
+  observe,
   credentials,
   requireFreshInstance,
   registry
@@ -29,10 +30,11 @@ import { identifiers } from "./live-link.ts";
 import { references, type Refs } from "./removal-history.ts";
 import { receive } from "./origin-control.ts";
 import { paired, requireStopped, type Proof } from "./batch-policy.ts";
+import { apiPhase, exerciseStages, productionWeb, runEditor, site } from "./workbench-stages.ts";
+import { pauseRound, resumeRound, verifyRevoked } from "./workbench-evidence.ts";
 
 const root = join(homedir(), "nm348-e02-ff2");
 const apps = join(root, "runtime59/apps");
-const site = "http://localhost:13480";
 const loopback = "http://127.0.0.1:";
 const webPort = 13480;
 const apiPort = 13481;
@@ -44,6 +46,7 @@ for (const s of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
 let step = "identity";
 const outcome = { cleared: false };
 const input = z.strictObject({
+  workbench: z.literal(true).optional(),
   tls: credentials.optional(),
   prior: references.optional(),
   run: z.string().regex(/^[a-f0-9]{24}$/u),
@@ -66,21 +69,7 @@ function validateUrl(url: string, user: string, database: string) {
       url === "postgres://" + user + ":" + value.password + "@127.0.0.1:15432/" + database
   );
 }
-async function free(port: number) {
-  const server = createServer();
-  server.listen(port, "127.0.0.1");
-  await once(server, "listening");
-  await new Promise<void>((resolve, reject) => {
-    server.close((e) => {
-      if (e) reject(e);
-      else resolve();
-    });
-  });
-}
-function live(proc: ChildProcess) {
-  return proc.exitCode === null && proc.signalCode === null;
-}
-async function service(dir: "api" | "web", extra: Record<string, string>) {
+async function service(dir: "api" | "web", extra: NodeJS.ProcessEnv) {
   const api = dir === "api";
   const port = api ? apiPort : webPort;
   step = dir + "-port";
@@ -99,27 +88,13 @@ async function service(dir: "api" | "web", extra: Record<string, string>) {
         PATH: join(root, "node-v26.15.1-linux-x64/bin") + ":/usr/bin:/bin",
         HOME: homedir(),
         LANG: "C.UTF-8",
-        NODE_ENV: "production",
-        SELF_HOSTED_ORIGIN: site,
         NEXT_TELEMETRY_DISABLED: "1",
         ...extra
       }
     }
   );
   await once(proc, "spawn");
-  const pid = z.int().min(2).parse(proc.pid);
-  async function close() {
-    // 仅收回本轮新建的服务进程组。
-    if (live(proc)) {
-      process.kill(-pid, "SIGTERM");
-      for (let i = 0; i < 100 && live(proc); i++) await delay(100);
-      if (live(proc)) {
-        process.kill(-pid, "SIGKILL");
-        await once(proc, "exit", { signal: AbortSignal.timeout(5000) });
-      }
-    }
-    await free(port);
-  }
+  const close = supervise(proc, port, api, extra);
   try {
     const until = performance.now() + 90000;
     while (performance.now() < until) {
@@ -166,6 +141,14 @@ async function main() {
     : readFileSync(0, "utf8");
   const settings = input.parse(JSON.parse(raw));
   guard(exchange === !!settings.tls && settings.pair === !!settings.prior);
+  const workbench = settings.workbench === true;
+  if (workbench)
+    guard(
+      batch &&
+        settings.pair &&
+        settings.writer === "192.168.0.164" &&
+        settings.tls?.client === "192.168.0.168"
+    );
   let history: Refs = settings.prior ?? [];
   const { run, data, writer } = settings;
   if (batch)
@@ -183,22 +166,21 @@ async function main() {
   validateUrl(settings.systemUrl, systemRole, database);
   verifyDataset({ run }, data);
   guard(!settings.tls || settings.pair);
-  const common = {
+  const runtime = {
     PORT: String(apiPort),
     APP_DATABASE_URL: settings.appUrl,
     SYSTEM_DATABASE_URL: settings.systemUrl,
     VALKEY_URL: "redis://:" + settings.cache + "@127.0.0.1:16379",
     GITEA_ADMIN_TOKEN: settings.token,
     GITEA_ORG: org,
-    GITEA_BASE_URL: loopback + "13001",
-    SELF_HOSTED_PAIRING_ENABLED: String(settings.pair),
-    AUTH_DEV_CREDENTIALS_ENABLED: "false"
+    GITEA_BASE_URL: loopback + "13001"
   };
+  const common = { ...runtime, ...apiPhase("production", settings.pair) };
   const ids = new Map<string, string>();
   const proofs = new Map<string, Proof>();
   let stopBusiness: (() => Promise<void>) | undefined;
   let desktops: Awaited<ReturnType<typeof connectDesktops>> | undefined;
-  const stopWeb = await service("web", { SELF_HOSTED_PAIRING_ENABLED: String(settings.pair) });
+  const stopWeb = await service("web", productionWeb(settings.pair));
   try {
     if (settings.tls) {
       step = "desktops";
@@ -311,14 +293,53 @@ async function main() {
         guard(registry().length === 2 && new Set(ids.values()).size === 2);
         for (const k of actors) await confirmOwner(settings.systemUrl, data, k, z.uuid().parse(ids.get(k)));
       };
-      await confirm();
-      for (const k of actors) {
-        await business(desktops[k], settings.appUrl, data, (s) => {
-          step = s + "-" + k;
-        });
-        console.error("READ_ONLY_OK_" + k);
-      }
-      await confirm();
+      const connected = desktops;
+      const progress = (label: string) => {
+        step = "creative-" + label;
+      };
+      await exerciseStages(workbench, {
+        bindings: confirm,
+        read: async (k, revoked) => {
+          await business(
+            connected[k],
+            settings.appUrl,
+            data,
+            (s) => {
+              step = s + "-" + k;
+            },
+            revoked
+          );
+          console.error("READ_ONLY_OK_" + k);
+        },
+        verifyRevocation: async (k) => verifyRevoked(settings.appUrl, data[k]),
+        verifySamples: async () => {
+          await observe(settings.appUrl, data);
+        },
+        productionDone: () => {
+          console.error("E03 PRODUCTION REVOKED");
+        },
+        creative: async () => {
+          guard(stopBusiness && workbench);
+          await stopBusiness();
+          stopBusiness = undefined;
+          const target = await runEditor({
+            start: () => service("api", { ...runtime, ...apiPhase("creative", settings.pair) }),
+            bindings: confirm,
+            pause: (stop) =>
+              pauseRound(settings.appUrl, runtime.VALKEY_URL, run, data.b, connected.b, stop, progress),
+            resume: (saved) => resumeRound(settings.appUrl, data.b, saved, connected.b, progress),
+            restoreProduction: async () => {
+              const failedAt = step;
+              stopBusiness = await service("api", common);
+              step = failedAt;
+            }
+          });
+          await confirm();
+          for (const k of actors) await verifyRevoked(settings.appUrl, data[k]);
+          await observe(settings.appUrl, data, target);
+          console.error("E04 MOCK VERIFIED");
+        }
+      });
       console.error("E03 BUSINESS OK");
     }
   } finally {
