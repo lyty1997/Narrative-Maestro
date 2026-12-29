@@ -155,3 +155,5 @@ GitHub：https://github.com/lyty1997
 | GH-02 | 本机 `gh 2.45.0`、`gh pr edit --base`、GraphQL projectCards | 优先升级 CLI；旧版复现该错误且暂不能升级时，用 REST `gh api ... -X PATCH` 修改并回读确认。                                        |
 | CI-04 | `idempotency-contract.test.ts`、API §10.7、CLI 操作清单不一致 | API §10.7 的行内操作名会与已登记的 `OperationType` 精确比对。新增操作待确认时先在事务 §8 的提案段记录，接口引用提案。登记后再同步已交付清单。除文档链接检查外运行 `pnpm exec vitest run tests/shared/idempotency-contract.test.ts`。 |
 | CI-05 | `remote-check`、`NM-REMINDER`、来宾确认超时 | 写作机有响应而宿主未见确认时，逐项核对 `guest.ts` 发出的标记、`guest.sh` 整行筛选和 `machine.ts` 的等待条件。用原标记及带附加内容的反例验证，只转发固定状态，不打印来宾原始日志。 |
+| CI-06 | 164 隔离原站停在 `activate-a` | 独立 Next 生产构建前设置 `WEB_API_PROXY_TARGET=http://127.0.0.1:13481`。核验构建清单和实际转发仅覆盖认证和业务 API，CLI 路径应拒绝。单独启动时设置变量无法补回构建阶段缺失的规则。 |
+| CI-07 | Writer 回放页面完成，网络却被取消 | 分辨最后一个事件与 HTTP 自然结束。只延后 EOF 对照并检查读者是否抢先取消。按原请求核对网络完成码、字节数和两帧终态，同时保留故障和超时拒绝。 |

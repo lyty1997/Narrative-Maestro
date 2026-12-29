@@ -176,6 +176,8 @@ interface Attempt {
 }
 
 const DETACHED = { kind: "detached" } as const;
+// done 已确定业务结果。保留有限的收尾时间给独立到达的 HTTP 结束信号，正常 EOF 不等待计时器。
+const TERMINAL_DRAIN_MS = 1000;
 
 /** 只管理一次握手与流接收。发起后续同键请求属于对账控制器。 */
 export class WriterAttemptController {
@@ -290,10 +292,10 @@ export class WriterAttemptController {
           attempt.receiving = false;
           admission.settled = true;
           terminal = { kind: "terminal", operation, taskId: admission.taskId, ...reduction };
-          // 已缓冲的迟到帧仍交 reducer 拒绝。下一轮事件循环即停读，不等对端无限期关闭。
+          // 继续校验迟到帧。仅在对端迟迟不关闭时取消，卸载和对账窗口到期仍能立即中断。
           draining = setTimeout(() => {
             attempt.controller.abort();
-          }, 0);
+          }, TERMINAL_DRAIN_MS);
         }
         reading = true;
       }

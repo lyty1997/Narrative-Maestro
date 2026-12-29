@@ -120,6 +120,11 @@ const cleanup = suite(
 );
 
 const unit = {
+  "web/writer-attempt": suite(
+    25,
+    "#241 Writer 流的唯一接收者 同号回放收到 done 后允许延迟的 HTTP 正常结束，不抢先取消读者",
+    "#241 Writer 流的唯一接收者 收到 done 后即使底层连接不主动结束也释放 reader"
+  ),
   "web/auth-feature-api": suite(
     3,
     "Auth feature typed API 工作台由原退出轮次跨消息端口续办，后续对账失败不再发送注销"
