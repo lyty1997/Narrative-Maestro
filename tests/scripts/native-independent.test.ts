@@ -609,19 +609,25 @@ it("卸载旧版中断的委托不新建创建锁文件", () => {
 it("中断的创建可回收，跳时和并行清理不会擦除仍在创建的委托", async () => {
   const { row, root, vault, slots } = isolated();
   const id = uuid();
+  // 模拟 login 等待写作机答复，回调必须持有将要完成的委托。只让子进程存活
+  // 不能阻止 GC 提前释放 SQLite 锁。先触发一次回收，再让父进程检查并模拟崩溃。
   const child = spawn(
     process.execPath,
     [
       "--experimental-strip-types",
       "--input-type=module",
+      "--expose-gc",
       "-e",
       `
     import {readRegistration} from "./scripts/native/files.ts";
     import {Delegation} from "./scripts/native/delegation.ts";
     const ref=new Delegation(readRegistration(process.argv[1]),process.argv[2],{put(){}});
     ref.prepare(Buffer.alloc(32,42));
-    process.stdout.write("ready");
-    process.stdin.resume();
+    process.stdin.once("data",()=>ref.paired(new Date().toISOString()));
+    setImmediate(()=>{
+      global.gc();
+      setImmediate(()=>process.stdout.write("ready"));
+    });
   `,
       root,
       id
@@ -642,11 +648,13 @@ it("中断的创建可回收，跳时和并行清理不会擦除仍在创建的�
     expect(new Set(ids())).toEqual(new Set([id, other.id]));
     other.paired(new Date().toISOString());
     clearRetired(row, false, vault);
+    expect([child.exitCode, child.signalCode]).toEqual([null, null]);
     expect(ids()).toContain(id);
   } finally {
     child.kill("SIGKILL");
     await close;
   }
+  expect([child.exitCode, child.signalCode]).toEqual([null, "SIGKILL"]);
   clock.mockReturnValue(-86400000);
   const drop = vi.spyOn(vault, "drop");
   clearRetired(row, false, vault);
