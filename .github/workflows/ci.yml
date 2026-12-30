@@ -52,6 +52,10 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/native-check/linux-prerequisites.sh vault --install
 
+      - name: Verify the unattended SFTP profile and rollback on temporary files
+        if: runner.os == 'Windows'
+        run: ./tests/scripts/managed-transfer-windows.ps1
+
       - name: Verify client certificates, workbench replay and session cleanup on Windows
         if: runner.os == 'Windows'
         run: |
