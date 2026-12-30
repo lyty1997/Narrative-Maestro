@@ -39,6 +39,8 @@ import {
   type DesktopManager
 } from "../../scripts/cross-machine/managed-desktop.ts";
 import { verifyWindowsBuild } from "../../scripts/cross-machine/desktop-packages.ts";
+import { desktopRuntimeHash, desktopTask } from "../../scripts/cross-machine/managed-task.ts";
+import { cleanupHash } from "../../scripts/cross-machine/lab-soak.ts";
 
 const pack = (input: unknown) => Buffer.from(JSON.stringify(input));
 const win = packageFor("win32");
@@ -198,6 +200,35 @@ function fixture() {
   const issue = (proof = origin()) => startDesktop(host(start), task, start, proof, launch);
   const stageNow = () => stageDesktop(host(stage), task);
   return {
+    root,
+    collect: () => {
+      const raw = cmd("collect");
+      const reported = {
+        devices: [digest("a"), digest("b")],
+        stopped: true,
+        remaining: 0,
+        unresolved: 0,
+        production: true,
+        workbench: true,
+        charged: 0,
+        active: 0,
+        archiveVerified: true
+      };
+      const receipt = signLabRecord(
+        "writer",
+        {
+          ...binding,
+          request,
+          run,
+          action: "collect",
+          command: verifyLabOperation(local, raw).commandHash,
+          result: "done",
+          evidence: cleanupHash("writer", reported)
+        },
+        keys.writer.privateKey
+      );
+      return { raw, reported, receipt };
+    },
     dir,
     selected,
     packages,
@@ -214,6 +245,82 @@ function fixture() {
     ledger
   };
 }
+
+it("固定任务的整树摘要涵盖嵌套文件，链接、额外执行器和缺少入口不能冒充核准版", () => {
+  const { root } = fixture();
+  const dir = join(root, "runtime");
+  mkdirSync(dir);
+  const node = join(dir, "node.exe");
+  writeFileSync(node, "node");
+  expect(() => desktopRuntimeHash(dir)).toThrow();
+  writeFileSync(join(dir, "windows-task.mjs"), "task");
+  mkdirSync(join(dir, "sub"));
+  writeFileSync(join(dir, "sub", "a"), "a");
+  const expected = digest(
+    ["node.exe\0" + digest("node"), "sub/a\0" + digest("a"), "windows-task.mjs\0" + digest("task")].join(
+      "\n"
+    ) + "\n"
+  );
+  expect(desktopRuntimeHash(dir)).toBe(expected);
+  writeFileSync(join(dir, "sub", "next"), "new");
+  expect(desktopRuntimeHash(dir)).not.toBe(expected);
+  linkSync(node, join(dir, "copy"));
+  expect(() => desktopRuntimeHash(dir)).toThrow();
+});
+
+it.each(["nm-lab-a", "nm-lab-b"])(
+  "固定任务 %s 只消费同号已签指令和正确账号，拒绝换权、重复和退役错序",
+  (user) => {
+    const f = fixture();
+    f.stageNow();
+    const managed = join(f.root, "managed");
+    const inbox = join(managed, "dispatch", user);
+    const out = join(f.selected, user);
+    mkdirSync(inbox, { recursive: true });
+    mkdirSync(out);
+    const sid = user === "nm-lab-a" ? f.local.windowsA : f.local.windowsB;
+    const state = join(managed, "policy.json");
+    const read = () => desktopTask(f.root, user, sid, f.local.desktopRunner);
+    writeFileSync(state, pack(f.local));
+    writeFileSync(join(inbox, "stage.json"), f.task.stage);
+    writeFileSync(join(inbox, "staged.json"), pack(f.origin()));
+    const raw = join(inbox, "command.json");
+    writeFileSync(raw, f.task.reserve);
+    expect(read).toThrow();
+    writeFileSync(raw, f.start);
+    expect(() => desktopTask(f.root, user, "S-1-5-18", f.local.desktopRunner)).toThrow();
+    expect(() => desktopTask(f.root, user, sid, digest("other"))).toThrow();
+    writeFileSync(state, pack({ ...f.local, revoked: [f.op.requestHash] }));
+    expect(read).toThrow();
+    writeFileSync(state, pack(f.local));
+    writeFileSync(join(managed, "STOP"), "stop");
+    expect(read).toThrow();
+    unlinkSync(join(managed, "STOP"));
+    const { run, build, round } = f.op.claim;
+    expect(read()).toEqual({ action: "start", run, build, round });
+    writeFileSync(join(out, "progress.json"), "{}");
+    expect(read).toThrow();
+    mkdirSync(join(out, "client"));
+    const c = f.collect();
+    writeFileSync(raw, c.raw);
+    writeFileSync(join(inbox, "report.json"), pack(c.reported));
+    writeFileSync(join(inbox, "collected.json"), pack(c.receipt));
+    expect(read).toThrow();
+    const retired = join(f.selected, "retired.json");
+    writeFileSync(retired, pack({ run, build, round, devices: [...c.reported.devices].reverse() }));
+    expect(read).toThrow();
+    writeFileSync(retired, pack({ run, build, round, devices: c.reported.devices }));
+    expect(read).toThrow();
+    const key = user === "nm-lab-a" ? "a" : "b";
+    writeFileSync(
+      join(out, "progress.json"),
+      pack({ run, build, round, key, stage: key === "a" ? "revoked" : "restored", bound: digest(key) })
+    );
+    expect(read()).toEqual({ action: "collect", run, build, round });
+    writeFileSync(join(inbox, "collected.json"), pack(f.origin()));
+    expect(read).toThrow();
+  }
+);
 it.each(["writer", "controller"] as const)("领取启动后 %s 停机，磁盘复核完成也不能交付", (who) => {
   const f = fixture();
   f.stageNow();

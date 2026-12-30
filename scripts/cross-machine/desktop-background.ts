@@ -23,11 +23,13 @@ export function checkBatchIdentity(user: string) {
       "$ErrorActionPreference='Stop';$me=[Security.Principal.WindowsIdentity]::GetCurrent();" +
         "if((Get-Process -Id $PID).SessionId -ne 0 -or $me.Groups.Value -notcontains 'S-1-5-3' " +
         "-or $me.Groups.Value -contains 'S-1-5-32-544' -or !(Test-Path 'HKCU:\\Software')){exit 1};" +
-        "if($env:USERPROFILE -ne ('C:\\Users\\'+$env:USERNAME)){exit 2};$me.Name"
+        "if($env:USERPROFILE -ne ('C:\\Users\\'+$env:USERNAME)){exit 2};$me.Name;$me.User.Value"
     ],
     { windowsHide: true, encoding: "utf8", timeout: 15000 }
   );
-  guard(result.trim().toLowerCase() === "nm-35d23f71\\" + user);
+  const [name, sid, ...rest] = result.trim().split(/\r?\n/u);
+  guard(name?.toLowerCase() === "nm-35d23f71\\" + user && sid && !rest.length);
+  return sid;
 }
 
 // 菜单输入只有离线安装选项和本轮固定路径，不含账号、设备码、作品或其他凭据。

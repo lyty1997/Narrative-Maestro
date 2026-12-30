@@ -45,7 +45,7 @@ execFileSync(
   { stdio: "inherit" }
 );
 await build({
-  entryPoints: ["windows-check", "windows-live", "windows-clean", "suite"].map((name) =>
+  entryPoints: ["windows-check", "windows-live", "windows-clean", "windows-task", "suite"].map((name) =>
     join(import.meta.dirname, name + ".ts")
   ),
   outdir: dir,
