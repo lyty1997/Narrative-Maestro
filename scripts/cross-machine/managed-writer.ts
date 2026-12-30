@@ -1,0 +1,504 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：仅由专用来宾上的固定服务执行预扣、双端选版、普通启动和有归属的退役清退。
+ */
+import type { KeyObject } from "node:crypto";
+import { digest } from "../native/package.ts";
+import { guard } from "./lab.ts";
+import { candidateId, type SignedLabRecord, type VerifiedLabOperation } from "./lab-admission.ts";
+import { LabLedger, type LedgerClock } from "./lab-ledger.ts";
+import { checkWriterAction, reservationFor, reserveSignedRun } from "./lab-reservation.ts";
+import { cleanupHash, verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
+import { writerCapacity } from "./managed-writer-capacity.ts";
+import { writerJournal, type WriterSelection } from "./managed-writer-journal.ts";
+import {
+  dispatchWindow,
+  inspectWriter,
+  verifyDesktopStage,
+  verifyWriterRelease,
+  writerReceipt,
+  writerTrust,
+  type ConfirmDispatch,
+  type WriterRelease,
+  type WriterSite
+} from "./managed-writer-release.ts";
+import {
+  assertRegistration,
+  baseline,
+  retireWriter,
+  verifyArchive,
+  verifyDisabled,
+  verifyRetired,
+  writerJob,
+  type WriterRetirement
+} from "./managed-writer-retirement.ts";
+
+export { initializeManagedWriter } from "./managed-writer-journal.ts";
+
+function recoveryReport(devices: NonNullable<WriterSelection["devices"]>) {
+  return {
+    devices,
+    stopped: true,
+    remaining: 0,
+    unresolved: 0,
+    production: true,
+    workbench: true,
+    charged: 0,
+    active: 0,
+    archiveVerified: true
+  };
+}
+
+type Launch = Pick<VerifiedLabOperation["claim"], "run" | "build" | "round" | "scenario"> & {
+  readonly candidate: string;
+  readonly pack: string;
+};
+interface Fence {
+  readonly check: () => void;
+  readonly signal: AbortSignal;
+}
+
+// 全部适配器由固定管理程序装配。准备账号只接收已核实的本轮资源，业务账号只接收普通启动参数。
+// 互斥区与本机登记、过期检查共用。没有命令、路径、脚本或可选用户进入请求。
+export interface WriterHost extends WriterRetirement {
+  site(): WriterSite;
+  idle(): boolean;
+  measure(candidate: string): WriterRelease;
+  exclusive<T>(task: () => Promise<T>): Promise<T>;
+  prepare(input: Launch, fence: Fence): Promise<unknown>;
+  launch(input: Launch, fence: Fence): Promise<void>;
+  freeze(run: string, signal: AbortSignal): Promise<void>;
+  audit(run: string): {
+    run: string;
+    production: boolean;
+    workbench: boolean;
+    charged: number;
+    unresolved: number;
+  };
+  release(run: string, fence: Fence): Promise<void>;
+  contain(): void;
+}
+
+export class ManagedWriter {
+  private readonly ledger: LabLedger;
+  private readonly journal: ReturnType<typeof writerJournal>;
+  private readonly trust: string;
+  private readonly host: WriterHost;
+  private readonly key: KeyObject;
+  private readonly cancellation = new AbortController();
+
+  constructor(base: string, host: WriterHost, key: KeyObject, clock?: () => LedgerClock) {
+    const policy = host.site().local;
+    this.host = host;
+    this.key = key;
+    this.trust = writerTrust(policy);
+    this.ledger = new LabLedger(base, policy.generation, clock);
+    this.journal = writerJournal(base, policy);
+  }
+
+  // 由取得本机单实例锁的服务在启动时调用一次。重启不续批，也不自行重放在途操作。
+  restart() {
+    const status = this.ledger.restart();
+    if (status.stopped) this.contain();
+    return status;
+  }
+
+  // 只供本机固定服务在换版失败、双方停止后使用，不是可派发的新动作。
+  // 只能选回紧邻的、已清退且仍受信的上一份制品。保留失败轮次与停止标记，不恢复旧库。
+  restoreSelection(previousStage: Uint8Array) {
+    const raw = Buffer.from(previousStage);
+    const { last, previous, count } = this.journal.inventory();
+    guard(last && !last.start && previous?.cleared && previous.candidate !== last.candidate);
+    const verify = () => {
+      const site = this.host.site();
+      const { policy, op } = inspectWriter(site, this.key, raw);
+      guard(
+        writerTrust(policy) === this.trust &&
+          Object.is(site.stopped, true) &&
+          Object.is(this.host.idle(), true)
+      );
+      guard(
+        op.action === "stage" && previous.stage === op.commandHash && previous.request === op.requestHash
+      );
+      guard(this.ledger.lookup(previous.run)?.outcome === "passed");
+      const status = this.ledger.status();
+      guard(status.stopped && status.pendingRun === last.run && status.rounds === count);
+      const current = this.host.read();
+      verifyArchive(current, op);
+      guard(baseline(current) === previous.archive && previous.archive === last.baseline);
+      guard(verifyWriterRelease(policy, raw, this.host.measure(previous.candidate)) === previous.candidate);
+    };
+    verify();
+    if (!last.rollback)
+      this.journal.update(count, last.request, (row) => {
+        guard(!row.start);
+        row.rollback = true;
+      });
+    verify();
+    guard(this.journal.selected()?.request === previous.request);
+    return previous.candidate;
+  }
+
+  private contain() {
+    if (!this.cancellation.signal.aborted) {
+      this.cancellation.abort();
+      this.host.contain();
+    }
+  }
+
+  private hold(): never {
+    try {
+      this.ledger.stop();
+    } finally {
+      this.contain();
+    }
+    throw new Error("受管写作机已停止，请保留现场复核");
+  }
+
+  private inspect(raw: Uint8Array) {
+    const site = this.host.site();
+    const { policy, op } = inspectWriter(site, this.key, raw);
+    guard(writerTrust(policy) === this.trust);
+    if (op.action !== "query" && op.action !== "stop") {
+      this.cancellation.signal.throwIfAborted();
+      guard(Object.is(site.stopped, false) && op.claim.scenario === "workbench");
+    }
+    return { policy, op };
+  }
+
+  private active(raw: Uint8Array) {
+    const { policy, op } = this.inspect(raw);
+    const row = this.ledger.lookup(op.claim.run);
+    const current = this.ledger.status();
+    guard(
+      row?.request === op.requestHash &&
+        row.outcome === null &&
+        !current.stopped &&
+        current.pendingRun === row.run &&
+        current.activeBatch === row.batch
+    );
+    return { policy, op, sequence: row.sequence };
+  }
+
+  private empty(raw: Uint8Array) {
+    const { policy, op } = this.inspect(raw);
+    const candidate = candidateId(op.claim);
+    verifyWriterRelease(policy, raw, this.host.measure(candidate));
+    const site = this.host.read();
+    assertRegistration(site, op);
+    guard(Object.is(this.host.idle(), true));
+    const capacity = writerCapacity(site, op.claim.run);
+    // 旧登记和旧归档一起恢复也可能相互吻合，还须与上一轮独立封存的检查点一致。
+    const anchor = baseline(site);
+    const { count, last } = this.journal.inventory();
+    const status = this.ledger.status();
+    guard(
+      !status.stopped &&
+        (count === status.rounds || (status.pendingRun === op.claim.run && count + 1 === status.rounds))
+    );
+    if (last)
+      guard(
+        last.cleared
+          ? last.archive === anchor
+          : last.request === op.requestHash && last.baseline === anchor && !last.rollback
+      );
+    return { baseline: anchor, capacity };
+  }
+
+  // 预检是只读的，供开批前汇报容量预警。预扣、选版和建库前仍需重读。
+  preflight(input: Uint8Array) {
+    const raw = Buffer.from(input);
+    const { op } = this.inspect(raw);
+    guard(op.action === "open" || op.action === "reserve" || op.action === "check");
+    return this.empty(raw).capacity;
+  }
+
+  reserve(input: Uint8Array) {
+    const raw = Buffer.from(input);
+    const { op } = this.inspect(raw);
+    if (op.action === "open" || op.action === "reserve") {
+      if (!this.ledger.lookup(op.claim.run)) this.empty(raw);
+    }
+    const { policy } = this.inspect(raw);
+    try {
+      return reserveSignedRun(policy, raw, this.ledger, this.key);
+    } finally {
+      if (op.action === "stop") this.contain();
+    }
+  }
+
+  check(input: Uint8Array, nonce: string) {
+    const raw = Buffer.from(input);
+    const { policy, op } = this.active(raw);
+    if (op.action === "stage") {
+      this.empty(raw);
+      guard(!this.journal.get(op.claim.run)?.start);
+    } else {
+      guard(op.action === "start");
+      const selected = this.journal.selected();
+      guard(selected?.request === op.requestHash && selected.staged && !selected.retire);
+      verifyWriterRelease(policy, raw, this.host.measure(selected.candidate));
+    }
+    return checkWriterAction(this.inspect(raw).policy, raw, nonce, this.ledger, this.key);
+  }
+
+  async stage(input: Uint8Array, confirm: ConfirmDispatch) {
+    const raw = Buffer.from(input);
+    const { policy, op, sequence } = this.active(raw);
+    guard(op.action === "stage");
+    const candidate = candidateId(op.claim);
+    const permit = await dispatchWindow(
+      policy,
+      raw,
+      this.key,
+      this.ledger,
+      confirm,
+      this.cancellation.signal
+    );
+    const { baseline } = this.empty(raw);
+    await permit.refresh();
+    permit.validate();
+    this.inspect(raw);
+    const fresh = this.journal.select(sequence, {
+      run: op.claim.run,
+      request: op.requestHash,
+      candidate,
+      stage: op.commandHash,
+      baseline,
+      staged: false,
+      start: null,
+      job: null,
+      running: false,
+      retire: null,
+      devices: null,
+      archive: null,
+      collect: null,
+      cleared: false,
+      rollback: false
+    });
+    try {
+      const selected = this.journal.selected();
+      guard(
+        selected?.request === op.requestHash &&
+          selected.candidate === candidate &&
+          selected.baseline === this.empty(raw).baseline
+      );
+      await permit.refresh();
+      permit.validate();
+      this.inspect(raw);
+      if (fresh) {
+        this.journal.update(sequence, op.requestHash, (row) => {
+          row.staged = true;
+        });
+        await permit.refresh();
+        permit.validate();
+        this.inspect(raw);
+      } else guard(selected.staged);
+      return { fresh, proof: writerReceipt(policy, op, this.key, "done", candidate) };
+    } catch {
+      if (fresh) return this.hold();
+      throw Error("原号选版尚未核实");
+    }
+  }
+
+  async start(input: Uint8Array, stage: Uint8Array, desktop: SignedLabRecord, confirm: ConfirmDispatch) {
+    const raw = Buffer.from(input);
+    const { policy, op, sequence } = this.active(raw);
+    const { run, build, round, scenario, slot } = op.claim;
+    const staged = verifyDesktopStage(policy, op, stage, desktop);
+    const candidate = candidateId(op.claim);
+    const approved = await dispatchWindow(
+      policy,
+      raw,
+      this.key,
+      this.ledger,
+      confirm,
+      this.cancellation.signal
+    );
+    const selected = this.journal.selected();
+    guard(
+      selected?.request === op.requestHash &&
+        selected.staged &&
+        selected.stage === staged &&
+        selected.candidate === candidate
+    );
+    const check = () => {
+      this.active(raw);
+      const current = this.journal.selected();
+      guard(current?.request === op.requestHash && current.start === op.commandHash && !current.retire);
+      this.inspect(raw);
+    };
+    approved.validate();
+    this.inspect(raw);
+    const fresh = this.journal.update(sequence, op.requestHash, (row) => {
+      if (row.start) {
+        guard(row.start === op.commandHash);
+        return false;
+      }
+      row.start = op.commandHash;
+      return true;
+    });
+    if (!fresh) return { fresh, proof: writerReceipt(policy, op, this.key, "hold", candidate) };
+    const launch = Object.freeze({ run, build, round, scenario, candidate, pack: slot.packages[build] });
+    const signal = this.cancellation.signal;
+    try {
+      guard(this.empty(raw).baseline === selected.baseline);
+      await approved.refresh();
+      check();
+      approved.validate();
+      const job = writerJob(op, await this.host.prepare(launch, { check, signal }));
+      check();
+      this.journal.update(sequence, op.requestHash, (row) => {
+        guard(!row.job);
+        row.job = digest(JSON.stringify(job));
+      });
+      verifyWriterRelease(this.inspect(raw).policy, raw, this.host.measure(candidate));
+      // 建库可能耗时，启动业务前重新取得当次签名。绝不借刷新检查再次建库。
+      await approved.refresh();
+      check();
+      approved.validate();
+      await this.host.launch(launch, { check, signal });
+      check();
+      this.journal.update(sequence, op.requestHash, (row) => {
+        guard(row.job && !row.retire);
+        row.running = true;
+      });
+      check();
+      return { fresh, proof: writerReceipt(policy, op, this.key, "accepted", candidate) };
+    } catch {
+      return this.hold();
+    }
+  }
+
+  async retire(input: Uint8Array) {
+    const raw = Buffer.from(input);
+    const { policy, op, sequence } = this.active(raw);
+    guard(op.action === "retire");
+    const prior = this.journal.update(sequence, op.requestHash, (row) => {
+      guard(row.job && row.running);
+      if (row.retire) {
+        guard(row.retire === op.commandHash);
+        return null;
+      }
+      row.retire = op.commandHash;
+      return { job: row.job, baseline: row.baseline };
+    });
+    if (!prior) return this.retirementProof(policy, op, this.journal.get(op.claim.run));
+    const check = () => {
+      this.active(raw);
+    };
+    try {
+      const signal = this.cancellation.signal;
+      check();
+      await this.host.freeze(op.claim.run, signal);
+      const retired = await this.host.exclusive(() => retireWriter(this.host, op, prior, check, signal));
+      check();
+      const saved = this.journal.update(sequence, op.requestHash, (row) => {
+        row.devices = retired.devices;
+        row.archive = retired.archive;
+        return row;
+      });
+      check();
+      return this.retirementProof(policy, op, saved);
+    } catch {
+      return this.hold();
+    }
+  }
+
+  private retirementProof(
+    policy: WriterSite["local"],
+    op: VerifiedLabOperation,
+    row: WriterSelection | undefined
+  ) {
+    guard(row?.request === op.requestHash);
+    return writerReceipt(
+      policy,
+      op,
+      this.key,
+      row.archive ? "done" : "hold",
+      row.devices ? digest(JSON.stringify(row.devices)) : op.requestHash
+    );
+  }
+
+  async collect(input: Uint8Array): Promise<CleanupEvidence["writer"]> {
+    const raw = Buffer.from(input);
+    const { policy, op, sequence } = this.active(raw);
+    guard(op.action === "collect");
+    const { run } = op.claim;
+    const selected = this.journal.get(run);
+    guard(selected?.archive && selected.devices);
+    const report = recoveryReport(selected.devices);
+    const evidence = cleanupHash("writer", report);
+    if (!selected.cleared) {
+      this.journal.update(sequence, op.requestHash, (row) => {
+        guard(!row.collect);
+        row.collect = op.commandHash;
+      });
+      try {
+        await this.host.exclusive(async () => {
+          const check = () => {
+            const current = this.host.read();
+            verifyArchive(current, op);
+            guard(baseline(current) === selected.archive);
+            verifyRetired(this.host, op, current, selected);
+            this.active(raw);
+          };
+          check();
+          await verifyDisabled(this.host, verifyArchive(this.host.read(), op));
+          check();
+          const result = this.host.audit(run);
+          guard(
+            result.run === run &&
+              Object.is(result.production, true) &&
+              Object.is(result.workbench, true) &&
+              result.charged === 0 &&
+              result.unresolved === 0
+          );
+          check();
+          await this.host.release(run, { check, signal: this.cancellation.signal });
+          const cleared = this.host.read();
+          verifyArchive(cleared, op);
+          guard(baseline(cleared) === selected.archive);
+          this.active(raw);
+          guard(Object.is(this.host.idle(), true));
+          this.journal.update(sequence, op.requestHash, (row) => {
+            row.cleared = true;
+          });
+        });
+      } catch {
+        return this.hold();
+      }
+    }
+    this.active(raw);
+    guard(Object.is(this.host.idle(), true));
+    const cleared = this.host.read();
+    verifyArchive(cleared, op);
+    guard(baseline(cleared) === selected.archive);
+    return { report, receipt: writerReceipt(policy, op, this.key, "done", evidence) };
+  }
+
+  finish(input: Uint8Array, evidence: CleanupEvidence) {
+    const raw = Buffer.from(input);
+    const { op, policy } = this.inspect(raw);
+    const confirmed = verifiedCleanup(policy, raw, evidence);
+    const saved = this.journal.get(confirmed.run);
+    guard(saved?.request === op.requestHash && saved.collect === op.commandHash && saved.cleared);
+    guard(
+      saved.devices &&
+        cleanupHash("writer", recoveryReport(saved.devices)) === cleanupHash("writer", evidence.writer.report)
+    );
+    const claim = reservationFor(op);
+    if (this.ledger.lookup(claim.run)?.outcome !== "passed") {
+      const current = this.host.read();
+      verifyArchive(current, op);
+      guard(Object.is(this.host.idle(), true) && baseline(current) === saved.archive);
+      this.active(raw);
+    }
+    const row = this.ledger.finish(claim, "passed");
+    // 与现行 72 小时队列同一批次边界，首批一轮，随后四轮。重复确认不得关闭新批。
+    if ((row.sequence - 1) % 4 === 0 && this.ledger.status().activeBatch === claim.batch)
+      this.ledger.closeBatch({ batch: claim.batch, candidate: claim.candidate });
+    return confirmed;
+  }
+}
