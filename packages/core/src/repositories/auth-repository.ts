@@ -34,6 +34,7 @@ export interface SessionInsert {
 export interface SessionUserWithTenant {
   user: UserRecord;
   tenant: TenantRecord | null;
+  readonly expires: Date;
 }
 
 export interface AuthRepository {

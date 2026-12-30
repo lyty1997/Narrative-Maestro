@@ -37,7 +37,7 @@ export interface WebExchange {
   readonly trace: string;
   readonly binding?: WebBinding;
   /** 仅由本次 deliver 创建。鉴权通过后仍须逐段核实原登录，注销同时取消背压等待。 */
-  readonly protect?: (lifetime: AbortSignal, verify: () => Promise<void>) => void;
+  readonly protect?: (lifetime: AbortSignal, verify: () => Promise<void>, current?: () => boolean) => void;
   readonly input?: {
     channel: WebChannel;
     method: string;
@@ -62,13 +62,13 @@ function requireValid(valid: boolean): asserts valid {
 }
 
 // 系统池的只读核验不一定响应取消。交付可以先结束，查询在实际结束前仍占用核验名额。
-// 每条流最多一项在途；再按 DeviceConnections 的 32 个连接封顶，避免断开重连不断积压。
+// 每个阶段限制未返回的查询数，再按 DeviceConnections 的 32 个连接封顶，避免断开重连不断积压。
 const pendingChecks = new Set<Promise<unknown>>();
-function verificationGuard() {
+function verificationGuard(limit: number = WEB_STREAMS) {
   let pending = 0;
   return async function inspect<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>) {
     signal.throwIfAborted();
-    requireValid(pending < WEB_STREAMS && pendingChecks.size < 32 * WEB_STREAMS);
+    requireValid(pending < limit && pendingChecks.size < 32 * WEB_STREAMS);
     let stop: Disposable | undefined;
     const cancelled = new Promise<never>((_, reject) => {
       stop = addAbortListener(signal, () => {
@@ -99,7 +99,8 @@ export interface WebChannel {
   readonly reply: Readonly<{ channel_id: string }>;
   readonly origin: string;
   readonly signal: AbortSignal;
-  accepts(account: string, tenant: string): Promise<boolean>;
+  accepts(account: string, tenant: string, cancel?: AbortSignal): Promise<boolean>;
+  admit<T>(cancel: AbortSignal, readSession: () => Promise<T>): Promise<T>;
   close(): void;
   deliver(
     channel: string,
@@ -126,6 +127,8 @@ export async function openWebChannel(
   connection.throwIfAborted();
   const { origin_id, local_port } = parsed.data;
   const inspect = verificationGuard();
+  // 允许一批已取消的登录查询在后台收尾，新一批仍可准入。不得用这份额度执行写入。
+  const admission = verificationGuard(2 * WEB_STREAMS);
   const verified = await inspect(connection, verify);
   if (!verified) throw Error("工作台通道不可用");
   const owner = Object.freeze({ ...verified });
@@ -168,11 +171,20 @@ export async function openWebChannel(
     reply: Object.freeze({ channel_id }),
     origin: "http://nm-" + origin_id + ".localhost:" + String(local_port),
     signal,
-    async accepts(account, tenant) {
-      if (signal.aborted || owner.account !== account || owner.tenant !== tenant) return false;
-      await check(AbortSignal.any([signal, AbortSignal.timeout(CLI_REQUEST_MS)]));
-      signal.throwIfAborted();
+    async accepts(account, tenant, cancel = signal) {
+      if (signal.aborted || cancel.aborted || owner.account !== account || owner.tenant !== tenant)
+        return false;
+      const request = AbortSignal.any([signal, cancel, AbortSignal.timeout(CLI_REQUEST_MS)]);
+      await check(request);
+      request.throwIfAborted();
       return true;
+    },
+    async admit(cancel, readSession) {
+      const request = AbortSignal.any([signal, cancel]);
+      const resolved = await admission(request, readSession);
+      await check(request);
+      request.throwIfAborted();
+      return resolved;
     },
     close() {
       lifetime.abort();
@@ -207,14 +219,16 @@ export async function openWebChannel(
         let response: Parameters<WebExchange["respond"]> | undefined;
         let delivery = request;
         let checkSession: (() => Promise<void>) | undefined;
+        let current: (() => boolean) | undefined;
         const meta = exchange && {
           ...exchange,
           binding: owner,
           trace: exchange.trace,
-          protect(lifetime: AbortSignal, verifySession: () => Promise<void>) {
+          protect(lifetime: AbortSignal, verifySession: () => Promise<void>, checkDeadline?: () => boolean) {
             requireValid(!response && !checkSession);
             delivery = AbortSignal.any([request, lifetime]);
             checkSession = verifySession;
+            current = checkDeadline;
           },
           respond(...args: Parameters<WebExchange["respond"]>) {
             requireValid(!response);
@@ -223,25 +237,28 @@ export async function openWebChannel(
         };
         let sent = false;
         // 写出前才确认登录。不能在路由开始、设备查询或上一段背压等待之前预支本次权限。
-        const publish = async () => {
+        const publish = async (send?: () => void | Promise<void>) => {
           await check(delivery);
           if (checkSession) {
             await inspect(delivery, checkSession);
             // 登录查询等待期间设备可能已移除或换绑，正文、响应头和尾部都不能复用旧归属。
             await check(delivery);
+            // 最后一次异步等待也可能跨过登录截止点。同步检查后直接交付，不再让出执行权。
+            if (current) requireValid(current());
           }
           delivery.throwIfAborted();
           if (exchange && !sent) {
             requireValid(!!response);
             exchange.respond(...response);
+            if (current) requireValid(current());
           }
+          delivery.throwIfAborted();
+          return send?.();
         };
         for await (const chunk of route.read(request, meta)) {
           requireValid(chunk.byteLength > 0 && chunk.byteLength <= 65536);
-          await publish();
+          await publish(() => write(chunk, delivery));
           sent = true;
-          delivery.throwIfAborted();
-          await write(chunk, delivery);
           delivery.throwIfAborted();
           idle.refresh();
         }
@@ -255,9 +272,7 @@ export async function openWebChannel(
           delivery.throwIfAborted();
           await completion.wait(delivery);
         }
-        await publish();
-        delivery.throwIfAborted();
-        completion?.complete();
+        await publish(() => completion?.complete());
       } finally {
         clearTimeout(idle);
         finished.abort();

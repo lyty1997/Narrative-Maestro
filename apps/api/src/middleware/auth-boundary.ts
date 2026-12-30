@@ -14,11 +14,12 @@
 import { getCookie } from "hono/cookie";
 
 import { createMiddleware } from "hono/factory";
-import type { MiddlewareHandler } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 
 import type { AuthService } from "@narrative-maestro/core";
 
 import type { AppConfig } from "../config/env.ts";
+import { admitWebRequest, browserBinding } from "../cli/web-adapter.ts";
 import type { WebBinding } from "../cli/web-channel.ts";
 import { AppError } from "../lib/app-error.ts";
 import type { AppEnv } from "../types.ts";
@@ -42,6 +43,53 @@ export async function requireAuthorSession(auth: AuthService, token: string, bin
   return resolved;
 }
 
+// body-limit 可替换 Request。只在同一个 Hono 请求上下文内携带原信号与写作机期限校验。
+interface WebAdmission {
+  check(): void;
+  verifyWrite(): Promise<() => void>;
+}
+interface WebEntry {
+  readonly signal: AbortSignal;
+  admit<T>(prepare: () => Promise<T>): Promise<T>;
+  admission?: WebAdmission;
+}
+const dispatch = new WeakMap<Context<AppEnv>, WebEntry>();
+
+export function bindWebRequest(auth: AuthService): MiddlewareHandler<AppEnv> {
+  return createMiddleware<AppEnv>((c, next) => {
+    const req = c.req.raw;
+    const binding = browserBinding(req, (token, owner) => requireAuthorSession(auth, token, owner));
+    if (binding) {
+      c.set("webBinding", binding);
+      dispatch.set(c, {
+        signal: req.signal,
+        admit: (prepare) => admitWebRequest(req, binding, prepare)
+      });
+    }
+    return next();
+  });
+}
+
+export function webEntry(c: Context<AppEnv>) {
+  const entry = dispatch.get(c);
+  if (!entry) throw new AppError("auth.session_expired");
+  return entry;
+}
+
+// 只有经认证边界登记的跨机业务请求需要复核。原站、匿名登录及注销不借用其他请求的身份。
+export function webAdmission(c: Context<AppEnv>) {
+  return dispatch.get(c)?.admission;
+}
+
+export const webDispatch = createMiddleware<AppEnv>((c, next) => {
+  if (c.get("webBinding")) {
+    const admission = webAdmission(c);
+    if (!admission) throw new AppError("auth.session_expired");
+    admission.check();
+  }
+  return next();
+});
+
 export function authBoundary(
   authService: AuthService,
   config: Readonly<AppConfig>
@@ -61,7 +109,29 @@ export function authBoundary(
       )
         throw new AppError("auth.csrf_invalid");
     }
-    const resolved = await requireAuthorSession(authService, token, binding);
+    const entry = binding ? webEntry(c) : undefined;
+    const read = () => requireAuthorSession(authService, token, binding);
+    const resolved = await (entry ? entry.admit(read) : read());
+    if (entry) {
+      const { signal } = entry;
+      const { webSessionCurrent } = resolved;
+      const check = () => {
+        signal.throwIfAborted();
+        if (!webSessionCurrent?.()) throw new AppError("auth.session_expired");
+      };
+      check();
+      entry.admission = {
+        check,
+        async verifyWrite() {
+          check();
+          const fresh = await entry.admit(read);
+          return () => {
+            check();
+            if (!fresh.webSessionCurrent?.()) throw new AppError("auth.session_expired");
+          };
+        }
+      };
+    }
     c.set("sessionUser", resolved.user);
     c.set("sessionTenant", resolved.tenant);
     // TenantContext 由 owner tenant + user 派生；业务 service 据此设 RLS app.tenant_id / app.user_id。

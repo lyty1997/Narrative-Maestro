@@ -47,6 +47,8 @@ export interface AuthSession {
 export interface ResolvedSession {
   user: UserRecord;
   tenant: TenantRecord;
+  // 仅供写作机在异步核验后同步裁决本次跨机登录的原期限。不能替代重新查库。
+  readonly webSessionCurrent?: () => boolean;
 }
 
 export interface AuthService {
@@ -200,6 +202,12 @@ export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService 
       }
       // 稳态：登录时已 bootstrap，join 直接带回 tenant，无需第二个事务。
       if (resolution.tenant !== null) {
+        if (sessionToken.startsWith("wm.")) {
+          const deadline = resolution.expires.getTime();
+          const webSessionCurrent = () => now().getTime() < deadline;
+          if (!webSessionCurrent()) return null;
+          return { user: resolution.user, tenant: resolution.tenant, webSessionCurrent };
+        }
         return { user: resolution.user, tenant: resolution.tenant };
       }
       if (sessionToken.startsWith("wm.") || sessionToken.startsWith("or.")) return null;

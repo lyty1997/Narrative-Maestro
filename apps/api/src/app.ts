@@ -27,13 +27,12 @@ import type {
 } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
-import { authBoundary, requireAuthorSession } from "./middleware/auth-boundary.ts";
+import { authBoundary, bindWebRequest, webDispatch } from "./middleware/auth-boundary.ts";
 import { guardCliGrantKeys } from "./lib/idempotency.ts";
 import { csrfProtection } from "./middleware/csrf.ts";
 import { onError } from "./middleware/error-handler.ts";
 import { dynamicJsonBodyLimit } from "./middleware/json-body-limit.ts";
 import { requestContext } from "./middleware/request-context.ts";
-import { browserBinding } from "./cli/web-adapter.ts";
 import { authorSetupRoutes } from "./routes/author-setup.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
@@ -77,13 +76,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 管线第一道（§4.1）：request-context（request_id / trace_id / 请求级 logger）。全路由适用。
   app.use("*", requestContext);
   // body-limit 会替换原始 Request。仅在入口从进程内对象取一次归属，网络请求无法注入。
-  app.use("*", async (c, next) => {
-    const binding = browserBinding(c.req.raw, (token, owner) =>
-      requireAuthorSession(deps.authService, token, owner)
-    );
-    if (binding) c.set("webBinding", binding);
-    await next();
-  });
+  app.use("*", bindWebRequest(deps.authService));
 
   const localTools = !deps.config.isProduction && deps.config.localCliEnabled;
   const cliEnabled = localTools || !!(deps.config.selfHostedOrigin && deps.config.selfHostedPairing);
@@ -150,6 +143,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.use("/api/v1/*", guardCliGrantKeys);
   app.use("/api/v1/*", dynamicJsonBodyLimit);
+  app.use("/api/v1/*", webDispatch);
   // 已经写入主会话的署名属于作者的历史。关掉外部协作只停用配对、授权和外部访问。
   if (deps.cliService) app.route("/api/v1/projects", createAuthorHistoryRoutes(deps.cliService));
   if (cliEnabled && deps.cliService) {

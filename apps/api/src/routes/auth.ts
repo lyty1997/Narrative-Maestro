@@ -14,7 +14,7 @@ import { OriginActivateSchema, OriginLoginSchema, OriginRegisterSchema } from "@
 import { webAuthorInput, type ValkeyClient } from "@narrative-maestro/core";
 
 import { consume } from "./cli-preview.ts";
-import { matchesSessionEntry } from "../middleware/auth-boundary.ts";
+import { matchesSessionEntry, webEntry } from "../middleware/auth-boundary.ts";
 
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -146,15 +146,26 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
     if (!owner || !authService.startWebSession || !deps.valkeyClient) return c.notFound();
     if (getCookie(c, config.session.cookieName)) throw new AppError("auth.session_already_active");
     const limiter = deps.valkeyClient;
-    const attempts = await Promise.all(
-      ["device:" + owner.device, "user:" + owner.account].map(async (key) => {
-        const result = await limiter.eval(consume, ["rl:web-author:" + key], ["5", String(5 / 60)]);
-        return z.tuple([z.int().nonnegative(), z.int().nonnegative()]).parse(result)[1];
-      })
-    );
-    const retry = Math.max(...attempts);
-    if (retry > 0) throw new RateLimitError(5, 0, retry);
-    const input = await parseJsonBody(c, webAuthorInput, { strictUtf8: true });
+    const entry = webEntry(c);
+    // 只允许取消准入等待。两项限流各扣一次，均收尾才退还核验名额。建会话事务始终在其外。
+    const input = await entry.admit(async () => {
+      const attempts = await Promise.allSettled(
+        ["device:" + owner.device, "user:" + owner.account].map(async (key) => {
+          const result = await limiter.eval(consume, ["rl:web-author:" + key], ["5", String(5 / 60)]);
+          return z.tuple([z.int().nonnegative(), z.int().nonnegative()]).parse(result)[1];
+        })
+      );
+      entry.signal.throwIfAborted();
+      const retry = Math.max(
+        ...attempts.map((attempt) => {
+          if (attempt.status === "rejected") throw attempt.reason;
+          return attempt.value;
+        })
+      );
+      if (retry > 0) throw new RateLimitError(5, 0, retry);
+      return parseJsonBody(c, webAuthorInput, { strictUtf8: true });
+    });
+    entry.signal.throwIfAborted();
     const session = await authService.startWebSession(owner, input);
     if (!session) throw new AppError("auth.session_expired");
     setSessionCookie(c, config, session);

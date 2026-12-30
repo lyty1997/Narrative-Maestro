@@ -18,9 +18,13 @@ import type { WebBinding, WebRoute, WebChannel } from "./web-channel.ts";
 import { WebContexts } from "./web-contexts.ts";
 import type { WorkbenchApi } from "./web-resources.ts";
 
-type VerifyAuthor = (token: string, owner: WebBinding) => Promise<unknown>;
+type VerifyAuthor = (
+  token: string,
+  owner: WebBinding
+) => Promise<{ readonly webSessionCurrent?: () => boolean }>;
 interface BrowserRequest {
   readonly binding: WebBinding;
+  readonly channel: WebChannel;
   invalidCsrf?: boolean;
   verify?: VerifyAuthor;
 }
@@ -31,6 +35,14 @@ export function browserBinding(req: Request, verify?: VerifyAuthor) {
   if (context?.invalidCsrf) throw new AppError("auth.csrf_invalid");
   return context?.binding;
 }
+
+// 只有入口建立的同一个 Request 可以借用这条通道的只读核验额度。
+export function admitWebRequest<T>(req: Request, binding: WebBinding, read: () => Promise<T>) {
+  const context = requests.get(req);
+  if (context?.binding !== binding) throw new AppError("auth.session_expired");
+  return context.channel.admit(req.signal, read);
+}
+
 const contexts = new WeakMap<WebChannel, WebContexts>();
 function cookie(res: Response, key: string) {
   for (const pair of res.headers.getSetCookie()) {
@@ -54,8 +66,8 @@ export function authorRoute(
     async *read(signal, exchange) {
       if (!exchange?.input || !exchange.binding) throw Error();
       const binding = exchange.binding;
-      const context: BrowserRequest = { binding };
       const { headers: h, channel, path, body } = exchange.input;
+      const context: BrowserRequest = { binding, channel };
       const { origin } = channel;
       const store = contexts.get(channel) ?? new WebContexts(channel);
       contexts.set(channel, store);
@@ -94,21 +106,35 @@ export function authorRoute(
           result = await call();
         } else {
           const attempt: { response?: Response } = {};
-          const auth = await store.login(origin, ref, csrf, async () => {
-            const r = await call();
-            attempt.response = r;
-            if (!r.ok) return;
-            return {
-              account: binding.account,
-              tenant: binding.tenant,
-              session: cookie(r, config.cookieName),
-              csrf: cookie(r, config.csrfCookieName)
-            };
-          });
+          const auth = await store
+            .login(
+              origin,
+              ref,
+              csrf,
+              async () => {
+                const r = await call();
+                attempt.response = r;
+                if (!r.ok) return;
+                return {
+                  account: binding.account,
+                  tenant: binding.tenant,
+                  session: cookie(r, config.cookieName),
+                  csrf: cookie(r, config.csrfCookieName)
+                };
+              },
+              signal
+            )
+            .catch(async (error: unknown) => {
+              await attempt.response?.body?.cancel().catch(() => undefined);
+              throw error;
+            });
           result = attempt.response;
           if (auth) reply[WEB_REF] = auth.reference;
           else if (!result) result = await call(true);
-          else if (result.ok) throw Error("登录上下文已失效");
+          else if (result.ok) {
+            await result.body?.cancel();
+            throw Error("登录上下文已失效");
+          }
         }
       } else {
         // 普通原站允许匿名幂等注销。跨机只有原登录或已确认的同一次注销可以成功。
@@ -156,10 +182,17 @@ export function authorRoute(
           await result.body?.cancel();
           throw Error("工作台无法核实登录");
         }
-        exchange.protect(active.signal, async () => {
-          if (!context.verify) throw Error("工作台无法核实登录");
-          await context.verify(active.session, binding);
-        });
+        let current: (() => boolean) | undefined;
+        exchange.protect(
+          active.signal,
+          async () => {
+            if (!context.verify) throw Error("工作台无法核实登录");
+            const session = await context.verify(active.session, binding);
+            if (!session.webSessionCurrent) throw Error("工作台无法核实登录期限");
+            current = session.webSessionCurrent;
+          },
+          () => current?.() === true
+        );
       }
       exchange.respond(result.status, reply);
       if (!result.body) throw Error();

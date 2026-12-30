@@ -154,7 +154,7 @@ export class PgAuthRepository implements AuthRepository {
     // 会把 tenant 推断为「整个对象可空」，无 owner tenant 时 row.tenant === null，narrowing 干净。
     // 唯一索引 tenant_members(user_id) WHERE role='owner' 保证 LEFT JOIN 至多一行，limit(1) 确定。
     const rows = await this.tx
-      .select({ user: users, tenant: tenants })
+      .select({ user: users, tenant: tenants, expires: sessions.expires })
       .from(sessions)
       .innerJoin(users, eq(users.id, sessions.userId))
       .leftJoin(tenantMembers, and(eq(tenantMembers.userId, users.id), eq(tenantMembers.role, "owner")))
@@ -175,7 +175,7 @@ export class PgAuthRepository implements AuthRepository {
     if (row === undefined) {
       return null; // session 无效 / 已过期 / user 已删 → 顶层 null（401 语义）
     }
-    return { user: row.user, tenant: row.tenant };
+    return { user: row.user, tenant: row.tenant, expires: row.expires };
   }
 
   async deleteSession(sessionToken: string): Promise<void> {

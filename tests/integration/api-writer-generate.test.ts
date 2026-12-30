@@ -246,9 +246,9 @@ async function authorDelivery(mode: string) {
             // 即使查询快照仍返回原作者，等待期间已确认的注销也必须优先。
             const resume = once(gate, "resume", { signal: timeout });
             gate.emit("blocked");
-            return resume.then(() => ({ user, tenant }));
+            return resume.then(() => ({ user, tenant, webSessionCurrent: () => true }));
           }
-          return Promise.resolve({ user, tenant });
+          return Promise.resolve({ user, tenant, webSessionCurrent: () => true });
         },
         endSession: (t) => {
           if (t !== token) return reject();

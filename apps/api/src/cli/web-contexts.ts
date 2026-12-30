@@ -95,22 +95,27 @@ export class WebContexts {
     csrf: string,
     authenticate: (
       signal: AbortSignal
-    ) => Promise<{ session: string; csrf: string; account: string; tenant: string } | undefined>
+    ) => Promise<{ session: string; csrf: string; account: string; tenant: string } | undefined>,
+    cancel: AbortSignal = this.#channel.signal
   ): Promise<Reference | undefined> {
     const key = lookupKey(reference);
     const row = this.#entries.get(key);
-    if (origin !== this.#channel.origin || !row || row.session || !matches(row.csrf, csrf)) return;
+    if (cancel.aborted || origin !== this.#channel.origin || !row || row.session || !matches(row.csrf, csrf))
+      return;
     this.#forget(key);
     this.#pending++;
     let logged;
     try {
-      logged = await authenticate(this.#channel.signal);
+      const signal = AbortSignal.any([this.#channel.signal, cancel]);
+      logged = await authenticate(signal);
       if (
+        signal.aborted ||
         !logged?.session ||
         logged.csrf === csrf ||
-        !(await this.#channel.accepts(logged.account, logged.tenant))
+        !(await this.#channel.accepts(logged.account, logged.tenant, signal))
       )
         return;
+      signal.throwIfAborted();
     } finally {
       this.#pending--;
     }

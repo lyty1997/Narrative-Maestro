@@ -12,6 +12,7 @@ import type { Context } from "hono";
 import type { z } from "zod";
 
 import { AppError } from "./app-error.ts";
+import { webAdmission } from "../middleware/auth-boundary.ts";
 import type { AppEnv } from "../types.ts";
 
 export async function parseJsonBody<T>(
@@ -35,6 +36,13 @@ export async function parseJsonBody<T>(
     throw new AppError("request.validation_failed", {
       logMessage: `请求校验失败（${[...kinds].join(",")}）`
     });
+  }
+  // body-limit 后仍要异步读取替换后的 Request。两段读取及校验全部完成再核实一次，
+  // 不能把登录失效误译为 JSON 错误，也不取消或重试随后已经开始的业务事务。
+  const admission = webAdmission(c);
+  if (admission) {
+    const check = await admission.verifyWrite();
+    check();
   }
   return result.data;
 }

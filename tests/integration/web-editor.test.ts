@@ -82,7 +82,7 @@ async function throughWorkbench(serve: Serve, run: (observed: string[]) => Promi
     const path = url.pathname + url.search;
     browserBinding(req, (token, binding) => {
       expect([token, binding]).toEqual(["s".repeat(43), owner]);
-      return Promise.resolve();
+      return Promise.resolve({ webSessionCurrent: () => true });
     });
     if (path === WEB_LOGIN) {
       const reply = writerJson({ user_id: webAuthor.user.id });
