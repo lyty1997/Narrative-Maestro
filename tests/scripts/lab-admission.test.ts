@@ -629,7 +629,9 @@ it.each(["prepare", "dispatch", "clean", "late"] as const)(
   20000
 );
 
-it("37 次实计扣账和签名核验覆盖三天排程，丢预扣回执不得二次启动", () => {
+it.each([37, 45])("%i 轮逐次扣账和签名核验，丢预扣回执不重复启动", verifyCampaign, 120000);
+
+function verifyCampaign(length: number) {
   const dir = mkdtempSync(join(tmpdir(), "nm-uat-"));
   onTestFinished(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -639,7 +641,8 @@ it("37 次实计扣账和签名核验覆盖三天排程，丢预扣回执不得�
   let uptimeMs = 0;
   const ledger = new LabLedger(dir, binding.generation, () => ({ bootId, uptimeMs }));
   const monitor = { clock: id(60), elapsedMs: 0, healthy: true, humanActions: 0 };
-  initializeSoakQueue(dir, local, ledger.status(), monitor);
+  const extend = length === 45 ? true : undefined;
+  initializeSoakQueue(dir, local, ledger.status(), monitor, extend);
   initializeDesktopClaims(dir, local);
   const reopen = () =>
     new SoakQueue(
@@ -655,8 +658,9 @@ it("37 次实计扣账和签名核验覆盖三天排程，丢预扣回执不得�
     monitor.elapsedMs = to;
   };
   let starts = 0;
-  for (const [i, row] of timeline().entries()) {
-    const step = soakStep(i);
+  let accepted: unknown;
+  for (const [i, row] of timeline(length).entries()) {
+    const step = soakStep(i, extend);
     uptimeMs = row.startMs;
     const sourceForBuild = { ...source, commit: row.source };
     const n = signLabRecord(
@@ -682,6 +686,25 @@ it("37 次实计扣账和签名核验覆盖三天排程，丢预扣回执不得�
     const queue = reopen();
     const reserve = command("reserve");
     const status = ledger.status();
+    if (i > 0) {
+      expect(() => queue.prepare(reserve, { ...status, failures: 1 })).toThrow();
+      expect(reopen().inspect().pending).toBeNull();
+    }
+    if (i === 37 || i === 41) {
+      const changed = signLabRecord(
+        "native",
+        { ...nativeRecord, source: sourceForBuild, tools: sha(1234) },
+        identity.native.privateKey
+      );
+      const switched = pack({
+        ...create("reserve", { ...input, nativeProof: proofHash(changed) }).proof,
+        native: changed,
+        cross: c
+      });
+      expect(verifyLabOperation(local, switched).commit).toBe(row.source);
+      expect(() => queue.prepare(switched, status)).toThrow();
+      expect(reopen().inspect().pending).toBeNull();
+    }
     expect(() => queue.prepare(reserve, { ...status, checkpoint: sha(888) })).toThrow();
     expect(queue.prepare(reserve, status)).toBe(true);
     expect(reopen().prepare(reserve, status)).toBe(false);
@@ -690,6 +713,7 @@ it("37 次实计扣账和签名核验覆盖三天排程，丢预扣回执不得�
     const first = once(raw);
     expect(first.fresh).toBe(true);
     expect(() => queue.dispatch(raw, first.proof, status)).toThrow();
+    if (i > 0) expect(() => queue.dispatch(raw, first.proof, { ...ledger.status(), failures: 1 })).toThrow();
     expect(queue.dispatch(raw, first.proof, ledger.status())).toBe(true);
     expect(reopen().dispatch(raw, first.proof, ledger.status())).toBe(false);
     const observed = {
@@ -825,22 +849,37 @@ it("37 次实计扣账和签名核验覆盖三天排程，丢预扣回执不得�
     }
     expect(queue.complete(collect, evidence, ledger.status())).toBe(true);
     expect(reopen().complete(collect, evidence, ledger.status())).toBe(false);
+    if (i === 36) {
+      const state = reopen().inspect();
+      accepted = state.acceptance;
+      expect(accepted).toMatchObject({ completed: 37, elapsedMs: 72.25 * hour });
+      expect(state.status).toBe(extend ? "waiting" : "completed");
+      expect(state.next).toEqual(extend ? soakStep(37, true) : null);
+    }
   }
-  expect(soakProgress(reopen().inspect().records).next).toBeNull();
-  expect(starts).toBe(37);
+  expect(soakProgress(reopen().inspect().records, extend).next).toBeNull();
+  expect(starts).toBe(length);
   expect(reopen().inspect()).toMatchObject({
     next: null,
-    completed: 37,
+    completed: length,
+    acceptance: accepted,
     stop: null,
     pending: null,
-    elapsedMs: 72.25 * hour
+    elapsedMs: ((length - 1) * 2 + 0.25) * hour
   });
-  expect(ledger.status()).toMatchObject({ batches: 10, rounds: 37, stopped: null, pendingRun: null });
-}, 120000);
+  expect(ledger.status()).toMatchObject({
+    batches: extend ? 12 : 10,
+    rounds: length,
+    stopped: null,
+    pendingRun: null,
+    exhausted: !!extend
+  });
+  expect(reopen().stop().acceptance).toEqual(accepted);
+}
 
 const hour = 3600000;
-function timeline() {
-  return Array.from({ length: 37 }, (_, i) => {
+function timeline(length = 37) {
+  return Array.from({ length }, (_, i) => {
     const group = i === 0 ? 0 : 1 + Math.floor((i - 1) / 4);
     const nth = i === 0 ? 0 : (i - 1) % 4;
     const candidate = group < 3 ? 1 : group < 6 ? 2 : 3;
@@ -868,6 +907,35 @@ function timeline() {
     };
   });
 }
+it("仅新队列可续跑两批，保留原始 37 轮验收，不能换包或补齐前三个来源", () => {
+  const rows = timeline(45);
+  expect(() => soakProgress(rows)).toThrow();
+  expect(soakProgress(rows.slice(0, 37), true).next).toMatchObject({
+    index: 37,
+    batch: 11,
+    dueMs: 74 * hour
+  });
+  expect(soakProgress(rows, true)).toEqual({ completed: 45, next: null, elapsedMs: 88.25 * hour });
+  expect(() => soakProgress(timeline(46), true)).toThrow();
+  expect(() => soakStep(45, true)).toThrow();
+  for (const changed of [{ source: "4".repeat(40), candidate: sha(4) }, { candidate: sha(4) }]) {
+    expect(() =>
+      soakProgress(
+        rows.map((r, i) => (i >= 41 ? { ...r, ...changed } : r)),
+        true
+      )
+    ).toThrow();
+  }
+  expect(() =>
+    soakProgress(
+      rows.map((r, i) =>
+        i < 37 && r.source === "3".repeat(40) ? { ...r, source: "2".repeat(40), candidate: sha(2) } : r
+      ),
+      true
+    )
+  ).toThrow();
+});
+
 it("三日排程包含 37 轮、10 批和最终候选四次实跑，模拟只验证规则", () => {
   const rows = timeline();
   for (let i = 0; i < 37; i++)

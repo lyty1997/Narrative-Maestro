@@ -16,7 +16,10 @@ import {
 import { reservationFor } from "./lab-reservation.ts";
 
 const hour = 3600000;
-const count = 37;
+export const acceptanceCount = 37;
+export function campaignLimit(continueAfterAcceptance?: true) {
+  return continueAfterAcceptance === true ? acceptanceCount + 8 : acceptanceCount;
+}
 export interface SoakStep {
   readonly index: number;
   readonly batch: number;
@@ -25,9 +28,9 @@ export interface SoakStep {
   readonly round: 1 | 2;
 }
 
-// 首批只有一轮，留出九个完整四轮批次。时刻由控制器的连续经过时间给出。
-export function soakStep(index: number): SoakStep {
-  guard(Number.isSafeInteger(index) && index >= 0 && index < count);
+// 首批一轮，九个完整批次后封存验收。仅明确续跑的队列再加两个批次。
+export function soakStep(index: number, continueAfterAcceptance?: true): SoakStep {
+  guard(Number.isSafeInteger(index) && index >= 0 && index < campaignLimit(continueAfterAcceptance));
   const within = index === 0 ? 0 : (index - 1) % 4;
   return {
     index,
@@ -126,7 +129,11 @@ export function verifiedCleanup(policy: LabPolicy, command: Uint8Array, evidence
 }
 
 // 校验连续前缀供控制端续查。真正执行前还要通过实时准入，不能据此授权或补发操作。
-export function soakProgress(raw: unknown): { next: SoakStep | null; completed: number; elapsedMs: number } {
+export function soakProgress(
+  raw: unknown,
+  continueAfterAcceptance?: true
+): { next: SoakStep | null; completed: number; elapsedMs: number } {
+  const count = campaignLimit(continueAfterAcceptance);
   const rows = z.array(sample).max(count).parse(raw);
   const runs = new Set<string>(),
     proofs = new Set<string>(),
@@ -136,7 +143,7 @@ export function soakProgress(raw: unknown): { next: SoakStep | null; completed: 
   const first = rows[0];
   const builds = new Map<string, string>();
   for (const [i, row] of rows.entries()) {
-    const step = soakStep(i);
+    const step = soakStep(i, continueAfterAcceptance);
     guard(
       first?.campaign === row.campaign && row.generation === first.generation && row.clock === first.clock
     );
@@ -151,7 +158,7 @@ export function soakProgress(raw: unknown): { next: SoakStep | null; completed: 
     guard(row.batchOpenedMs <= row.startMs && row.cleanMs - row.batchOpenedMs < 8 * hour);
     if (last) {
       guard(row.startMs >= last.cleanMs && row.cleanMs - last.cleanMs <= 8 * hour);
-      if (soakStep(i - 1).batch === step.batch) {
+      if (soakStep(i - 1, continueAfterAcceptance).batch === step.batch) {
         guard(
           row.batch === last.batch &&
             row.batchOpenedMs === last.batchOpenedMs &&
@@ -163,11 +170,23 @@ export function soakProgress(raw: unknown): { next: SoakStep | null; completed: 
       }
     }
     batches.add(row.batch);
+    if (i + 1 === acceptanceCount)
+      guard(
+        row.cleanMs - first.startMs >= 72 * hour &&
+          sources.size >= 3 &&
+          builds.size >= 3 &&
+          batches.size === 10
+      );
+    if (i >= acceptanceCount) {
+      const accepted = rows[acceptanceCount - 1];
+      guard(accepted?.source === row.source && accepted.candidate === row.candidate);
+    }
     last = row;
   }
   const elapsedMs = first && last ? last.cleanMs - first.startMs : 0;
-  if (rows.length === count) {
-    guard(elapsedMs >= 72 * hour && sources.size >= 3 && builds.size >= 3 && batches.size === 10);
-  }
-  return { next: rows.length === count ? null : soakStep(rows.length), completed: rows.length, elapsedMs };
+  return {
+    next: rows.length === count ? null : soakStep(rows.length, continueAfterAcceptance),
+    completed: rows.length,
+    elapsedMs
+  };
 }

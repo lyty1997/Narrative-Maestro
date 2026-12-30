@@ -21,7 +21,15 @@ import {
 } from "./lab-admission.ts";
 import { ledgerStatus, type LedgerStatus } from "./lab-ledger.ts";
 import { currentCheck, reservationFor, resultHash, type WriterCheck } from "./lab-reservation.ts";
-import { sample, soakProgress, soakStep, verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
+import {
+  acceptanceCount,
+  campaignLimit,
+  sample,
+  soakProgress,
+  soakStep,
+  verifiedCleanup,
+  type CleanupEvidence
+} from "./lab-soak.ts";
 import { createLabStore, openLabStore } from "./lab-storage.ts";
 
 const id = owner.shape.run;
@@ -45,7 +53,8 @@ const state = z.strictObject({
   lastMs: ms,
   checkpoint: hash,
   pending: intent.nullable(),
-  completed: z.array(sample).max(37),
+  continueAfterAcceptance: z.literal(true).optional(),
+  completed: z.array(sample).max(campaignLimit(true)),
   stop: z.enum(["manual", "health", "clock", "gap", "unknown"]).nullable()
 });
 type State = z.infer<typeof state>;
@@ -63,7 +72,8 @@ export function initializeSoakQueue(
   base: string,
   policy: LabPolicy,
   current: LedgerStatus,
-  monitor: Monitor
+  monitor: Monitor,
+  continueAfterAcceptance?: true
 ) {
   const p = labPolicy.parse(policy);
   current = ledgerStatus.parse(current);
@@ -81,6 +91,7 @@ export function initializeSoakQueue(
     clock: monitor.clock,
     lastMs: monitor.elapsedMs,
     checkpoint: current.checkpoint,
+    continueAfterAcceptance,
     pending: null,
     completed: [],
     stop: null
@@ -110,9 +121,16 @@ function assess(s: State, now: Monitor) {
 }
 
 function snapshot(s: State) {
-  const progress = soakProgress(s.completed);
+  const progress = soakProgress(s.completed, s.continueAfterAcceptance);
+  // 单独按验收前缀核对并给出稳定的证据摘要，续跑和停机均不能重算为更长的验收。
+  const prefix = s.completed.slice(0, acceptanceCount);
+  const acceptance =
+    prefix.length === acceptanceCount
+      ? { ...soakProgress(prefix), sha256: digest(JSON.stringify(prefix)) }
+      : null;
   return {
     ...progress,
+    acceptance,
     status: s.stop ? "stopped" : s.pending ? "pending" : progress.next ? "waiting" : "completed",
     next: s.stop || s.pending ? null : progress.next,
     stop: s.stop,
@@ -145,7 +163,8 @@ export class SoakQueue {
       const p = labPolicy.parse(this.local());
       guard(s.generation === p.generation && s.campaign === p.campaign);
       if (!p.enabled) s.stop ??= "manual";
-      if (!s.stop && s.completed.length < 37) {
+      guard(s.completed.length <= campaignLimit(s.continueAfterAcceptance));
+      if (!s.stop && s.completed.length < campaignLimit(s.continueAfterAcceptance)) {
         try {
           assess(s, this.observe());
         } catch {
@@ -223,20 +242,25 @@ export class SoakQueue {
       const op = verifyLabOperation(p, raw);
       const c = op.claim;
       guard(op.action === "reserve" && c.scenario === "workbench");
-      const next = soakProgress(s.completed).next;
+      const next = soakProgress(s.completed, s.continueAfterAcceptance).next;
       guard(next?.build === c.build && next.round === c.round);
       guard(!s.completed.some((r) => r.run === c.run));
       const first = s.completed[0],
         prev = s.completed.at(-1);
       if (first && s.lastMs < first.startMs + next.dueMs) return false;
-      const opening = !prev || soakStep(next.index - 1).batch !== next.batch;
+      const opening = !prev || soakStep(next.index - 1, s.continueAfterAcceptance).batch !== next.batch;
       const candidate = reservationFor(op).candidate;
+      if (next.index >= acceptanceCount) {
+        const accepted = s.completed[acceptanceCount - 1];
+        guard(accepted?.candidate === candidate && accepted.source === op.commit);
+      }
       if (opening) guard(!s.completed.some((r) => r.batch === c.batch));
       else guard(prev.batch === c.batch && prev.candidate === candidate);
       if (next.batch === 10) guard(new Set([...s.completed.map((r) => r.source), op.commit]).size >= 3);
       guard(
         writer.generation === s.generation &&
           writer.checkpoint === s.checkpoint &&
+          writer.failures === 0 &&
           !writer.stopped &&
           !writer.exhausted
       );
@@ -269,9 +293,15 @@ export class SoakQueue {
       const op = verifyLabOperation(p, raw);
       const proof = verifyLabReceipt(p, "writer", receipt, op);
       guard(op.action === "reserve" && op.requestHash === task.request && proof.result === "accepted");
-      guard(writer.generation === s.generation && !writer.stopped && writer.checkpoint === proof.evidence);
       guard(
-        writer.rounds === s.completed.length + 1 && writer.batches === soakStep(s.completed.length).batch
+        writer.generation === s.generation &&
+          !writer.stopped &&
+          writer.failures === 0 &&
+          writer.checkpoint === proof.evidence
+      );
+      guard(
+        writer.rounds === s.completed.length + 1 &&
+          writer.batches === soakStep(s.completed.length, s.continueAfterAcceptance).batch
       );
       guard(writer.remainingMs > 0 && writer.pendingRun === task.run && writer.activeBatch === task.batch);
       task.started = s.lastMs;
@@ -292,9 +322,10 @@ export class SoakQueue {
       }
       const op = verifyLabOperation(p, raw);
       const { status, request } = currentCheck(p, op, nonce, writer);
-      guard(op.requestHash === task.request && status.checkpoint === s.checkpoint);
+      guard(op.requestHash === task.request && status.failures === 0 && status.checkpoint === s.checkpoint);
       guard(
-        status.rounds === s.completed.length + 1 && status.batches === soakStep(s.completed.length).batch
+        status.rounds === s.completed.length + 1 &&
+          status.batches === soakStep(s.completed.length, s.continueAfterAcceptance).batch
       );
       const remainingMs = Math.min(
         windowMs - (s.lastMs - task.batchOpenedMs),
@@ -336,7 +367,11 @@ export class SoakQueue {
       );
       const keep = index % 4 !== 0;
       guard(writer.generation === s.generation && !writer.stopped && writer.pendingRun === null);
-      guard(writer.failures === 0 && writer.rounds === index + 1 && writer.batches === soakStep(index).batch);
+      guard(
+        writer.failures === 0 &&
+          writer.rounds === index + 1 &&
+          writer.batches === soakStep(index, s.continueAfterAcceptance).batch
+      );
       guard(writer.activeBatch === (keep ? task.batch : null) && writer.checkpoint !== s.checkpoint);
       s.completed.push(
         sample.parse({
@@ -349,7 +384,7 @@ export class SoakQueue {
           humanActions: 0
         })
       );
-      soakProgress(s.completed);
+      soakProgress(s.completed, s.continueAfterAcceptance);
       s.checkpoint = writer.checkpoint;
       s.pending = null;
       return true;
