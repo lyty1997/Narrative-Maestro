@@ -5,6 +5,39 @@
  */
 
 let worker: SharedWorker | undefined;
+export class WorkbenchDisconnectedError extends Error {
+  constructor() {
+    super(
+      "工作台连接已中断，无法确认最后的修改是否已保存。请从托盘重新打开工作台，核对登录、版本和操作结果。若正在退出，请核实作品授权是否已收回。"
+    );
+  }
+}
+const listeners = new Set<() => void>();
+let disconnected = false;
+function disconnect() {
+  if (disconnected) return;
+  disconnected = true;
+  for (const listener of listeners) listener();
+}
+export function onWorkbenchDisconnect(listener: () => void) {
+  if (!isWorkbench()) return () => undefined;
+  listeners.add(listener);
+  if (disconnected) listener();
+  return () => {
+    listeners.delete(listener);
+  };
+}
+function sharedWorker() {
+  if (disconnected) throw new WorkbenchDisconnectedError();
+  if (!worker) {
+    worker = new SharedWorker("/maestro-worker.js", { name: "maestro", type: "module" });
+    worker.addEventListener("error", disconnect);
+    worker.port.onmessage = (event: MessageEvent<unknown>) => {
+      if (event.data === "disconnected") disconnect();
+    };
+  }
+  return worker;
+}
 export function isWorkbench() {
   return (
     typeof window !== "undefined" && /^http:\/\/nm-[a-f0-9]{32}\.localhost:\d+$/u.test(window.location.origin)
@@ -18,9 +51,10 @@ export async function workbenchFetch(
   if (!isWorkbench()) return globalThis.fetch(path, init);
   if (typeof SharedWorker === "undefined" || !window.isSecureContext)
     throw new TypeError("当前浏览器不支持工作台");
-  const current = (worker ??= new SharedWorker("/maestro-worker.js", { name: "maestro", type: "module" }));
+  const current = sharedWorker();
   const { port1, port2 } = new MessageChannel();
-  const signal = AbortSignal.any([AbortSignal.timeout(30000), ...(init.signal ? [init.signal] : [])]);
+  const deadline = AbortSignal.timeout(30000);
+  const signal = AbortSignal.any([deadline, ...(init.signal ? [init.signal] : [])]);
   return new Promise<Response>((resolve, reject) => {
     const clean = () => {
       signal.removeEventListener("abort", fail);
@@ -28,7 +62,7 @@ export async function workbenchFetch(
       port1.close();
     };
     function fail() {
-      port1.postMessage("cancel");
+      port1.postMessage(deadline.aborted && !init.signal?.aborted ? "timeout" : "cancel");
       clean();
       reject(new TypeError("工作台请求未完成"));
     }

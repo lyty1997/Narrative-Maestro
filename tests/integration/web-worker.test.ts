@@ -4,7 +4,7 @@
  * 文件摘要：用两个独立页面端口验证登录轮换、授权前的防伪刷新、注销和受限请求。
  */
 
-import { workbenchWorker } from "../helpers/workbench-worker.ts";
+import { workbenchWorker, webAuthor } from "../helpers/workbench-worker.ts";
 import { expect, it } from "vitest";
 import { createUuidV7, WEB_CSRF, WEB_LOGIN, WEB_LOGOUT, WEB_ME, WEB_REF } from "@narrative-maestro/shared";
 
@@ -12,15 +12,19 @@ it("退出结果未知只允许原轮次继续，换页、重建 Worker 和再�
   const epoch = createUuidV7();
   let attempts = 0,
     logins = 0,
-    rotate = false,
     anonymous = 0;
   const exits: string[] = [];
   const fetch = (path: string, init: RequestInit) => {
     const ref = new Headers(init.headers).get(WEB_REF);
     const answer = (data: object, next?: string, status = 200) =>
-      Promise.resolve(Response.json({ data }, { status, headers: next ? { [WEB_REF]: next } : {} }));
+      Promise.resolve(
+        Response.json(
+          { data, meta: { request_id: createUuidV7(), trace_id: createUuidV7() } },
+          { status, headers: next ? { [WEB_REF]: next } : {} }
+        )
+      );
     if (path === WEB_CSRF)
-      return answer({ csrf_token: "proof" }, ref && !rotate ? undefined : "anonymous" + String(++anonymous));
+      return answer({ csrf_token: "proof" }, ref ? undefined : "anonymous" + String(++anonymous));
     if (path === WEB_LOGIN) {
       if (ref !== "anonymous" + String(anonymous) || anonymous <= attempts) throw Error();
       if (++attempts === 1) return answer({}, undefined, 429);
@@ -30,7 +34,7 @@ it("退出结果未知只允许原轮次继续，换页、重建 Worker 和再�
       exits.push(ref ?? "");
       return answer({ ok: exits.length !== 1 });
     }
-    if (path === WEB_ME) return answer({}, undefined, ref === "active2" ? 200 : 401);
+    if (path === WEB_ME) return answer(webAuthor, undefined, ref === "active2" ? 200 : 401);
     throw Error();
   };
   const open = workbenchWorker(fetch);
@@ -53,16 +57,13 @@ it("退出结果未知只允许原轮次继续，换页、重建 Worker 和再�
     expect(await call(a, WEB_LOGIN)).toMatchObject({ status: 429 });
     expect(await call(a, WEB_LOGIN)).toMatchObject({ status: 200 });
     expect(await call(b, WEB_LOGOUT)).toBeNull();
-    rotate = true;
-    // 同一登录取防伪证明却收到新的匿名引用，不能降级注销。
+    // 原轮次收到业务结果未明，连接仍有效。失联与引用轮换单独验证。
     expect(await call(a, WEB_LOGOUT, epoch)).toBeNull();
-    rotate = false;
-    expect(exits).toHaveLength(0);
+    expect(exits).toEqual(["active1"]);
     expect(await call(b, WEB_LOGIN)).toBeNull();
     expect(await call(a, WEB_ME)).toBeNull();
     expect(await call(b, WEB_LOGOUT, createUuidV7())).toBeNull();
     expect(await call(lost, WEB_LOGOUT, epoch)).toBeNull();
-    expect(await call(b, WEB_LOGOUT, epoch)).toBeNull();
     expect(await call(b, WEB_LOGOUT, epoch)).toMatchObject({ status: 200 });
     expect(await call(a, WEB_LOGOUT, epoch)).toMatchObject({ status: 200 });
     expect(await call(b, WEB_LOGIN)).toMatchObject({ status: 200 });
@@ -106,8 +107,19 @@ it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后�
     if (path === WEB_LOGIN) headers.set(WEB_REF, "author");
     if (malformed && path === WEB_CSRF) return Promise.resolve(Response.json({ data: {} }));
     const data =
-      path === WEB_CSRF ? { csrf_token: ref ? "rotated" : "first" } : path === WEB_LOGOUT ? { ok: true } : {};
-    return Promise.resolve(Response.json({ data }, { headers, status: path === WEB_ME && !ref ? 401 : 200 }));
+      path === WEB_CSRF
+        ? { csrf_token: ref ? "rotated" : "first" }
+        : path === WEB_LOGOUT
+          ? { ok: true }
+          : path === WEB_ME && ref
+            ? webAuthor
+            : {};
+    return Promise.resolve(
+      Response.json(
+        { data, meta: { request_id: createUuidV7(), trace_id: createUuidV7() } },
+        { headers, status: path === WEB_ME && !ref ? 401 : 200 }
+      )
+    );
   };
   const open = workbenchWorker(fetch);
   const pages = [open(), open()];

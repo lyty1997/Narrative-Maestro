@@ -8,8 +8,8 @@
  */
 import { screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { WEB_CSRF, WEB_WORKER } from "@narrative-maestro/shared";
-import { authorRoute } from "../../apps/api/src/cli/web-adapter.ts";
+import { WEB_CSRF, WEB_WORKER, WEB_LOGIN, WEB_ME } from "@narrative-maestro/shared";
+import { authorRoute, browserBinding } from "../../apps/api/src/cli/web-adapter.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { workbenchFetch } from "../../apps/web/src/api/workbench.ts";
 import { readLatest } from "../../apps/web/src/features/editor/proposal-api.ts";
@@ -68,13 +68,25 @@ class TestWorker extends EventTarget {
 type Serve = Parameters<typeof mountChapterWorkspace>[0];
 async function throughWorkbench(serve: Serve, run: (observed: string[]) => Promise<void>) {
   const observed: string[] = [];
+  const webAuthor = editorAuth.state.session;
   const { session } = loadAppConfig({ NODE_ENV: "test" });
   const api = async (req: Request) => {
     const url = new URL(req.url);
     const path = url.pathname + url.search;
+    browserBinding(req, (token, binding) => {
+      expect([token, binding]).toEqual(["s".repeat(43), owner]);
+      return Promise.resolve();
+    });
+    if (path === WEB_LOGIN) {
+      const reply = writerJson({ user_id: webAuthor.user.id });
+      reply.headers.append("set-cookie", session.cookieName + "=" + "s".repeat(43));
+      reply.headers.append("set-cookie", session.csrfCookieName + "=" + "x".repeat(43));
+      return reply;
+    }
+    if (path === WEB_ME) return writerJson(webAuthor);
     observed.push(req.method + " " + path);
     if (path === WEB_CSRF) {
-      const csrf = "x".repeat(43);
+      const csrf = (req.headers.has("cookie") ? "x" : "a").repeat(43);
       const result = writerJson({ csrf_token: csrf });
       result.headers.set("set-cookie", session.csrfCookieName + "=" + csrf);
       return result;
@@ -96,6 +108,8 @@ async function throughWorkbench(serve: Serve, run: (observed: string[]) => Promi
       vi.stubGlobal("SharedWorker", TestWorker);
       vi.stubGlobal("isSecureContext", true);
       try {
+        expect((await workbenchFetch(WEB_LOGIN, { method: "POST", body: "{}" })).status).toBe(200);
+        expect((await workbenchFetch(WEB_ME, {})).status).toBe(200);
         await run(observed);
       } finally {
         active = undefined;

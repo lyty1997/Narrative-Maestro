@@ -4,7 +4,7 @@
  * 文件摘要：统一协调跨 Tab 认证 epoch、持久 marker、请求 lease 与 cookie transition 所有权。
  */
 
-import { UuidSchema, type UUIDv7 } from "@narrative-maestro/shared";
+import type { UUIDv7 } from "@narrative-maestro/shared";
 import { z } from "zod";
 
 export const AUTH_EPOCH_STORAGE_KEY = "nm.auth_epoch";
@@ -14,7 +14,7 @@ export const AUTH_EPOCH_COOKIE_LOCK_NAME = "nm.auth_epoch.cookie.v1";
 const SETTLED_MARKER_SCHEMA = z
   .object({
     version: z.literal(1),
-    epoch_id: UuidSchema,
+    epoch_id: z.uuidv7(),
     phase: z.literal("settled")
   })
   .strict();
@@ -22,7 +22,7 @@ const SETTLED_MARKER_SCHEMA = z
 const TRANSITIONING_MARKER_SCHEMA = z
   .object({
     version: z.literal(1),
-    epoch_id: UuidSchema,
+    epoch_id: z.uuidv7(),
     phase: z.literal("transitioning"),
     kind: z.enum(["login", "logout"])
   })
@@ -30,7 +30,7 @@ const TRANSITIONING_MARKER_SCHEMA = z
 
 const LOGOUT_MARKER_SCHEMA = z.strictObject({
   version: z.literal(2),
-  epoch_id: UuidSchema,
+  epoch_id: z.uuidv7(),
   phase: z.literal("transitioning"),
   kind: z.literal("logout"),
   reason: z.enum(["logout", "session_expired"])

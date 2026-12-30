@@ -68,6 +68,29 @@ const integration = {
     "SSH Web only permits author operations with their exact verbs, ids and query forms",
     "SSH Web multiplexes streams, blocks header injection and revokes a live session"
   ),
+  "integration/web-worker-delivery": suite(
+    23,
+    "静态 Worker 与作者契约逐字段一致且拒绝同轮换人换空间",
+    ...["断网", "502", "超时", "失去原绑定", "刷新引用"].map(
+      (mode) => "退出遇到真实失联不向旧地址续发 " + mode
+    ),
+    ...["读流失败", "网关失联", "请求超时", "显式取消", "分享码失效", "生成争锁"].map(
+      (mode) => "两页与长流的交付边界 " + mode
+    ),
+    ...[
+      "请求",
+      "响应体",
+      "网关",
+      "JSON损坏",
+      "缺少身份",
+      "缺少元数据",
+      "错误元数据",
+      "额外外壳字段",
+      "分页非法",
+      "已失效",
+      "登录有效"
+    ].map((mode) => "登录核验后检查排队及后续保存 " + mode)
+  ),
   "integration/web-worker": suite(
     2,
     "同源页面复用 Worker 登录，窗口不接收会话引用，注销后不沿用旧引用",
@@ -136,18 +159,21 @@ const unit = {
     "#241 Writer 流的唯一接收者 同号回放收到 done 后允许延迟的 HTTP 正常结束，不抢先取消读者",
     "#241 Writer 流的唯一接收者 收到 done 后即使底层连接不主动结束也释放 reader"
   ),
+  "web/auth-epoch": suite(13, "Auth epoch coordinator 拒绝与工作台不一致的轮次及畸形退出原因"),
   "web/auth-feature-api": suite(
     4,
     "Auth feature typed API 过期核对凭证也不能直接发送注销",
     "Auth feature typed API 工作台由原退出轮次跨消息端口续办，后续对账失败不再发送注销"
   ),
   "web/auth-components": suite(
-    12,
+    13,
+    "Auth components 失联页提示未确认的保存并引导从托盘重开，不显示重试",
     "Auth components 换页恢复 session_expired 只显示对应的确认动作",
     "Auth components 换页恢复 legacy 只显示对应的确认动作"
   ),
   "web/auth-session-controller": suite(
-    24,
+    25,
+    "Auth session controller 工作台失联先保全草稿再清空内存，禁止登录与注销",
     "Auth session controller 被动过期首次核验断线，换页后只核对登录 有效",
     "Auth session controller 被动过期首次核验断线，换页后只核对登录 失效",
     "Auth session controller 主动退出换页只续办原轮次",
@@ -368,7 +394,9 @@ const db = {
   "db-integration/author-setup": suite(1, "仅指定原站本人可签发，双击只交付一次，补发失效且已设密不可覆盖"),
   "db-integration/web-author": suite(1, "工作台登录只消费本设备归属的一次性设置码，换号并可重新登录"),
   "db-integration/web-workbench": suite(
-    5,
+    7,
+    "工作台跨页退出与原登录八小时委托的 MCP 取材 通道完好未受理",
+    "工作台跨页退出与原登录八小时委托的 MCP 取材 通道完好已执行",
     "工作台跨页退出与原登录八小时委托的 MCP 取材 未送达",
     "工作台跨页退出与原登录八小时委托的 MCP 取材 回执丢失",
     "工作台跨页退出与原登录八小时委托的 MCP 取材 自然过期",

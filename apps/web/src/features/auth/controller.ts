@@ -4,7 +4,7 @@
  * 文件摘要：编排 Auth epoch capability、auth/me 对账、session 资源清理与外部 Tab reload。
  */
 
-import { isWorkbench } from "../../api/workbench.ts";
+import { isWorkbench, onWorkbenchDisconnect, WorkbenchDisconnectedError } from "../../api/workbench.ts";
 import {
   AuthMeResponseSchema,
   createUuidV7,
@@ -162,6 +162,7 @@ export function createAuthSessionController(
   let stopped = false;
   let unsubscribeInvalidated: (() => void) | undefined;
   let unsubscribeSessionExpired: (() => void) | undefined;
+  let unsubscribeDisconnect: (() => void) | undefined;
   const lifetime = new AbortController();
   const listeners = new Set<() => void>();
   const managedOperations = new Set<Promise<unknown>>();
@@ -174,7 +175,7 @@ export function createAuthSessionController(
   };
 
   const transition = (event: AuthSessionEvent): void => {
-    if (stopped) return;
+    if (stopped || (state.kind === "fatal" && state.error instanceof WorkbenchDisconnectedError)) return;
     const next = reduceAuthSessionState(state, event);
     if (next === state) return;
     state = next;
@@ -503,6 +504,15 @@ export function createAuthSessionController(
   };
 
   const boot = async (): Promise<void> => {
+    unsubscribeDisconnect = onWorkbenchDisconnect(() => {
+      if (stopped || lifetime.signal.aborted) return;
+      // 遮罩卸载编辑器前同步截取可恢复内容，随后清空业务内存。不改认证标记，不发注销。
+      void ensureIsolation(createTraceId());
+      const error = new WorkbenchDisconnectedError();
+      lifetime.abort(error);
+      failClosed(error);
+    });
+    if (state.kind === "fatal") return;
     unsubscribeInvalidated = coordinator.subscribeInvalidated(handleInvalidation);
     try {
       await coordinator.start();
@@ -641,6 +651,7 @@ export function createAuthSessionController(
     stop(): void {
       if (stopped) return;
       stopped = true;
+      unsubscribeDisconnect?.();
       unsubscribeSessionExpired?.();
       unsubscribeInvalidated?.();
       lifetime.abort(new AuthEpochChangedError("AuthSessionController 已停止"));

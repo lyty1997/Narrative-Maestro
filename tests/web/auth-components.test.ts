@@ -343,6 +343,17 @@ describe("Auth components", () => {
     );
   });
 
+  it("失联页提示未确认的保存并引导从托盘重开，不显示重试", async () => {
+    const { WorkbenchDisconnectedError } = await import("../../apps/web/src/api/workbench.ts");
+    const state = reduceAuthSessionState(authenticatedState(), {
+      type: "fatal",
+      error: new WorkbenchDisconnectedError()
+    });
+    renderWithAuth(fakeController(state), createElement(AuthStateScreen, { state }));
+    expect(screen.getByRole("alert").textContent).toMatch(/无法确认.*保存.*从托盘/u);
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
   it("login_unknown/logout_pending 只暴露对应恢复动作", async () => {
     const loginController = fakeController(loginUnknownState());
     const first = renderWithAuth(

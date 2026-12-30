@@ -18,7 +18,7 @@ import { useAuthSession } from "./provider.tsx";
 import { createLoginRedirect, resolveAuthNextPath } from "./redirect.ts";
 import type { AuthSessionState } from "./state.ts";
 import styles from "./auth.module.css";
-import { isWorkbench } from "../../api/workbench.ts";
+import { isWorkbench, WorkbenchDisconnectedError } from "../../api/workbench.ts";
 import { AuthorLogin } from "./author-login.tsx";
 
 function currentBrowserPath(pathname: string): string {
@@ -142,6 +142,13 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
       );
     }
     case "fatal":
+      if (state.error instanceof WorkbenchDisconnectedError)
+        return (
+          <main className={styles["page"]} role="alert">
+            <h1>已停止发送修改</h1>
+            <p>{state.error.message}</p>
+          </main>
+        );
       return (
         <main className={styles["page"]}>
           <AppState

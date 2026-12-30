@@ -6,7 +6,18 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { runInNewContext } from "node:vm";
-import { workbenchApi as allowed, writerStream } from "@narrative-maestro/shared";
+import {
+  workbenchApi as allowed,
+  writerStream,
+  createUuidV7,
+  type AuthMeResponse
+} from "@narrative-maestro/shared";
+
+export const webAuthor: AuthMeResponse = {
+  user: { id: createUuidV7(), name: null, email: "test@example.test", image: null, timezone: "UTC" },
+  tenant: { id: createUuidV7(), name: "虚构", role: "owner", plan: "free" },
+  features: { graph_builder: false, stylist: false, import_analysis: false }
+};
 
 export function workbenchWorker(fetch: (path: string, init: RequestInit) => Promise<Response>) {
   const self: { onconnect?: (e: { ports: MessagePort[] }) => void } = {};
@@ -17,6 +28,7 @@ export function workbenchWorker(fetch: (path: string, init: RequestInit) => Prom
   runInNewContext(source.replace(/^import .*workbench-policy\.mjs";$/mu, ""), {
     self,
     Headers,
+    ReadableStream,
     AbortController,
     AbortSignal,
     fetch,

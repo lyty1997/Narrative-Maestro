@@ -126,7 +126,9 @@ async function mcpContext(project: string, read: () => Promise<{ status: number;
   }
 }
 
-it.skipIf(typeof crypto.argon2 !== "function").each(["未送达", "回执丢失", "自然过期"] as const)(
+it
+  .skipIf(typeof crypto.argon2 !== "function")
+  .each(["未送达", "回执丢失", "自然过期", "通道完好未受理", "通道完好已执行"] as const)(
   "工作台跨页退出与原登录八小时委托的 MCP 取材 %s",
   async (fault) => {
     const f = await openCliFixture();
@@ -151,10 +153,11 @@ it.skipIf(typeof crypto.argon2 !== "function").each(["未送达", "回执丢失"
             const ref = new Headers(init.headers).get(WEB_REF);
             if (++retries === 1) {
               original = ref;
-              if (fault === "回执丢失") {
+              if (fault === "回执丢失" || fault === "通道完好已执行") {
                 const received = await send(path, init);
                 await received.arrayBuffer();
               }
+              if (fault.startsWith("通道完好")) return Response.json({ data: { ok: false } });
               throw Error("模拟丢失");
             }
             same = !!original && ref === original;
@@ -212,20 +215,33 @@ it.skipIf(typeof crypto.argon2 !== "function").each(["未送达", "回执丢失"
               await expect(one(WEB_LOGOUT, "POST", undefined, undefined, epoch)).rejects.toThrow(
                 "未收到响应"
               );
-              expect(await originalRead()).toBe(fault === "未送达" ? 200 : 401);
+              const before = fault === "未送达" || fault === "通道完好未受理" ? 200 : 401;
+              expect(await originalRead()).toBe(before);
               first.port1.close();
               first.port2.close();
-              expect((await resume(WEB_LOGOUT, "POST", undefined, undefined, epoch)).status).toBe(200);
-              expect((await resume(WEB_ME)).status).toBe(401);
-              expect(await originalRead()).toBe(401);
-              expect([retries, same]).toEqual([2, true]);
+              if (fault.startsWith("通道完好")) {
+                expect((await resume(WEB_LOGOUT, "POST", undefined, undefined, epoch)).status).toBe(200);
+                expect((await resume(WEB_ME)).status).toBe(401);
+                expect(await originalRead()).toBe(401);
+                expect([retries, same]).toEqual([2, true]);
+              } else {
+                await expect(resume(WEB_LOGOUT, "POST", undefined, undefined, epoch)).rejects.toThrow(
+                  "未收到响应"
+                );
+                await expect(resume(WEB_ME)).rejects.toThrow("未收到响应");
+                expect(await originalRead()).toBe(before);
+                expect(retries).toBe(1);
+              }
             }
             expect((await other(WEB_ME)).status).toBe(200);
             expect(await independentRead()).toBe(200);
             const [row] =
               await f.admin`SELECT count(*)::int AS total, count(revoked_at)::int AS revoked FROM cli_grants
             WHERE project_id IN (${a.project},${otherProject}) AND period_kind='creation'`;
-            expect(row).toMatchObject({ total: 2, revoked: fault === "自然过期" ? 0 : 1 });
+            expect(row).toMatchObject({
+              total: 2,
+              revoked: fault === "自然过期" || fault === "未送达" ? 0 : 1
+            });
           } finally {
             for (const page of [first, second, independent]) {
               page.port1.close();
@@ -351,7 +367,10 @@ it.skipIf(typeof crypto.argon2 !== "function")(
             });
             expect(await call(root + "/draft", "PATCH", input)).toMatchObject({ status: 409 });
             expect((await call(WEB_LOGOUT, "POST", {})).status).toBe(200);
-            expect((await call(root + "/workbench?include_draft_eligibility=true")).status).toBe(401);
+            // 退出后工作台在发送前拒绝旧业务，不能匿名试发到原地址。
+            await expect(call(root + "/workbench?include_draft_eligibility=true")).rejects.toThrow(
+              "未收到响应"
+            );
             expect((await direct(root + "/draft")).status).toBe(200);
             expect(
               (

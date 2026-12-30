@@ -19,6 +19,7 @@ import {
 import { publishAuthSessionExpired } from "../../apps/web/src/api/auth-session-events.ts";
 import { ApiError, type RequestContext } from "../../apps/web/src/api/client.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
+import { workbenchFetch, WorkbenchDisconnectedError } from "../../apps/web/src/api/workbench.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import {
   createSessionQueryClientOwner,
@@ -498,6 +499,59 @@ describe("Auth session controller", () => {
     expect(page.gateway.logout).not.toHaveBeenCalled();
     expect(writer.readMarker()).toEqual(changed);
     expect(page.controller.getSnapshot().kind).not.toBe("authenticated");
+  });
+
+  it("工作台失联先保全草稿再清空内存，禁止登录与注销", async () => {
+    const channel = new MessageChannel();
+    vi.stubGlobal("window", {
+      location: { origin: "http://nm-" + "b".repeat(32) + ".localhost:12345" },
+      isSecureContext: true
+    });
+    vi.stubGlobal(
+      "SharedWorker",
+      class extends EventTarget {
+        readonly port = channel.port1;
+      }
+    );
+    const h = await createHarness(new FakeOrigin(), "lost", true);
+    const events: string[] = [];
+    h.controller.registerCheckpointConsumer({
+      checkpointForAuthTransition() {
+        events.push("snapshot");
+        throw Error("quota");
+      }
+    });
+    h.controller.registerMemoryConsumer({
+      clearForAuthTransition() {
+        events.push("clear");
+      }
+    });
+    channel.port2.onmessage = (e) => {
+      e.ports[0]?.postMessage(null);
+      channel.port2.postMessage("disconnected");
+    };
+    try {
+      await expect(workbenchFetch("/api/v1/auth/me", {})).rejects.toThrow();
+      await vi.waitFor(() => {
+        expect(h.owner.getSnapshot().generation).toBe(1);
+      });
+      expect(events).toEqual(["snapshot", "clear"]);
+      const lost = h.controller.getSnapshot();
+      expect(lost.kind).toBe("fatal");
+      expect(lost.kind === "fatal" && lost.error).toBeInstanceOf(WorkbenchDisconnectedError);
+      await h.controller.handleSessionExpired(apiError("auth.session_expired"));
+      await h.controller.login(CREDENTIALS);
+      await h.controller.logout();
+      await expect(workbenchFetch("/api/auth/login", { method: "POST" })).rejects.toThrow(
+        WorkbenchDisconnectedError
+      );
+      expect(h.gateway.logout).not.toHaveBeenCalled();
+      expect(h.gateway.login).not.toHaveBeenCalled();
+      expect(h.reload).not.toHaveBeenCalled();
+    } finally {
+      channel.port1.close();
+      channel.port2.close();
+    }
   });
 
   it("业务 session_expired 进入 logout 类隔离，只以 auth/me 401 证明 anonymous", async () => {

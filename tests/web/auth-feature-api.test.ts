@@ -78,7 +78,7 @@ describe("Auth feature typed API", () => {
       const ref = new Headers(init.headers).get(WEB_REF);
       if (path === WEB_LOGOUT) {
         if (ref !== "author" || init.body !== undefined) throw Error();
-        if (++attempts === 1) return Promise.reject(Error("offline"));
+        if (++attempts === 1) return Promise.resolve(new Response(null, { status: 503 }));
         return Promise.resolve(success({ ok: true }));
       }
       const response =

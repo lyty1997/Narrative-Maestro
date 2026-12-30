@@ -329,6 +329,24 @@ describe("Auth epoch coordinator", () => {
     expect(() => b.coordinator.captureLease()).toThrow(AuthEpochUnavailableError);
   });
 
+  it("拒绝与工作台不一致的轮次及畸形退出原因", async () => {
+    const v7 = "00000000-0000-7000-8000-000000000001",
+      v4 = v7.replace("-7000-", "-4000-");
+    const logout = { version: 2, phase: "transitioning", epoch_id: v7, kind: "logout", reason: "logout" };
+    for (const marker of [
+      { ...logout, epoch_id: v4 },
+      { ...logout, reason: "auto" },
+      { ...logout, version: 1 },
+      { ...logout, kind: "login" },
+      { ...logout, version: 3 },
+      { version: 1, phase: "settled", epoch_id: v4 }
+    ]) {
+      const origin = new FakeOrigin();
+      origin.replaceMarker(JSON.stringify(marker));
+      await expect(openCoordinator(origin, "reader")).rejects.toThrow(AuthEpochUnavailableError);
+    }
+  });
+
   it("marker fail-closed 后仍允许 abort listener 登记 cleanup，dispose 等 cleanup settle", async () => {
     const origin = new FakeOrigin();
     const a = await openCoordinator(origin, "a");

@@ -20,12 +20,109 @@ let ref = "",
 let leaving;
 /** @type {{ epoch:string, response:WorkbenchReply } | undefined} */
 let confirmed;
+let disconnected = false;
+// 只留端口的弱引用。工作台失联时也要通知没有在发请求的旧页面。
+/** @type {Set<WeakRef<MessagePort>>} */
+const pages = new Set();
+const release = new FinalizationRegistry(
+  /** @param {WeakRef<MessagePort>} page */ (page) => pages.delete(page)
+);
+function disconnect() {
+  if (disconnected) return;
+  disconnected = true;
+  clear();
+  leaving = undefined;
+  confirmed = undefined;
+  for (const page of pages) page.deref()?.postMessage("disconnected");
+  pages.clear();
+}
+
+// 静态 Worker 无法导入应用内的 Zod。与 AuthMeResponseSchema 做逐字段差分，
+// 在下一项作业出队前完成核验，不能依赖另一页事后解析响应。
+/** @param {unknown} value */
+function record(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw Error();
+  return /** @type {Record<string,unknown>} */ (value);
+}
+const guid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/iu;
+/** @param {string} text */
+function identity(text) {
+  const envelope = record(JSON.parse(text));
+  const meta = record(envelope["meta"]);
+  if (
+    Object.keys(envelope).some((key) => !["data", "meta", "page"].includes(key)) ||
+    Object.keys(meta).length !== 2 ||
+    !["request_id", "trace_id"].every((key) => typeof meta[key] === "string" && guid.test(meta[key]))
+  )
+    throw Error();
+  if ("page" in envelope) {
+    const page = record(envelope["page"]);
+    if (
+      Object.keys(page).length !== 4 ||
+      !["cursor", "next_cursor"].every((key) => page[key] === null || typeof page[key] === "string") ||
+      typeof page["has_more"] !== "boolean" ||
+      typeof page["limit"] !== "number" ||
+      !Number.isSafeInteger(page["limit"]) ||
+      page["limit"] <= 0
+    )
+      throw Error();
+  }
+  const data = record(envelope["data"]);
+  const user = record(data["user"]),
+    tenant = record(data["tenant"]),
+    flags = record(data["features"]);
+  if (
+    typeof user["id"] !== "string" ||
+    !guid.test(user["id"]) ||
+    (user["name"] !== null && typeof user["name"] !== "string") ||
+    (user["image"] !== null && typeof user["image"] !== "string") ||
+    typeof user["email"] !== "string" ||
+    typeof user["timezone"] !== "string" ||
+    typeof tenant["id"] !== "string" ||
+    !guid.test(tenant["id"]) ||
+    typeof tenant["name"] !== "string" ||
+    tenant["role"] !== "owner" ||
+    tenant["plan"] !== "free" ||
+    ["graph_builder", "stylist", "import_analysis"].some((key) => typeof flags[key] !== "boolean")
+  )
+    throw Error();
+  return user["id"] + "/" + tenant["id"];
+}
+let owner = "";
+
+/** @param {ReadableStream<Uint8Array>} body @param {AbortSignal} life */
+function observe(body, life) {
+  const reader = body.getReader();
+  const stop = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  life.addEventListener("abort", stop, { once: true });
+  void reader.closed
+    .catch(() => {
+      if (!life.aborted) disconnect();
+    })
+    .finally(() => {
+      life.removeEventListener("abort", stop);
+    });
+  return new ReadableStream({
+    async pull(controller) {
+      const chunk = await reader.read();
+      life.throwIfAborted();
+      if (chunk.done) controller.close();
+      else controller.enqueue(chunk.value);
+    },
+    cancel() {
+      return reader.cancel();
+    }
+  });
+}
 function retireStreams() {
   session.abort();
   session = new AbortController();
 }
 function clear() {
   retireStreams();
+  owner = "";
   ref = "";
   csrf = "";
   signedIn = false;
@@ -50,43 +147,68 @@ async function perform({ path, method, headers, body }, signal) {
   if (ref) h.set(header, ref);
   if (method !== "GET") h.set("X-CSRF-Token", csrf);
   if (body !== undefined) h.set("Content-Type", "application/json");
-  const result = await fetch(path, {
-    method,
-    headers: h,
-    ...(body === undefined ? {} : { body }),
-    mode: "same-origin",
-    credentials: "omit",
-    redirect: "error",
-    cache: "no-store",
-    signal: AbortSignal.any([signal, session.signal])
-  });
-  const stream = writerStream(path) && result.ok;
-  if (stream && (!result.body || result.headers.get("content-type")?.split(";")[0] !== "text/event-stream")) {
-    await result.body?.cancel();
-    throw Error();
-  }
-  const text = stream && result.body ? result.body : await result.text();
-  // 业务的 401 还可能是作品分享码失效。只有 /me 能对账原登录，登录失败则匿名引用已被消费。
-  if ((path === me && result.status === 401) || (path === login && !signedIn && !result.ok)) clear();
-  if (result.ok && (path === csrfPath || path === login)) {
-    const rotated = result.headers.get(header);
-    // 已登录的防伪刷新只可能复用原引用，不能把新匿名上下文当作原登录继续提交。
-    if (signedIn && rotated) throw Error();
-    if (rotated) ref = rotated;
-    if (!ref || (path === login && !rotated)) throw Error();
-    csrf = "";
-    if (path === csrfPath) {
-      /** @type {unknown} */
-      const envelope = typeof text === "string" ? JSON.parse(text) : null;
-      if (!envelope || typeof envelope !== "object" || !("data" in envelope)) throw Error();
-      const data = envelope.data;
-      if (!data || typeof data !== "object" || !("csrf_token" in data) || typeof data.csrf_token !== "string")
-        throw Error();
-      csrf = data.csrf_token;
-    } else {
-      retireStreams();
-      signedIn = true;
+  const life = session.signal;
+  let result;
+  /** @type {WorkbenchReply["text"]} */
+  let text;
+  try {
+    result = await fetch(path, {
+      method,
+      headers: h,
+      ...(body === undefined ? {} : { body }),
+      mode: "same-origin",
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.any([signal, life])
+    });
+    const stream = writerStream(path) && result.ok;
+    if (
+      result.status === 502 ||
+      (stream && (!result.body || result.headers.get("content-type")?.split(";")[0] !== "text/event-stream"))
+    ) {
+      void result.body?.cancel().catch(() => undefined);
+      throw Error();
     }
+    text = stream && result.body ? observe(result.body, life) : await result.text();
+    life.throwIfAborted();
+    signal.throwIfAborted();
+    if (path === me && result.status !== 401) {
+      if (
+        result.status !== 200 ||
+        !signedIn ||
+        !ref ||
+        typeof text !== "string" ||
+        result.headers.get("content-type")?.split(";")[0] !== "application/json"
+      )
+        throw Error();
+      const checked = identity(text);
+      if (owner && checked !== owner) throw Error();
+      owner = checked;
+    }
+    // 业务的 401 还可能是作品分享码失效。只有 /me 能对账原登录，登录失败则匿名引用已被消费。
+    if ((path === me && result.status === 401) || (path === login && !signedIn && !result.ok)) clear();
+    if (result.ok && (path === csrfPath || path === login)) {
+      const rotated = result.headers.get(header);
+      // 已登录的防伪刷新只可能复用原引用，不能把新匿名上下文当作原登录继续提交。
+      if (signedIn && rotated) throw Error();
+      if (rotated) ref = rotated;
+      if (!ref || (path === login && !rotated)) throw Error();
+      csrf = "";
+      if (path === csrfPath) {
+        if (typeof text !== "string") throw Error();
+        const token = record(record(JSON.parse(text))["data"])["csrf_token"];
+        if (typeof token !== "string" || !token) throw Error();
+        csrf = token;
+      } else {
+        retireStreams();
+        signedIn = true;
+      }
+    }
+  } catch (error) {
+    // 只有原连接仍可核实时才允许同轮续办。页面取消和旧轮完成也不代表当前连接失效。
+    if (!life.aborted && !signal.aborted) disconnect();
+    throw error;
   }
   /** @type {Record<string,string>} */
   const fields = {};
@@ -103,6 +225,7 @@ async function perform({ path, method, headers, body }, signal) {
  * @param {AbortSignal} signal
  */
 async function dispatch(job, signal) {
+  if (disconnected || (!signedIn && ![login, logout, csrfPath, me].includes(job.path))) throw Error();
   if (job.path !== logout) {
     if (leaving) throw Error();
     return perform(job, signal);
@@ -118,12 +241,20 @@ async function dispatch(job, signal) {
     if (signedIn) throw Error();
     return confirmed.response;
   }
-  if (!signedIn || !ref || (leaving && leaving !== epoch)) throw Error();
+  if (!signedIn || !ref) {
+    disconnect();
+    throw Error();
+  }
+  if (leaving && leaving !== epoch) throw Error();
   if (!leaving) {
     leaving = epoch;
     retireStreams();
   }
   const response = await perform(job, signal);
+  if (response.status === 401) {
+    disconnect();
+    throw Error();
+  }
   if (response.status === 200 && typeof response.text === "string") {
     /** @type {unknown} */
     const envelope = JSON.parse(response.text);
@@ -138,13 +269,24 @@ async function dispatch(job, signal) {
 }
 /** @type {typeof self & {onconnect:(event:MessageEvent)=>void}} */ (self).onconnect = (event) => {
   const port = /** @type {MessagePort} */ (event.ports[0]);
+  if (disconnected) port.postMessage("disconnected");
+  else {
+    const page = new WeakRef(port);
+    pages.add(page);
+    release.register(port, page);
+  }
   /** @param {MessageEvent<WorkbenchRequest>} message */
   port.onmessage = (message) => {
     const job = message.data;
     const admitted = session;
     const reply = /** @type {MessagePort} */ (message.ports[0]);
     const stop = new AbortController();
-    reply.onmessage = () => {
+    reply.onmessage = (event) => {
+      if (
+        event.data === "timeout" &&
+        (admitted === session || (job.path === logout && leaving && job.logoutEpoch === leaving))
+      )
+        disconnect();
       stop.abort();
     };
     queue = queue.then(async () => {
