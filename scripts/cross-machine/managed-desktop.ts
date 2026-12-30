@@ -124,7 +124,7 @@ export function startDesktop(
   task: Prepared,
   start: Uint8Array,
   writerStage: SignedLabRecord,
-  launch: (job: DesktopStart) => void
+  launch: (job: DesktopStart, recheck: () => void) => void
 ) {
   const { local, op } = stageContext(host, task);
   const command = verifyLabOperation(local, start);
@@ -143,6 +143,6 @@ export function startDesktop(
   readDesktopStage(host, task);
   permit();
   const { run, build, round } = op.claim;
-  launch(Object.freeze({ run, build, round }));
+  launch(Object.freeze({ run, build, round }), permit);
   return true;
 }

@@ -29,6 +29,13 @@ import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
 import { collectDesktop } from "../../scripts/cross-machine/managed-desktop-collection.ts";
 import {
+  collectManagedTasks,
+  startManagedTasks,
+  type ManagedTasks
+} from "../../scripts/cross-machine/managed-dispatch.ts";
+import { desktopTask } from "../../scripts/cross-machine/managed-task.ts";
+import { readdirSync, rmdirSync } from "node:fs";
+import {
   stageDesktop,
   startDesktop,
   readDesktopStage,
@@ -413,6 +420,125 @@ function pair() {
   };
 }
 
+it.each([
+  "complete",
+  "old-b",
+  "stop",
+  "lost",
+  "wrong-body",
+  "collect-lost",
+  "busy-b",
+  "mixed",
+  "no-instance",
+  "bad-exit"
+])("固定双任务 %s 逐账号核对交付和清理，失败不能重发", { timeout: 30000 }, async (scenario) => {
+  const f = pair();
+  const staged = await f.selectWriter();
+  const desktop = f.selectDesktop();
+  await f.startWriter(desktop);
+  const start = f.command("start");
+  const host = f.client(start);
+  const managed = join(host.base, "managed");
+  const root = join(host.base, "runs", run);
+  const users = ["nm-lab-a", "nm-lab-b"] as const;
+  const inbox = (user: string) => join(managed, "dispatch", user);
+  for (const user of users) {
+    mkdirSync(inbox(user), { recursive: true });
+    mkdirSync(join(root, user));
+  }
+  writeFileSync(join(managed, "policy.json"), JSON.stringify(local));
+  const seen: string[] = [];
+  const tasks: ManagedTasks = {
+    idle: (user) => (scenario === "busy-b" && user === "nm-lab-b" ? "unknown" : true),
+    run: (user) => {
+      if (scenario === "no-instance") return undefined as unknown as Promise<void>;
+      return runTaskForAccount(user) as Promise<void>;
+    }
+  };
+  async function runTaskForAccount(user: (typeof users)[number]) {
+    const i = user === "nm-lab-a" ? 0 : 1;
+    const task = desktopTask(host.base, user, i === 0 ? local.windowsA : local.windowsB, local.desktopRunner);
+    seen.push(user + " " + task.action);
+    const out = join(root, user);
+    const { action, ...job } = task;
+    if (action === "collect") {
+      rmdirSync(join(out, "client"));
+      if (scenario === "collect-lost" && i === 1) throw Error("lost");
+      return;
+    }
+    mkdirSync(join(out, "client"));
+    writeFileSync(
+      join(out, "progress.json"),
+      JSON.stringify({
+        ...job,
+        key: i === 0 ? "a" : "b",
+        stage: i === 0 ? "revoked" : "restored",
+        bound: f.devices[i]
+      })
+    );
+    writeFileSync(join(out, "client.pem"), "public");
+    if (scenario === "stop" && i === 0) writeFileSync(join(managed, "STOP"), "stop");
+    if (scenario === "lost" && i === 1) throw Error("lost");
+    if (scenario === "wrong-body" && i === 0)
+      writeFileSync(join(inbox("nm-lab-b"), "command.json"), f.prepared.reserve);
+    if (scenario === "bad-exit" && i === 1) return false;
+    await Promise.resolve();
+  }
+  if (scenario === "old-b") writeFileSync(join(inbox("nm-lab-b"), "command.json"), "old");
+  const issue = () => startManagedTasks(host, { ...f.prepared, start, staged }, tasks);
+  if (scenario === "mixed") {
+    const mixed = { ...f.prepared, start, staged, collect: f.command("collect") };
+    await expect(startManagedTasks(host, mixed, tasks)).rejects.toThrow();
+    expect(seen).toEqual([]);
+    for (const user of users) expect(readdirSync(inbox(user))).toEqual([]);
+    expect(await issue()).toBe(true);
+    return;
+  }
+  if (!["complete", "collect-lost"].includes(scenario)) {
+    await expect(issue()).rejects.toThrow();
+    const count = ["old-b", "busy-b", "no-instance"].includes(scenario)
+      ? 0
+      : ["lost", "bad-exit"].includes(scenario)
+        ? 2
+        : 1;
+    expect(seen).toHaveLength(count);
+    if (!count && scenario !== "no-instance") expect(readdirSync(inbox("nm-lab-a"))).toEqual([]);
+    expect(await issue()).toBe(false);
+    expect(seen).toHaveLength(count);
+    return;
+  }
+  expect(await issue()).toBe(true);
+  expect(await issue()).toBe(false);
+  expect(seen).toEqual(["nm-lab-a start", "nm-lab-b start"]);
+  f.connect();
+  const retire = f.command("retire");
+  const retired = await f.writer.retire(retire);
+  const collect = f.command("collect");
+  const writer = await f.writer.collect(collect);
+  for (const name of ["server.pem", "verifier-ms"]) writeFileSync(join(root, name), "fixture");
+  const status = { run, build: "windows", round: 1, devices: f.devices, drivers: 0, unresolved: 0 };
+  const clean = () =>
+    collectManagedTasks(
+      f.client(collect),
+      { ...f.prepared, start, retire, retired, collect, writer },
+      tasks,
+      {
+        stopped: () => ({ ...status, a: "revoked", b: "restored" }),
+        result: () => ({ ...status, tasks: 0, uninstalled: 2, remaining: 0 })
+      }
+    );
+  if (scenario === "collect-lost") {
+    await expect(clean()).rejects.toThrow();
+    await expect(clean()).rejects.toThrow();
+  } else {
+    const first = await clean();
+    expect(await clean()).toEqual(first);
+    for (const user of users) expect(readdirSync(inbox(user))).toEqual([]);
+    expect(readdirSync(join(host.base, "runs"))).toEqual([]);
+  }
+  expect(seen).toEqual(["nm-lab-a start", "nm-lab-b start", "nm-lab-a collect", "nm-lab-b collect"]);
+});
+
 const steps = ["prepare", "launch", "freeze", "remove", "remove", "archive", "release"];
 it.each([
   "writer",
@@ -440,7 +566,10 @@ it.each([
     if (first === "writer") expect(f.startClient(writer)).toBe(true);
     expect((await f.startWriter(desktop)).fresh).toBe(false);
     expect(f.startClient(writer)).toBe(false);
-    expect(f.launch).toHaveBeenCalledExactlyOnceWith({ run, build: "windows", round: 1 });
+    expect(f.launch).toHaveBeenCalledExactlyOnceWith(
+      { run, build: "windows", round: 1 },
+      expect.any(Function)
+    );
     f.connect();
     const retire = f.command("retire");
     // 第一笔已经写入意图、仍在等待 freeze。原号并发重取不能提前证明设备已退役。

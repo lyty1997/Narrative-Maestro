@@ -359,7 +359,10 @@ it("两端同一候选只能交付一次，读回和重试不再复制或启动"
   expect(f.launch).not.toHaveBeenCalled();
   expect(f.issue()).toBe(true);
   expect(f.issue()).toBe(false);
-  expect(f.launch).toHaveBeenCalledExactlyOnceWith({ run: f.op.claim.run, build: "windows", round: 1 });
+  expect(f.launch).toHaveBeenCalledExactlyOnceWith(
+    { run: f.op.claim.run, build: "windows", round: 1 },
+    expect.any(Function)
+  );
 });
 it.each(["mixed", "unused", "extra", "manifest", "link"] as const)(
   "损坏的输入 %s 不能签回执或触发启动",

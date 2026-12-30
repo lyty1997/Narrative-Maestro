@@ -52,7 +52,7 @@ type CollectInput = Parameters<typeof readDesktopStage>[1] & {
 // uninstall 仅启动并回读两个账号的 windows-clean，不允许其删除受管暂存区。
 export interface DesktopCleanup {
   stopped(job: DesktopStart): unknown;
-  uninstall(job: DesktopStart): Promise<void>;
+  uninstall(job: DesktopStart, recheck: () => void): Promise<void>;
   result(job: DesktopStart): unknown;
 }
 
@@ -188,7 +188,11 @@ export async function collectDesktop(host: DesktopManager, task: CollectInput, a
   });
   ready();
   assertRetirement();
-  await agent.uninstall(job);
+  await agent.uninstall(job, () => {
+    // 甲的卸载可能已启动。此时逐次查回原领取与退役证明，不能再要求双任务均空闲。
+    assertLocal();
+    assertRetirement();
+  });
   assertClientsRemoved();
   readDesktopStage(host, task);
   ready();
