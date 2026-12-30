@@ -14,7 +14,7 @@ $build=Join-Path $PSScriptRoot '..\..\scripts\cross-machine\pack-lab-transfer.ps
 try {
     $initial=[Text.Encoding]::ASCII.GetBytes("PubkeyAuthentication yes"+[char]13+[char]10+"Match Group administrators"+[char]10+"    PermitTTY yes")
     $hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($initial)).Replace('-','')
-    $result = & $build -OutDir $dir -ServerHash $server -ConfigHash $hash -PublicHash $public
+    $result = & $build -OutDir $dir -ServerHash $server -ConfigHash $hash -PublicHash $public -MaintenanceHash ('7'*64) -TransferHash ('9'*64)
     if($result -cne (Get-FileHash -LiteralPath $exe).Hash){throw 'assembly digest'}
     $assembly=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
     $method=$assembly.GetType('LabTransfer',$true).GetMethod('Candidate',[Reflection.BindingFlags]'Static,NonPublic')

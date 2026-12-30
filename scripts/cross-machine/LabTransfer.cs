@@ -77,6 +77,11 @@ internal static class LabTransfer {
             return BitConverter.ToString(sha.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
     }
 
+    private static string HashView(string view) {
+        using (var sha = SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(view))).Replace("-", "").ToLowerInvariant();
+    }
+
     private static void LocalAdmin(bool console) {
         Require(Environment.MachineName.ToLowerInvariant() == "nm-35d23f71");
         using (var current = WindowsIdentity.GetCurrent())
@@ -138,21 +143,64 @@ internal static class LabTransfer {
                 p.Kill();
                 throw new System.TimeoutException();
             }
-            Require(p.ExitCode == 0 && String.IsNullOrWhiteSpace(errors.Result));
+            if (p.ExitCode != 0 || !String.IsNullOrWhiteSpace(errors.Result)) {
+                phase += errors.Result.Contains("ga_init") ? "-group-lookup" : "-sshd";
+                throw new InvalidOperationException();
+            }
             return output.Result.Replace("\r","");
         }
     }
 
-    private static void Compare(string original, string proposed) {
+    // 仅在工作目录做两条分支的差分，所有副本都不交给服务加载。
+    // Win32 OpenSSH 在本机控制台对另一用户做 -T 时可能无法解析其组。
+    private static void CompareBothBranches(string original, string proposed) {
+        var rule = new Regex(@"(?m)^Match Group administrators(?=\r?$)");
+        var utf8 = new UTF8Encoding(false,true);
+        string a = utf8.GetString(File.ReadAllBytes(original));
+        string b = utf8.GetString(File.ReadAllBytes(proposed));
+        Require(rule.Matches(a).Count == 1 && rule.Matches(b).Count == 1);
+        foreach (bool member in new [] {true,false}) {
+            var clause = member ? "Match User *" : "Match User nm348-no-such-branch";
+            string probe = Path.Combine(Work,Guid.NewGuid().ToString("N"));
+            string left = probe + ".before", right = probe + ".after";
+            try {
+                NewFile(left,utf8.GetBytes(rule.Replace(a,clause)));
+                NewFile(right,utf8.GetBytes(rule.Replace(b,clause)));
+                foreach (var name in new [] {"lyzim","administrator","nm-lab-a","nm-lab-b"}) {
+                    phase = "compare-" + name + (member ? "-in" : "-out");
+                    string view = Native(left,name);
+                    Require(view.Length > 100 && view == Native(right,name));
+                    if (member && name == "lyzim") Require(HashView(view) == LabTransferPins.Maintenance);
+                }
+                // 受限传送身份必须是非管理员。真实组成员在建号时和启用前后分别检查。
+                if (!member) CheckTransfer(Native(right,Name));
+            } finally {
+                File.Delete(left);
+                File.Delete(right);
+            }
+        }
+    }
+
+    private static void Compare(string original, string proposed, bool liveProbe = false) {
         phase = "configuration";
         Require(Candidate(original).SequenceEqual(File.ReadAllBytes(proposed)));
         Native(original, null);
         Native(proposed, null);
-        phase = "maintenance";
-        string current = Native(original,"lyzim");
-        Require(current.Length > 100 && current == Native(proposed,"lyzim"));
+        if (liveProbe) {
+            phase = "actual-maintenance";
+            string current = Native(original,"lyzim");
+            Require(current == Native(proposed,"lyzim") && HashView(current) == LabTransferPins.Maintenance);
+            CheckTransfer(Native(proposed, Name));
+        }
+        phase = "both-branches";
+        CompareBothBranches(original,proposed);
+        Require(Candidate(original).SequenceEqual(File.ReadAllBytes(proposed)));
+    }
+
+    private static void CheckTransfer(string view) {
         phase = "effective-sftp";
-        string[] effective = Native(proposed, Name).Split('\n');
+        Require(HashView(view) == LabTransferPins.Transfer);
+        string[] effective = view.Split('\n');
         foreach (string line in Rules.Replace("\r","").Split('\n').Skip(1)) {
             string expected = line.Trim();
             string directive = expected.Substring(0,expected.IndexOf(' ')).ToLowerInvariant();
@@ -161,7 +209,7 @@ internal static class LabTransfer {
         }
     }
 
-    private static void Probe() {
+    private static void Probe(bool liveProbe = false) {
         phase = "precheck";
         Require(!File.Exists(Backup) && !File.Exists(Receipt) && !File.Exists(Keys) && !Directory.Exists(Jail));
         PublicLine();
@@ -171,7 +219,7 @@ internal static class LabTransfer {
             NewFile(active,File.ReadAllBytes(Config));
             NewFile(proposed,Candidate(active));
             File.Replace(proposed,active,backup);
-            Compare(backup,active);
+            Compare(backup,active,liveProbe);
             phase = "rollback-check";
             File.Replace(backup,active,null);
             Require(Digest(active) == LabTransferPins.Original);
@@ -352,7 +400,7 @@ internal static class LabTransfer {
             Require(probe || args.Length == 0);
             LocalAdmin(!probe);
             if (probe) {
-                Probe();
+                Probe(true);
                 Console.WriteLine("ROLLBACK COPY VERIFIED");
                 Console.WriteLine("PRECHECK OK - NO CHANGE");
                 return 0;
