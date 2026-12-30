@@ -72,6 +72,31 @@ it("同名文件各有 30 条无关的成功冒烟也不能顶替真实 PG 组�
   expect(() => requireMatrix(result("integration"), "unit")).toThrow();
 });
 
+it.each([
+  ["windows", "managed-scheduler", "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止"],
+  [
+    "windows",
+    "managed-service-entry-binding",
+    "同一旧封存和授权摘要可复核停用、受限接收及回退读回，禁止把未启用当作服务"
+  ],
+  ["unit", "managed-pair", "固定双任务 collect-lost 逐账号核对交付和清理，失败不能重发"],
+  ["unit", "managed-service-pipe", "普通子进程经真实私有管道封存到隔离目录并正常退出，原件逐字节核对"],
+  ["unit", "managed-service-pipe-io", "独立准备端拒绝 抢先回收，不能靠受管端预检替代"]
+] as const)("无人值守回归 %s / %s 缺文件、跳过或换名都不可签收", (target, file, name) => {
+  const report = result(target);
+  const belongs = (row: { name: string }) => row.name.endsWith(file + ".test.ts");
+  expect(() =>
+    requireMatrix({ ...report, testResults: report.testResults.filter((r) => !belongs(r)) }, target)
+  ).toThrow(/文件/);
+  const item = report.testResults.find(belongs)?.assertionResults.find((t) => t.fullName === name);
+  if (!item) throw Error("缺少必测反例");
+  item.status = "skipped";
+  expect(() => requireMatrix(report, target)).toThrow(/未执行/);
+  item.status = "passed";
+  item.fullName = "只检查首页";
+  expect(() => requireMatrix(report, target)).toThrow(/关键用例/);
+});
+
 it("两个平台都要求执行同号查回的网络结束与断流反例", () => {
   for (const profile of ["unit", "windows"] as const) {
     const report = result(profile);
@@ -104,7 +129,11 @@ it("仅豁免已列出的异平台对照，M06 双包或 Linux 双向验签未�
   expect(skipped).toHaveLength(2);
   expect(() => requireMatrix(full, "unit")).toThrow(/未执行/);
   expect(() => requireMatrix(full, "m06")).toThrow(/未执行/);
-  expect(requireMatrix(full, "windows")).toEqual(skipped.filter((name) => name.startsWith("双向")));
+  const windows = result("windows");
+  for (const row of windows.testResults)
+    for (const test of row.assertionResults)
+      if (test.fullName.startsWith("双向验签拒绝")) test.status = "skipped";
+  expect(requireMatrix(windows, "windows")).toEqual(skipped.filter((name) => name.startsWith("双向")));
   for (const file of full.testResults)
     for (const test of file.assertionResults) if (test.fullName.startsWith("双向")) test.status = "passed";
   expect(requireMatrix(full, "unit")).toEqual(skipped.filter((name) => name.startsWith("M06")));

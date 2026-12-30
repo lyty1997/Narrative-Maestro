@@ -275,6 +275,42 @@ const cleanup = suite(
 );
 
 const unit = {
+  "scripts/managed-pair": suite(
+    29,
+    "未选中的交叉包损坏，不能用本机证明替代对端选版回执",
+    ...[
+      "complete",
+      "old-b",
+      "stop",
+      "lost",
+      "wrong-body",
+      "collect-lost",
+      "busy-b",
+      "mixed",
+      "no-instance",
+      "skipped-check",
+      "repeated-check",
+      "bad-exit"
+    ].map((fault) => "固定双任务 " + fault + " 逐账号核对交付和清理，失败不能重发"),
+    "两端均已选版，建库期间停调度，未启动的两端均不再消费旧回执"
+  ),
+  "scripts/managed-service-pipe": suite(
+    71,
+    "普通子进程经真实私有管道封存到隔离目录并正常退出，原件逐字节核对",
+    "不能跳过归档之后的本库读回",
+    ...["stop", "intent", "unresolved", "cost", "aborted"].map(
+      (fault) => "独立末次核对期间发生 " + fault + "，不能先清卷再发现失效"
+    )
+  ),
+  "scripts/managed-service-pipe-io": suite(
+    28,
+    "最后应答后必须正常结束，未收到 EOF 停止时仍然拒绝",
+    "独立准备端拒绝 抢先回收，不能靠受管端预检替代"
+  ),
+  "scripts/managed-service-entry-binding": suite(
+    14,
+    "同一旧封存和授权摘要可复核停用、受限接收及回退读回，禁止把未启用当作服务"
+  ),
   "web/csrf": suite(
     8,
     "共享防伪请求限时归属 末位超时",
@@ -621,6 +657,16 @@ export const matrices = {
   integration,
   db,
   windows: {
+    "scripts/managed-service-entry-binding": unit["scripts/managed-service-entry-binding"],
+    "scripts/managed-scheduler": suite(
+      22,
+      "用 Windows PowerShell 解析固定程序，拒绝非专用服务身份",
+      "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止",
+      "调度器就绪后贴近实际派发再次核查，期间撤销就关闭管道",
+      ...["提前发终态", "无实例", "上次退出", "交叉回读", "不同实例", "异常退出", "管道中止"].map(
+        (reason) => "拒绝" + reason + "并且不重复授权"
+      )
+    ),
     "scripts/cross-machine-tls": { ...tls, separate: linuxHandshake },
     "scripts/session-cleanup": cleanup,
     "scripts/writer-observation": unit["scripts/writer-observation"]

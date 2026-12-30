@@ -56,10 +56,10 @@ jobs:
         if: runner.os == 'Windows'
         run: ./tests/scripts/managed-transfer-windows.ps1
 
-      - name: Verify client certificates, workbench replay and session cleanup on Windows
+      - name: Verify client certificates, workbench replay, session cleanup and fixed tasks on Windows
         if: runner.os == 'Windows'
         run: |
-          pnpm exec vitest run tests/scripts/cross-machine-tls.test.ts tests/scripts/session-cleanup.test.ts tests/scripts/writer-observation.test.ts --reporter=default --reporter=json --outputFile.json="$env:RUNNER_TEMP/client.json"
+          pnpm exec vitest run tests/scripts/cross-machine-tls.test.ts tests/scripts/session-cleanup.test.ts tests/scripts/writer-observation.test.ts tests/scripts/managed-service-entry-binding.test.ts tests/scripts/managed-scheduler.test.ts --reporter=default --reporter=json --outputFile.json="$env:RUNNER_TEMP/client.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --experimental-strip-types scripts/native-check/check-report.ts windows "$env:RUNNER_TEMP/client.json"
 
