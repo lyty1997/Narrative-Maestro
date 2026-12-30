@@ -1,0 +1,37 @@
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：仅供已核准专用来宾使用，系统单元只运行本机固定程序，不启动任何短批或候选。
+[Unit]
+Description=Narrative Maestro dedicated writer manager
+After=network-online.target ssh.service user@1000.service
+RequiresMountsFor=/etc/nm348-managed /var/lib/nm348-managed /var/lib/nm348-writer
+
+[Service]
+Type=exec
+User=root
+Group=root
+WorkingDirectory=/
+UMask=0077
+ExecStart=/usr/local/sbin/nm348-writer-manager
+Restart=no
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+KillMode=mixed
+TimeoutStopSec=90s
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadOnlyPaths=/var/lib/nm348-writer
+ReadWritePaths=/etc/narrative-maestro
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
