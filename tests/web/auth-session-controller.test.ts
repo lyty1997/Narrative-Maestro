@@ -427,6 +427,79 @@ describe("Auth session controller", () => {
     expect(harness.gateway.reconcile).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["有效", "失效"] as const)("被动过期首次核验断线，换页后只核对登录 %s", async (mode) => {
+    const origin = new FakeOrigin();
+    const original = await createHarness(origin, "before", true);
+    original.gateway.reconcile.mockRejectedValueOnce(new Error("offline"));
+    await original.controller.handleSessionExpired(apiError("auth.session_expired"));
+    const refreshed = await createHarness(origin, "after", false);
+    expect(refreshed.gateway.readCurrent).not.toHaveBeenCalled();
+    if (mode === "有效") refreshed.gateway.reconcile.mockResolvedValueOnce(SESSION);
+    else refreshed.gateway.reconcile.mockRejectedValueOnce(apiError("auth.session_expired"));
+    await refreshed.controller.resumeLogout();
+    expect(refreshed.gateway.logout).not.toHaveBeenCalled();
+    expect(refreshed.gateway.reconcile).toHaveBeenCalledTimes(1);
+    expect(refreshed.controller.getSnapshot().kind).toBe(mode === "有效" ? "authenticated" : "anonymous");
+  });
+
+  it("主动退出换页只续办原轮次", async () => {
+    const origin = new FakeOrigin();
+    const before = await createHarness(origin, "first", true);
+    before.gateway.logout.mockRejectedValueOnce(new Error("offline"));
+    await before.controller.logout();
+    const after = await createHarness(origin, "next", false);
+    expect(after.controller.getSnapshot()).toMatchObject({ kind: "logout_pending", reason: "logout" });
+    after.gateway.reconcile.mockRejectedValueOnce(apiError("auth.session_expired"));
+    await after.controller.resumeLogout();
+    expect(after.gateway.logout).toHaveBeenCalledTimes(1);
+    expect(after.gateway.logout.mock.calls[0]?.[1].epochId).toBe(
+      before.gateway.logout.mock.calls[0]?.[1].epochId
+    );
+    expect(after.controller.getSnapshot()).toMatchObject({ kind: "anonymous", reason: "logout" });
+  });
+
+  it("旧版退出中必须本人明确选择收回授权", async () => {
+    const origin = new FakeOrigin();
+    const epoch_id = origin.nextId();
+    origin
+      .openTab("old")
+      .platform.writeMarker(JSON.stringify({ version: 1, phase: "transitioning", kind: "logout", epoch_id }));
+    const page = await createHarness(origin, "new", false);
+    expect(page.controller.getSnapshot()).toMatchObject({ kind: "logout_pending", reason: "legacy" });
+    await page.controller.resumeLogout();
+    expect(page.gateway.logout).not.toHaveBeenCalled();
+    expect(page.gateway.reconcile).not.toHaveBeenCalled();
+    page.gateway.reconcile.mockRejectedValueOnce(apiError("auth.session_expired"));
+    await page.controller.resumeLogout("confirm_legacy");
+    expect(page.gateway.logout).toHaveBeenCalledTimes(1);
+    expect(page.gateway.logout.mock.calls[0]?.[1].epochId).toBe(epoch_id);
+    expect(page.controller.getSnapshot()).toMatchObject({ kind: "anonymous", reason: "logout" });
+  });
+
+  it("同轮过期原因被替换时不能提交稳定态或注销", async () => {
+    const origin = new FakeOrigin();
+    const writer = origin.openTab("other").platform;
+    const original = {
+      version: 2,
+      phase: "transitioning",
+      kind: "logout",
+      epoch_id: origin.nextId(),
+      reason: "session_expired"
+    };
+    writer.writeMarker(JSON.stringify(original));
+    const page = await createHarness(origin, "reader", false);
+    const changed = JSON.stringify({ ...original, reason: "logout" });
+    page.gateway.reconcile.mockImplementationOnce(() => {
+      writer.writeMarker(changed);
+      return Promise.resolve(SESSION);
+    });
+    await page.controller.resumeLogout();
+    expect(page.gateway.reconcile).toHaveBeenCalledTimes(1);
+    expect(page.gateway.logout).not.toHaveBeenCalled();
+    expect(writer.readMarker()).toEqual(changed);
+    expect(page.controller.getSnapshot().kind).not.toBe("authenticated");
+  });
+
   it("业务 session_expired 进入 logout 类隔离，只以 auth/me 401 证明 anonymous", async () => {
     const harness = await createHarness(new FakeOrigin(), "expired", true, {
       useGlobalSessionEvent: true

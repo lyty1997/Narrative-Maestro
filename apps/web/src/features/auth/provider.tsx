@@ -25,7 +25,7 @@ export interface AuthSessionContextValue {
   readonly login: (credentials: unknown) => Promise<void>;
   readonly logout: () => Promise<void>;
   readonly resumeLogin: () => Promise<void>;
-  readonly resumeLogout: () => Promise<void>;
+  readonly resumeLogout: (confirmation?: "confirm_legacy") => Promise<void>;
   readonly registerCheckpointConsumer: (consumer: AuthTransitionCheckpointConsumer) => () => void;
   readonly registerMemoryConsumer: (consumer: AuthTransitionMemoryConsumer) => () => void;
 }
@@ -191,8 +191,8 @@ export function AuthSessionProvider({
   const resumeLogin = useCallback((): Promise<void> => {
     return controllerRef.current?.resumeLogin() ?? Promise.resolve();
   }, []);
-  const resumeLogout = useCallback((): Promise<void> => {
-    return controllerRef.current?.resumeLogout() ?? Promise.resolve();
+  const resumeLogout = useCallback((confirmation?: "confirm_legacy"): Promise<void> => {
+    return controllerRef.current?.resumeLogout(confirmation) ?? Promise.resolve();
   }, []);
 
   const value = useMemo<AuthSessionContextValue>(

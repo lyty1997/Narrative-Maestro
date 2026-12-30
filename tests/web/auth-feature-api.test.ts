@@ -170,6 +170,16 @@ describe("Auth feature typed API", () => {
     ]);
   });
 
+  it("过期核对凭证也不能直接发送注销", async () => {
+    const send = vi.fn();
+    vi.stubGlobal("fetch", send);
+    const coordinator = getDefaultAuthEpochCoordinator();
+    await coordinator.runTransition("session_expired", async (capability) => {
+      await expect(submitLogout({ traceId: TRACE_ID }, capability)).rejects.toThrow();
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("boot auth/me 走普通 settled query；logout capability 发空 body 且可由 401 对账", async () => {
     const calls: { input: string; method: string; hasBody: boolean }[] = [];
     vi.stubGlobal(

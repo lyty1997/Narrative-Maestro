@@ -322,6 +322,27 @@ describe("Auth components", () => {
     expect(await screen.findByRole("button", { name: "安全业务入口" })).toBeVisible();
   });
 
+  it.each([
+    ["session_expired", "重新核对登录"],
+    ["legacy", "确认退出并收回授权"]
+  ] as const)("换页恢复 %s 只显示对应的确认动作", async (reason, label) => {
+    const state = reduceAuthSessionState(INITIAL_AUTH_SESSION_STATE, {
+      type: "resume_pending",
+      transitionKind: "logout",
+      epochId: EPOCH_ID,
+      reason,
+      error: new Error("offline")
+    });
+    const controller = fakeController(state);
+    renderWithAuth(controller, createElement(AuthStateScreen, { state }));
+    expect(screen.queryByRole("button", { name: "继续退出" })).toBeNull();
+    expect(controller.resumeLogoutMock).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: label }));
+    expect(controller.resumeLogoutMock).toHaveBeenCalledWith(
+      reason === "legacy" ? "confirm_legacy" : undefined
+    );
+  });
+
   it("login_unknown/logout_pending 只暴露对应恢复动作", async () => {
     const loginController = fakeController(loginUnknownState());
     const first = renderWithAuth(

@@ -1190,6 +1190,9 @@ export async function requestAuthLifecycleJson<
   const prepared = prepareRequest(endpoint, options);
   if (
     prepared.method !== "POST" ||
+    (capability.kind === "logout" &&
+      capability.logoutReason !== "logout" &&
+      capability.logoutReason !== "legacy") ||
     (capability.kind === "login"
       ? isWorkbench()
         ? prepared.pathname !== "/api/auth/login"

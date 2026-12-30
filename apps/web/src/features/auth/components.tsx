@@ -65,7 +65,7 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "loading",
-              title: "正在退出登录",
+              title: state.reason === "session_expired" ? "正在核对登录状态" : "正在退出登录",
               description: "正在处理还没保存的修改。",
               skeletonRows: 2
             }}
@@ -111,22 +111,28 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           />
         </main>
       );
-    case "logout_pending":
+    case "logout_pending": {
+      const expired = state.reason === "session_expired";
+      const legacy = state.reason === "legacy";
       return (
         <main className={styles["page"]}>
           <AppState
             model={{
               kind: "error",
-              title: "还无法确认是否已退出",
+              title: expired
+                ? "还无法确认登录状态"
+                : legacy
+                  ? "旧版未记录退出原因。确认退出会收回作品授权"
+                  : "还无法确认是否已退出",
               error: state.error,
               actions: [
                 {
                   kind: "action",
                   id: "resume-logout",
-                  label: "继续退出",
-                  intent: "danger",
+                  label: expired ? "重新核对登录" : legacy ? "确认退出并收回授权" : "继续退出",
+                  intent: expired ? "primary" : "danger",
                   onSelect: () => {
-                    invoke(auth.resumeLogout);
+                    invoke(() => auth.resumeLogout(legacy ? "confirm_legacy" : undefined));
                   }
                 }
               ]
@@ -134,6 +140,7 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           />
         </main>
       );
+    }
     case "fatal":
       return (
         <main className={styles["page"]}>

@@ -87,17 +87,17 @@ apps/web/
 
 ## 3. 路由契约
 
-| 路由 | M1 用途 | 数据依赖 | 说明 |
-|---|---|---|---|
-| `/` | 应用入口 | `GET /api/v1/auth/me` | 已登录跳 `/projects`；未登录跳 `/login`。不做营销页。 |
-| `/login` | dev-only 登录 | `/api/auth/*` | 只服务 M1 dev credentials；生产登录 provider 后续替换。 |
-| `/projects` | 项目列表 + 创建项目 | `GET/POST /api/v1/projects` | 空状态直接给创建入口；创建成功跳项目工作台。 |
-| `/projects/[projectId]` | 项目默认入口 | `GET /api/v1/projects/{id}` | 默认跳 `/inspiration`。跨租户 / 删除项目按 404 显示。 |
-| `/projects/[projectId]/inspiration` | Director 对话 | Director messages / send API | M1 主入口；阶段推进按钮在这里出现。 |
-| `/projects/[projectId]/outline` | 简化大纲 | Outline GET/create/PATCH/delete commands | 空树、根/子节点创建、字段编辑、数字排序与叶子 soft-delete；复杂拖拽后移。 |
-| `/projects/[projectId]/rules` | 章节规则 / 细纲 | Rules API | M1 为列表 + 详情表单，不做高级规则编辑器。 |
-| `/projects/[projectId]/chapters` | 章节列表 | Chapters list / create | 支持创建章节与进入章节详情。 |
-| `/projects/[projectId]/chapters/[chapterId]` | 章节生成 / 审阅 / 版本 | Chapter detail / draft read-save-discard / generate / review / review-decisions / publish / versions | Writer SSE、Reviewer textual、用户最终决策与作者三层草稿的主 UI。 |
+| 路由                                         | M1 用途                | 数据依赖                                                                                             | 说明                                                                      |
+| -------------------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `/`                                          | 应用入口               | `GET /api/v1/auth/me`                                                                                | 已登录跳 `/projects`；未登录跳 `/login`。不做营销页。                     |
+| `/login`                                     | dev-only 登录          | `/api/auth/*`                                                                                        | 只服务 M1 dev credentials；生产登录 provider 后续替换。                   |
+| `/projects`                                  | 项目列表 + 创建项目    | `GET/POST /api/v1/projects`                                                                          | 空状态直接给创建入口；创建成功跳项目工作台。                              |
+| `/projects/[projectId]`                      | 项目默认入口           | `GET /api/v1/projects/{id}`                                                                          | 默认跳 `/inspiration`。跨租户 / 删除项目按 404 显示。                     |
+| `/projects/[projectId]/inspiration`          | Director 对话          | Director messages / send API                                                                         | M1 主入口；阶段推进按钮在这里出现。                                       |
+| `/projects/[projectId]/outline`              | 简化大纲               | Outline GET/create/PATCH/delete commands                                                             | 空树、根/子节点创建、字段编辑、数字排序与叶子 soft-delete；复杂拖拽后移。 |
+| `/projects/[projectId]/rules`                | 章节规则 / 细纲        | Rules API                                                                                            | M1 为列表 + 详情表单，不做高级规则编辑器。                                |
+| `/projects/[projectId]/chapters`             | 章节列表               | Chapters list / create                                                                               | 支持创建章节与进入章节详情。                                              |
+| `/projects/[projectId]/chapters/[chapterId]` | 章节生成 / 审阅 / 版本 | Chapter detail / draft read-save-discard / generate / review / review-decisions / publish / versions | Writer SSE、Reviewer textual、用户最终决策与作者三层草稿的主 UI。         |
 
 M1 必须隐藏或不注册的入口：Settings、KNOWLEDGE_GRAPH、IMPORT_ANALYSIS、Stylist、billing、admin、用户中心、完整移动端工作台。
 `/projects/[projectId]/settings` 在 M1 固定不注册，直接访问返回 404，不渲染空白页、“敬请期待”或临时表单；Project PATCH API
@@ -117,15 +117,15 @@ M1 必须隐藏或不注册的入口：Settings、KNOWLEDGE_GRAPH、IMPORT_ANALY
 
 ### 4.2 模块划分
 
-| 模块 | 负责 | 不负责 |
-|---|---|---|
-| `auth` | dev credentials 登录、登出、`auth/me` query、session 过期跳转 | 密码注册、邮箱验证、OAuth provider 选择 |
-| `projects` | M1 项目列表与创建 | 项目设置更新（#180）、Gitea 仓库细节展示、模板编辑器 |
-| `workspace` | 工作台 shell、阶段导航、项目状态提示 | 具体业务表单 |
-| `director` | 消息列表、输入框、同步 / 流式 Director 回复、推进阶段按钮 | 大纲 / 规则的持久化编辑 |
-| `outline` | 大纲树读写、字段级 PATCH、409 reload | 复杂拖拽树编辑、自动合并 |
-| `rules` | 章节细纲 / 写作规则列表与表单 | Stylist 完整风格系统 |
-| `chapters` | 章节列表、生成、审核、版本、作者编辑入口 | TipTap 内部规则、PWA 同步队列 |
+| 模块        | 负责                                                          | 不负责                                               |
+| ----------- | ------------------------------------------------------------- | ---------------------------------------------------- |
+| `auth`      | dev credentials 登录、登出、`auth/me` query、session 过期跳转 | 密码注册、邮箱验证、OAuth provider 选择              |
+| `projects`  | M1 项目列表与创建                                             | 项目设置更新（#180）、Gitea 仓库细节展示、模板编辑器 |
+| `workspace` | 工作台 shell、阶段导航、项目状态提示                          | 具体业务表单                                         |
+| `director`  | 消息列表、输入框、同步 / 流式 Director 回复、推进阶段按钮     | 大纲 / 规则的持久化编辑                              |
+| `outline`   | 大纲树读写、字段级 PATCH、409 reload                          | 复杂拖拽树编辑、自动合并                             |
+| `rules`     | 章节细纲 / 写作规则列表与表单                                 | Stylist 完整风格系统                                 |
+| `chapters`  | 章节列表、生成、审核、版本、作者编辑入口                      | TipTap 内部规则、PWA 同步队列                        |
 
 跨模块只能通过 typed feature API、query key、显式 props 或 URL 参数通信。每个 feature 的 `api.ts` 在本模块内声明 endpoint
 definition 并封装 typed wrapper；组件 / page 不能直接调用通用 client，feature hook 也不能绕过 wrapper 手写 `fetch`。禁止模块
@@ -173,6 +173,7 @@ interface OperationIdentity extends RequestContext {
 `src/api/sse.ts`。response kind、幂等策略或调用参数矛盾时必须在发请求前 fail loud。
 
 规则：
+
 - 浏览器只请求以 `/api/` 开头的同源相对路径，API client 拒绝绝对 URL、scheme-relative URL 与其它前缀；feature/page
   不读取或拼接 API host。这样 session cookie、CSRF cookie 和 Writer SSE 都共享当前页面 origin，不引入 credentialed CORS。
 - 本地开发与 Playwright 由 Next.js rewrite 把 `/api/:path*` 原样代理到 server-only `WEB_API_PROXY_TARGET`；该配置不得使用
@@ -199,6 +200,13 @@ interface OperationIdentity extends RequestContext {
 
 ### 5.2 CSRF 生命周期
 
+#### 恢复时保留认证动作（#348）
+
+仅升级新写入的退出中标记为 `{version:2, epoch_id, phase:"transitioning", kind:"logout", reason:"logout"|"session_expired"}`。不变更存储键、登录中和稳定态格式，不存用户、令牌或书稿。仍由同源 [Web Locks](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) 串行交接。持有者在恢复及提交时核对版本、轮次、状态和原因。未知版本、畸形组合或原因被替换均停止。旧页面遇到新版不猜测。
+
+- 被动失效在原页、刷新、另开页和 Worker 重建后都只显示「重新核对登录」。本人重试仅查 `auth/me`，有效则恢复，经核实未登录则进入匿名页，网络失败仍待核。不得调用注销、撤销作品授权或重放凭据。
+- 主动退出只允许原轮次继续退出。旧版退出中标记无法区分原因，明确提示可能收回作品授权，只有本人明确选择退出才能发注销，禁止按默认选项替本人决定。工作台丢失原绑定不能借新登录补办，提示从托盘重开核验。已收到的同轮成功回执仍可复用。
+
 `src/api/csrf.ts` 维护内存缓存：
 
 1. 第一次写操作前调用 `GET /api/auth/csrf`。
@@ -213,7 +221,7 @@ interface OperationIdentity extends RequestContext {
 service / 幂等保护区，因此这不是通用 mutation retry 的例外入口；网络错误、timeout 或结果未知不能借此分支自动重放。
 CSRF cache、共享中的 loader 与所有非 auth-lifecycle transport continuation 都必须持有同一 generation lease，并在每个异步
 边界后同时校验内存 generation 与持久 `nm.auth_epoch`；marker 是 strict union：
-`{ version:1, epoch_id:UUIDv7, phase:'settled' } | { version:1, epoch_id:UUIDv7, phase:'transitioning', kind:'login'|'logout' }`，
+`{ version:1, epoch_id:UUIDv7, phase:'settled' } | { version:1, epoch_id:UUIDv7, phase:'transitioning', kind:'login'|'logout' } | {version:2, epoch_id:UUIDv7, phase:'transitioning', kind:'logout', reason:'logout'|'session_expired'}`，
 settled 禁止 kind、transitioning 必带 kind，且不保存 session/CSRF、用户、tenant 或正文。只有 auth/me 对账完成且 storage 中仍是同一 `epoch_id`，发起方
 才可把 phase 从 transitioning 改为 settled，旧 transition 的迟到完成不得覆盖新 marker。同源其他 tab 写入后由 `storage` 事件即时
 失效当前页；非 owner tab 在 transitioning 期间持续遮罩且不 reload/auth-me，owner 只能持动态 capability 走精确 lifecycle/auth-me
@@ -300,8 +308,10 @@ export const qk = {
     [...chapterDetailRootKey(chapterId), { include_content: includeContent }] as const,
   chapterDraft: (chapterId: string) => ["chapters", "draft", chapterId] as const,
   chapterVersions: (chapterId: string) => ["chapters", "versions", chapterId] as const,
-  chapterVersionContent: (chapterId: string, sha: string) => ["chapters", "versions", chapterId, sha] as const,
-  chapterDiff: (chapterId: string, baseSha: string, headSha: string) => ["chapters", "diff", chapterId, baseSha, headSha] as const
+  chapterVersionContent: (chapterId: string, sha: string) =>
+    ["chapters", "versions", chapterId, sha] as const,
+  chapterDiff: (chapterId: string, baseSha: string, headSha: string) =>
+    ["chapters", "diff", chapterId, baseSha, headSha] as const
 };
 ```
 
@@ -325,19 +335,19 @@ Chapter detail 的 `include_content` 会改变响应字段、Gitea 访问与错�
 
 ### 6.2 缓存与失效
 
-| 数据 | 默认策略 | Mutation 成功后 |
-|---|---|---|
-| `authMe` | stale 60s；401 不 retry | 登录成功、logout、session 过期都切换 session epoch并轮换整个 QueryClient identity、清 UI 状态；新 epoch 重新读取 |
-| 项目列表 | stale 30s；固定 20 条、cursor 只进 infinite pageParam | create 不 optimistic 插行；success/same-key replay 后 invalidate list |
-| 项目详情 | stale 15s | stage advance / patch 后 invalidate detail |
-| Director messages | stale 10s；以 `client_message_id` 追加/对账 optimistic user message | send 成功、HTTP abort 或未知网络结果后 invalidate messages |
-| Director 输入草稿 | 同 session / 项目内存，跨视图交接；不持久化 | 确认本轮发送或用户清空后更新；session 轮换时清除 |
-| 大纲 | stale 15s | create/PATCH/delete 不乐观改写 tree；成功或对账确认目标已达成后失效并重读当前项目的 `qk.outlineTree(projectId)` |
-| 规则 | stale 15s；cursor 只进 infinite `pageParams` | create/PATCH 不乐观改写任一分页 cache；成功或对账确认目标已达成后失效 `qk.rulesRoot(projectId)` 下全部 filter 变体 |
-| 章节列表 | stale 15s；M1 固定 50 条、cursor 只进 infinite pageParam | create / generate done / review / decision / publish / revert 后按契约 invalidate 当前项目 list |
-| 章节详情 | stale 15s；`include_content` 显式进入 key | 详情变化时 prefix-invalidate `qk.chapterRoot(chapterId)` 下 false/true 两种模式；不得互相覆盖 |
-| L2 chapter draft | 仅在获授权的草稿查看、编辑或确认期间保留在内存，浏览器 `gcTime` 有界，SSR 仅本请求 | save 后更新版本与来源，discard/publish 后核实清理结果，revert/decision 后重新校验，退出清内存 |
-| version content by sha | immutable；`staleTime: Infinity` | sha 内容不可变，不主动失效 |
+| 数据                   | 默认策略                                                                           | Mutation 成功后                                                                                                    |
+| ---------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `authMe`               | stale 60s；401 不 retry                                                            | 登录成功、logout、session 过期都切换 session epoch并轮换整个 QueryClient identity、清 UI 状态；新 epoch 重新读取   |
+| 项目列表               | stale 30s；固定 20 条、cursor 只进 infinite pageParam                              | create 不 optimistic 插行；success/same-key replay 后 invalidate list                                              |
+| 项目详情               | stale 15s                                                                          | stage advance / patch 后 invalidate detail                                                                         |
+| Director messages      | stale 10s；以 `client_message_id` 追加/对账 optimistic user message                | send 成功、HTTP abort 或未知网络结果后 invalidate messages                                                         |
+| Director 输入草稿      | 同 session / 项目内存，跨视图交接；不持久化                                        | 确认本轮发送或用户清空后更新；session 轮换时清除                                                                   |
+| 大纲                   | stale 15s                                                                          | create/PATCH/delete 不乐观改写 tree；成功或对账确认目标已达成后失效并重读当前项目的 `qk.outlineTree(projectId)`    |
+| 规则                   | stale 15s；cursor 只进 infinite `pageParams`                                       | create/PATCH 不乐观改写任一分页 cache；成功或对账确认目标已达成后失效 `qk.rulesRoot(projectId)` 下全部 filter 变体 |
+| 章节列表               | stale 15s；M1 固定 50 条、cursor 只进 infinite pageParam                           | create / generate done / review / decision / publish / revert 后按契约 invalidate 当前项目 list                    |
+| 章节详情               | stale 15s；`include_content` 显式进入 key                                          | 详情变化时 prefix-invalidate `qk.chapterRoot(chapterId)` 下 false/true 两种模式；不得互相覆盖                      |
+| L2 chapter draft       | 仅在获授权的草稿查看、编辑或确认期间保留在内存，浏览器 `gcTime` 有界，SSR 仅本请求 | save 后更新版本与来源，discard/publish 后核实清理结果，revert/decision 后重新校验，退出清内存                      |
+| version content by sha | immutable；`staleTime: Infinity`                                                   | sha 内容不可变，不主动失效                                                                                         |
 
 Retry 规则只作用于 query：只有 transport 在 `fetch` 自身尚未返回 HTTP `Response` 时包装的
 `ApiPreResponseNetworkError` 最多重试 1 次；裸 `TypeError` 不能证明失败阶段，response body/schema/程序错误与任何已经转换成
@@ -355,12 +365,14 @@ QueryClient 必须使用 `gcTime: Infinity`，不得为每个请求创建捕获 
 Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前选中 tab、局部筛选条件、编辑器本地 UI 状态。它类似进程自己的寄存器 / 栈帧，不是数据库缓存。
 
 允许：
+
 - `selectedChapterId`
 - `sidebarCollapsed`
 - `openDialog: "createProject" | "conflict" | "publish" | null`
 - `lastViewedWorkspaceTab`
 
 禁止：
+
 - 项目 / 章节 / 大纲 / 规则实体全文
 - `revision`、`draft_revision` 的权威值
 - auth user / tenant 的权威值
@@ -376,38 +388,38 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 
 每个业务页面至少实现 5 种状态：
 
-| 状态 | UI 行为 |
-|---|---|
-| loading | 显示稳定尺寸 skeleton，不让导航或主区跳动 |
-| empty | 提供当前页面最自然的下一步，例如创建项目 / 创建章节 |
-| error | 展示错误码映射文案 + `request_id` / `trace_id` 的短编号 |
-| unauthorized | 清理本地敏感 UI 状态，跳 `/login?next=currentPath` |
-| conflict | 展示服务端 `current` 与本地快照；动作必须按模块策略收口，禁止通用组件默认提供覆盖 |
+| 状态         | UI 行为                                                                           |
+| ------------ | --------------------------------------------------------------------------------- |
+| loading      | 显示稳定尺寸 skeleton，不让导航或主区跳动                                         |
+| empty        | 提供当前页面最自然的下一步，例如创建项目 / 创建章节                               |
+| error        | 展示错误码映射文案 + `request_id` / `trace_id` 的短编号                           |
+| unauthorized | 清理本地敏感 UI 状态，跳 `/login?next=currentPath`                                |
+| conflict     | 展示服务端 `current` 与本地快照；动作必须按模块策略收口，禁止通用组件默认提供覆盖 |
 
 ### 8.2 错误码处理
 
-| 错误码 | 前端处理 |
-|---|---|
-| `auth.session_expired` | 清 query cache 中的 auth 状态，跳登录页；保留 `next`。 |
-| `auth.session_already_active` | 只交 Auth feature 调一次 `auth/me` 恢复已有 session；不进通用 409 conflict UI，不重复 POST credentials。 |
-| `auth.csrf_invalid` | 仅持久 `auth_epoch` settled 且与请求 lease 相同时自动刷新 CSRF 并重试一次；epoch 变化则本地取消。 |
-| `request.validation_failed` | 表单字段能定位则 inline；不能定位则页面顶部错误。 |
-| `request.invalid_cursor` | 停止自动翻页，显示“列表状态已失效，请刷新”。 |
-| `*.not_found` | 对路由资源显示 404；对嵌套资源显示局部空态。 |
-| `*.revision_conflict` | 打开 conflict dialog；M1 Outline / Rule 只允许查看/复制本地快照或明确加载服务端版本，不提供一键覆盖、自动 retry / merge。章节草稿走下方独立策略。 |
-| `outline.has_children` | 保留节点与本地表单，refetch tree 并提示先自底向上删除；不得改成级联确认。 |
-| `chapter.draft_revision_conflict` | 暂停保存与发布，重读 Chapter 和 Draft，按[编辑器冲突流程](editor-and-author-mode.md)处理。 |
-| `chapter.draft_base_conflict` | 区分原始依据未知与已变化，保留各方并引导显式处理。 |
-| `chapter.git_ref_conflict` | 草稿保存或发布时版本已变，冻结输入，重读后由作者裁决。 |
-| `review.report_not_found` | 不猜测或替换报告；refetch 章节详情，若仍不存在则隐藏决策按钮并显示报告已不可用。 |
-| `review.report_stale` | 当前正文或最新报告已变化；立即 refetch 章节详情，禁止用旧报告自动重试决策。 |
-| `review.auto_request_not_found` | 浏览器不应创建该请求；refetch chapter/auto-review 状态并上报契约损坏，不生成新 review key。 |
-| `review.intent_requires_review` | 当前 Rule/创作意图基线有新 revision；强制开启“保存后重新审核”，refetch Rule 后由用户再次确认 L3 操作。 |
-| `director.turn_in_progress` | 当前主 turn 尚未完成；移除未落库 optimistic 项，refetch 后由用户显式重试，不能自动循环。 |
-| `director.turn_superseded` | 当前回复已被后到消息或阶段推进 fence 掉；refetch 主会话/项目，不用原 key 自动重试。 |
-| `director.message_id_conflict` | 本地消息身份与服务端冲突；refetch 对账并上报，不覆盖既有消息。 |
-| `quota.*` | 阻塞新 LLM 操作，显示配额已达上限（日 token / 项目月成本）；M1 不跳 billing 页。 |
-| `llm.gateway_circuit_tripped` | 普通熔断显示稍后重试且不自动循环；`params.scope='task'` 时先 refetch 章节，用户再次生成必须使用新幂等 key。 |
+| 错误码                            | 前端处理                                                                                                                                          |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auth.session_expired`            | 清 query cache 中的 auth 状态，跳登录页；保留 `next`。                                                                                            |
+| `auth.session_already_active`     | 只交 Auth feature 调一次 `auth/me` 恢复已有 session；不进通用 409 conflict UI，不重复 POST credentials。                                          |
+| `auth.csrf_invalid`               | 仅持久 `auth_epoch` settled 且与请求 lease 相同时自动刷新 CSRF 并重试一次；epoch 变化则本地取消。                                                 |
+| `request.validation_failed`       | 表单字段能定位则 inline；不能定位则页面顶部错误。                                                                                                 |
+| `request.invalid_cursor`          | 停止自动翻页，显示“列表状态已失效，请刷新”。                                                                                                      |
+| `*.not_found`                     | 对路由资源显示 404；对嵌套资源显示局部空态。                                                                                                      |
+| `*.revision_conflict`             | 打开 conflict dialog；M1 Outline / Rule 只允许查看/复制本地快照或明确加载服务端版本，不提供一键覆盖、自动 retry / merge。章节草稿走下方独立策略。 |
+| `outline.has_children`            | 保留节点与本地表单，refetch tree 并提示先自底向上删除；不得改成级联确认。                                                                         |
+| `chapter.draft_revision_conflict` | 暂停保存与发布，重读 Chapter 和 Draft，按[编辑器冲突流程](editor-and-author-mode.md)处理。                                                        |
+| `chapter.draft_base_conflict`     | 区分原始依据未知与已变化，保留各方并引导显式处理。                                                                                                |
+| `chapter.git_ref_conflict`        | 草稿保存或发布时版本已变，冻结输入，重读后由作者裁决。                                                                                            |
+| `review.report_not_found`         | 不猜测或替换报告；refetch 章节详情，若仍不存在则隐藏决策按钮并显示报告已不可用。                                                                  |
+| `review.report_stale`             | 当前正文或最新报告已变化；立即 refetch 章节详情，禁止用旧报告自动重试决策。                                                                       |
+| `review.auto_request_not_found`   | 浏览器不应创建该请求；refetch chapter/auto-review 状态并上报契约损坏，不生成新 review key。                                                       |
+| `review.intent_requires_review`   | 当前 Rule/创作意图基线有新 revision；强制开启“保存后重新审核”，refetch Rule 后由用户再次确认 L3 操作。                                            |
+| `director.turn_in_progress`       | 当前主 turn 尚未完成；移除未落库 optimistic 项，refetch 后由用户显式重试，不能自动循环。                                                          |
+| `director.turn_superseded`        | 当前回复已被后到消息或阶段推进 fence 掉；refetch 主会话/项目，不用原 key 自动重试。                                                               |
+| `director.message_id_conflict`    | 本地消息身份与服务端冲突；refetch 对账并上报，不覆盖既有消息。                                                                                    |
+| `quota.*`                         | 阻塞新 LLM 操作，显示配额已达上限（日 token / 项目月成本）；M1 不跳 billing 页。                                                                  |
+| `llm.gateway_circuit_tripped`     | 普通熔断显示稍后重试且不自动循环；`params.scope='task'` 时先 refetch 章节，用户再次生成必须使用新幂等 key。                                       |
 
 ### 8.3 状态枚举处理
 
@@ -468,13 +480,13 @@ idle -> connecting -> streaming -> committing_git -> updating_chapter -> complet
 
 M1 generate 动作矩阵：
 
-| Chapter 状态 | UI 动作 |
-|---|---|
-| `BACKLOG` | 无工作稿时显示“生成章节”，以当前 chapter revision + 用户选择的非空 Rule revision 创建新 `chapter.generate` key/task。 |
-| `REVISING` | 无工作稿时可“按本章安排重新生成”。作者也可直接手改。 |
-| `DRAFTING.paused` | 无工作稿时显示“重新生成”，使用当前 durable Chapter/Rule 基线创建新 key/task；文案不得写“继续/恢复”，也不带入旧 chunk。 |
-| `DRAFTING.streaming` | 只显示进度与“停止接收”；generate 禁用，停止接收仅 abort 本地 reader。 |
-| `REVIEWING / USER_REVIEW / APPROVED / BLOCKED` | 不显示 generate；分别走审核、用户决策、终态或上游修复入口。 |
+| Chapter 状态                                   | UI 动作                                                                                                                |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `BACKLOG`                                      | 无工作稿时显示“生成章节”，以当前 chapter revision + 用户选择的非空 Rule revision 创建新 `chapter.generate` key/task。  |
+| `REVISING`                                     | 无工作稿时可“按本章安排重新生成”。作者也可直接手改。                                                                   |
+| `DRAFTING.paused`                              | 无工作稿时显示“重新生成”，使用当前 durable Chapter/Rule 基线创建新 key/task；文案不得写“继续/恢复”，也不带入旧 chunk。 |
+| `DRAFTING.streaming`                           | 只显示进度与“停止接收”；generate 禁用，停止接收仅 abort 本地 reader。                                                  |
+| `REVIEWING / USER_REVIEW / APPROVED / BLOCKED` | 不显示 generate；分别走审核、用户决策、终态或上游修复入口。                                                            |
 
 一次 generate 点击冻结 `chapter_revision + rule_id + rule_revision + model_override=null`、`chapter.generate:<uuidv7>`、
 trace 与完整 body。BACKLOG、REVISING 与已知 `DRAFTING.paused` 的每次明确点击都是新 operation；点击后 Rule/current Chapter
@@ -535,11 +547,11 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - Auth feature 用 `nm.auth_epoch` 持久 marker 协调 tab。每次 login/logout 在 fetch 前写新的 transitioning epoch；本 tab同步失效，其他 tab 的
   `storage` handler 立即遮住旧 UI、关闭业务 admission、abort 请求/SSE/CSRF、先 checkpoint 可恢复 L1，再清 Query/Zustand/内存 L2
   与 token，但在 marker settled 前不 reload 成旧 cookie 对应页面。发起方完成 auth/me 后以 epoch_id 条件提交 settled，其他 tab 才
-  reload；login owner/结果 unknown 可用 auth/me 收敛实际登录态，logout unknown 保持 transitioning/logout_pending，仅允许继续退出。
+  reload。登录结果未知时可用 auth/me 收敛实际登录态。退出结果未知时保持 transitioning/logout_pending，按持久原因恢复。
   `storage` 事件不承担唯一正确性：所有 transport continuation、`focus`、`pageshow` 都回读 marker。
 - transition 在同源 transition lock 的 exclusive ownership 内覆盖 cookie barrier、lifecycle fetch 与 auth/me；login unknown 可在同 transition 内对账后 settled，
-  logout unknown 保留 kind=logout 的 transitioning marker，只能持相同 epoch ownership 继续退出。owner 崩溃后的页面不得自行改写
-  settled：login 可显式 auth/me 恢复，logout 只提供“继续退出”。并发 transition 的败方必须在任何 auth HTTP 前 fail closed。
+  退出结果未知时保留原标记。owner 崩溃后页面不得自行改写 settled。登录与过期只核对 auth/me，主动退出只续办原轮次，旧版须本人确认。
+  并发 transition 的败方必须在任何 auth HTTP 前 fail closed。
 - 登录 POST 成功或网络结果未知时都不能直接把表单响应当成应用登录态：先清旧内存 CSRF token，再调用
   `GET /api/v1/auth/me` 对账。读到有效 user/tenant 才建立新 epoch并跳 `next` 或 `/projects`；401 则回到可重试表单，
   不盲目再次 POST credentials 生成额外 session。明确凭证/provider 失败不得清除另一个仍有效 epoch 的缓存或伪造跳转。
@@ -598,13 +610,13 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 **M1a H06 #600 已确认。** 在 Linux 原站「设置」下将「账号管理」与「连接新电脑」分开。仅[有资格的管理员](../cross-cutting/security-boundary.md#写作机本机签发设置码)可见签发区。固定展示当前账号与工作空间，不允许输入其他邮箱。
 
-| 状态 | 作者可见操作 |
-|---|---|
-| 未签发 | 点击「生成一次性设置码」，核对账号和空间后明确确认 |
-| 签发成功 | 仅本次响应展示明文。码与本地截止时间分行，提示「仅用于首次设置密码，不会连接设备或分享作品」。不自动复制，不进通知。关闭、离开、换账号或空间、注销、到期后清空 |
-| 已关闭或过期 | 只显示状态和截止时间。点击「重新生成」前说明旧码将失效，须再次确认 |
-| 已设密 | 显示「密码已设置」，引导直接登录，不能签发或重置密码 |
-| 结果未明或页面过期 | 禁止连点和自动重发。重新查询状态。未拿到明文时由本人决定是否补发。切换身份后丢弃旧响应 |
+| 状态               | 作者可见操作                                                                                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 未签发             | 点击「生成一次性设置码」，核对账号和空间后明确确认                                                                                                             |
+| 签发成功           | 仅本次响应展示明文。码与本地截止时间分行，提示「仅用于首次设置密码，不会连接设备或分享作品」。不自动复制，不进通知。关闭、离开、换账号或空间、注销、到期后清空 |
+| 已关闭或过期       | 只显示状态和截止时间。点击「重新生成」前说明旧码将失效，须再次确认                                                                                             |
+| 已设密             | 显示「密码已设置」，引导直接登录，不能签发或重置密码                                                                                                           |
+| 结果未明或页面过期 | 禁止连点和自动重发。重新查询状态。未拿到明文时由本人决定是否补发。切换身份后丢弃旧响应                                                                         |
 
 Windows 只保留首次设密和日常登录。没有设置码时指向写作机管理员的「设置 → 账号管理」。区分设置码、设备配对码与兼容流程的作品分享码。补发不要求重新配对。
 
@@ -616,17 +628,22 @@ Windows 只保留首次设密和日常登录。没有设置码时指向写作机
 
 **本地浏览器会话。** 由同一临时来源下的活动页面共享 Worker。现有 `apps/web/src/api/client.ts` 采用 Cookie 凭据，已有登录切换协调与 fetch 流解析。保留原站传输，回环模式在统一请求层接入[独立会话适配](../backend/api/m1-api-contract.md#windows-浏览器跨机工作台)。逐项覆盖登录、CSRF 刷新、重试、注销、文件操作和 SSE，禁止部分入口绕过适配。Worker 只接受同源应用约定的操作，转发经筛选的响应和事件，不将登录引用交给组件。切账号、注销、换机和失联时停止旧请求并清空受限视图。重连先取无敏感内容的当前入口状态，重新验证身份和版本，再让本人决定如何处理未保存内容。旧页不得把草稿或登录请求自动发往重占端口的进程。
 
+**失联判定与恢复（#348）。** 以 Worker 为共同发送关口。连接或响应体读取失败、网关确认失联，立即停止原代次的流及排队作业，清除引用和防伪证明，拒绝后续旧页面的自动保存、重新登录和重放。通知同一工作台的页面按已有隔离流程尽力保全草稿、遮住旧内容。提示从托盘重开新来源，再核实身份、版本和未明操作。不能确认已保存时明确提示。不得据此注销或收回单书委托。区分调用者取消、业务拒绝和连接失败，分享码 401、争锁 423 等不得使有效登录失效。原站 Cookie 登录不变。
+
+- 同一来源的任一页面发起登录核验，须在放行下一项受限请求前确认核验结果。仅收到 200 不足以证明身份。登录核验响应不完整、JSON 损坏或不满足现有 `AuthMeResponseSchema` 时，旧页面也不得继续发稿。核验失败与明确未登录分开处理，后者保留正常登录入口，旧编辑不得借匿名引用发出。
+- 验收时，确保第一项保存已经进入 Worker 队列，再让核验返回。第二项保存由原页在核验完成后发起。分别检查请求是否发出、携带何种引用以及服务端是否发生写入。身份核验成功时应正常放行。身份无法核实或已失效时，两项保存都应在发出前被拦截，服务端原稿保持不变。
+
 **验收清单。** 以本节 §3 路由、`apps/web/app`、`apps/web/src/features` 和对应写作机路由为基线，锁定同一发布版本，对照本机和跨机的页面、动作、请求、持久化结果和实时行为。下表列最少检查，不代表实测已通过。签收时导出全部已交付作者功能逐项映射，漏项或跨机退化阻塞签收。尚未实现的功能记录版本和依据，不要求 M1b 角色、M1c 图谱合并、M2 完整图谱可视化提前交付。
 
-| 现有入口 | Windows 实际操作与核对 |
-|---|---|
-| 登录与作品管理 | 无单书授权时登录，列出本人作品、翻页、新建虚构作品、打开、返回再进入。跨空间同名书不可混淆。主动退出、自然失效、重新登录分别验 |
-| 灵感与 Director | 发送一条样书消息，核对回复与重开后的历史，满足前置后由本人推进阶段。失败、断线后不重复发送或计费 |
-| 大纲与章节规则 | 创建父子节点，编辑、保存、调整顺序、重开核对，删除测试叶子。查看与编辑规则，核对已有细纲及确认状态 |
-| 章节与正文 | 创建章节、编辑工作稿，等待服务端确认，核对版本与重开后的文字、段落。另一页面改写时展示冲突，未保存文本不可被覆盖。另验放弃修改与候选采纳 |
-| 生成与实时更新 | 观察 Writer SSE 首段、中间进度、完成及错误，确认未被网关缓冲到末尾。中断时区分局部结果与已保存工作稿，重连查服务端状态。其他页面沿用原刷新、查询失效与回读机制，不假定均有推送 |
-| 审核与版本 | 查看真实样书审核结果和对应稿件，记录作者决定，按现有条件发布。打开版本列表与历史正文，确认恢复测试版本，重开核对历史保留和当前正文。仅验现有 Web 审核能力 |
-| 外部助手 | 从托盘直达申请，拒绝一次、另笔批准只读一次，核对设备、账号空间、作品、材料、动作和截止。浏览器管理延长、结束，托盘回读、MCP 实际权限同步。核对旧版工作台功能和申请直达路径裁决一致 |
+| 现有入口        | Windows 实际操作与核对                                                                                                                                                             |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 登录与作品管理  | 无单书授权时登录，列出本人作品、翻页、新建虚构作品、打开、返回再进入。跨空间同名书不可混淆。主动退出、自然失效、重新登录分别验                                                     |
+| 灵感与 Director | 发送一条样书消息，核对回复与重开后的历史，满足前置后由本人推进阶段。失败、断线后不重复发送或计费                                                                                   |
+| 大纲与章节规则  | 创建父子节点，编辑、保存、调整顺序、重开核对，删除测试叶子。查看与编辑规则，核对已有细纲及确认状态                                                                                 |
+| 章节与正文      | 创建章节、编辑工作稿，等待服务端确认，核对版本与重开后的文字、段落。另一页面改写时展示冲突，未保存文本不可被覆盖。另验放弃修改与候选采纳                                           |
+| 生成与实时更新  | 观察 Writer SSE 首段、中间进度、完成及错误，确认未被网关缓冲到末尾。中断时区分局部结果与已保存工作稿，重连查服务端状态。其他页面沿用原刷新、查询失效与回读机制，不假定均有推送     |
+| 审核与版本      | 查看真实样书审核结果和对应稿件，记录作者决定，按现有条件发布。打开版本列表与历史正文，确认恢复测试版本，重开核对历史保留和当前正文。仅验现有 Web 审核能力                          |
+| 外部助手        | 从托盘直达申请，拒绝一次、另笔批准只读一次，核对设备、账号空间、作品、材料、动作和截止。浏览器管理延长、结束，托盘回读、MCP 实际权限同步。核对旧版工作台功能和申请直达路径裁决一致 |
 
 **断线与未保存内容。** 保存中断显示「未确认」，保留页面内存中的本地文本与原依据，禁止用空响应、迟到结果或重新加载静默覆盖。仅在原入口仍受控时保持原页面，重连后先核对实例、登记、账号、空间、作品与版本，按原操作号查明写入再允许继续。版本冲突由作者选择处理。流式请求遵循[现有 SSE 契约](#9-sse-消费契约)，不得凭断线自动再发生成。参考 [HTML 事件流](https://html.spec.whatwg.org/multipage/server-sent-events.html)，仅对已有续传契约使用事件游标。关闭页面前有未保存内容时明确提示风险，不承诺浏览器进程崩溃后恢复内存文本。
 

@@ -5,6 +5,7 @@
  */
 
 import { AuthMeResponseSchema, type AuthMeResponse, type UUIDv7 } from "@narrative-maestro/shared";
+import type { AuthLogoutReason } from "../../api/auth-epoch.ts";
 
 export type AuthAnonymousReason = "initial" | "login_failed" | "logout" | "session_expired";
 
@@ -37,13 +38,13 @@ export interface AuthLoginUnknownState {
 export interface AuthLogoutTransitioningState {
   readonly kind: "logout_transitioning";
   readonly epochId: UUIDv7;
-  readonly reason: "logout" | "session_expired";
+  readonly reason: AuthLogoutReason;
 }
 
 export interface AuthLogoutPendingState {
   readonly kind: "logout_pending";
   readonly epochId: UUIDv7;
-  readonly reason: "logout" | "session_expired";
+  readonly reason: AuthLogoutReason;
   readonly error: unknown;
 }
 
@@ -77,6 +78,7 @@ export type AuthSessionEvent =
       type: "resume_pending";
       epochId: UUIDv7;
       transitionKind: "login" | "logout";
+      reason: AuthLogoutReason | undefined;
       error: unknown;
     }>
   | Readonly<{ type: "login_validation_failed"; error: unknown }>
@@ -84,13 +86,13 @@ export type AuthSessionEvent =
   | Readonly<{
       type: "begin_logout";
       epochId: UUIDv7;
-      reason: "logout" | "session_expired";
+      reason: AuthLogoutReason;
     }>
   | Readonly<{ type: "login_unknown"; epochId: UUIDv7; error: unknown }>
   | Readonly<{
       type: "logout_pending";
       epochId: UUIDv7;
-      reason: "logout" | "session_expired";
+      reason: AuthLogoutReason;
       error: unknown;
     }>
   | Readonly<{ type: "authenticated"; session: unknown }>
@@ -164,14 +166,15 @@ export function reduceAuthSessionState(
           : invalidTransition(current, event);
       case "resume_pending":
         if (current.kind !== "booting") return invalidTransition(current, event);
-        return event.transitionKind === "login"
-          ? registerState({ kind: "login_unknown", epochId: event.epochId, error: event.error })
-          : registerState({
-              kind: "logout_pending",
-              epochId: event.epochId,
-              reason: "logout",
-              error: event.error
-            });
+        if (event.transitionKind === "login" && !event.reason)
+          return registerState({ kind: "login_unknown", epochId: event.epochId, error: event.error });
+        if (event.transitionKind !== "logout" || !event.reason) return invalidTransition(current, event);
+        return registerState({
+          kind: "logout_pending",
+          epochId: event.epochId,
+          reason: event.reason,
+          error: event.error
+        });
       case "login_validation_failed":
         return current.kind === "anonymous"
           ? registerState({ kind: "anonymous", reason: "login_failed", error: event.error })

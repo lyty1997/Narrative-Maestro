@@ -16,6 +16,8 @@ import {
   AuthEpochChangedError,
   AuthEpochUnavailableError,
   AuthTransitionSupersededError,
+  logoutReason,
+  type AuthLogoutReason,
   type AuthEpochCoordinator,
   type AuthEpochMarker,
   type AuthTransitionCapability,
@@ -75,7 +77,7 @@ export interface AuthSessionController {
   login(credentials: unknown): Promise<void>;
   logout(): Promise<void>;
   resumeLogin(): Promise<void>;
-  resumeLogout(): Promise<void>;
+  resumeLogout(confirmation?: "confirm_legacy"): Promise<void>;
   handleSessionExpired(error: unknown): Promise<void>;
   registerCheckpointConsumer(consumer: AuthTransitionCheckpointConsumer): () => void;
   registerMemoryConsumer(consumer: AuthTransitionMemoryConsumer): () => void;
@@ -129,9 +131,13 @@ function settledSession(input: unknown): Readonly<AuthMeResponse> {
   });
 }
 
-function pendingMarkerError(kind: AuthTransitionKind): AuthReconcileContractError {
+function pendingMarkerError(reason: AuthLogoutReason | undefined): AuthReconcileContractError {
   return new AuthReconcileContractError(
-    kind === "login" ? "检测到未收敛的登录；只能继续 auth/me 对账" : "检测到未收敛的退出；只能继续幂等 logout"
+    reason === "legacy"
+      ? "旧版无法区分退出和登录过期，请确认是否退出并收回授权"
+      : reason === "logout"
+        ? "上次退出尚未确认，请继续原来的退出操作"
+        : "需要重新核对登录状态"
   );
 }
 
@@ -151,7 +157,6 @@ export function createAuthSessionController(
   let startPromise: Promise<void> | undefined;
   let activeAuthOperation: Promise<void> | undefined;
   let pendingKind: AuthTransitionKind | undefined;
-  let pendingLogoutReason: "logout" | "session_expired" = "logout";
   let ownedEpochId: UUIDv7 | undefined;
   let initializingCoordinator = true;
   let stopped = false;
@@ -286,7 +291,7 @@ export function createAuthSessionController(
           : {
               type: "begin_logout",
               epochId: marker.epoch_id,
-              reason: pendingLogoutReason
+              reason: logoutReason(marker) ?? "legacy"
             }
       );
       void ensureIsolation(marker.epoch_id);
@@ -350,7 +355,7 @@ export function createAuthSessionController(
   const reconcileLogout = async (
     capability: AuthTransitionCapability,
     context: RequestContext,
-    reason: "logout" | "session_expired"
+    reason: AuthLogoutReason
   ): Promise<void> => {
     try {
       const session = await gateway.reconcile(context, capability);
@@ -369,7 +374,7 @@ export function createAuthSessionController(
       if (isOwnershipLoss(error)) throw error;
       if (isAuthContractFailure(error)) throw error;
       if (isSessionExpired(error)) {
-        cacheAnonymous(capability, reason === "logout" ? "logout" : "session_expired");
+        cacheAnonymous(capability, reason === "session_expired" ? "session_expired" : "logout");
         return;
       }
       transition({ type: "logout_pending", epochId: capability.epochId, reason, error });
@@ -423,23 +428,28 @@ export function createAuthSessionController(
 
   const performLogout = async (
     epochId: UUIDv7 | undefined,
-    reason: "logout" | "session_expired",
-    skipLifecycle: boolean
+    reason: AuthLogoutReason,
+    confirmation?: "confirm_legacy"
   ): Promise<void> => {
     pendingKind = "logout";
-    pendingLogoutReason = reason;
     const context = operationContext(createTraceId());
     const operation = async (capability: AuthTransitionCapability): Promise<void> => {
-      if (capability.kind !== "logout") throw new AuthTransitionSupersededError();
+      if (capability.kind !== "logout" || capability.logoutReason !== reason)
+        throw new AuthTransitionSupersededError();
       ownedEpochId = capability.epochId;
       if (epochId !== undefined) {
         transition({ type: "begin_logout", epochId: capability.epochId, reason });
       }
       await ensureIsolation(capability.epochId);
-      if (state.kind !== "logout_transitioning" || state.epochId !== capability.epochId) {
+      capability.assertOwned();
+      if (
+        state.kind !== "logout_transitioning" ||
+        state.epochId !== capability.epochId ||
+        state.reason !== reason
+      ) {
         throw new AuthTransitionSupersededError();
       }
-      if (!skipLifecycle) {
+      if (reason !== "session_expired") {
         try {
           await gateway.logout(context, capability);
         } catch (error: unknown) {
@@ -461,13 +471,13 @@ export function createAuthSessionController(
 
     try {
       if (epochId === undefined) {
-        await coordinator.runTransition("logout", operation);
+        if (reason === "legacy") throw new AuthTransitionSupersededError();
+        await coordinator.runTransition(reason, operation);
       } else {
-        await coordinator.resumeTransition(epochId, operation);
+        await coordinator.resumeTransition(epochId, operation, confirmation);
       }
     } finally {
       pendingKind = undefined;
-      pendingLogoutReason = "logout";
       ownedEpochId = undefined;
     }
   };
@@ -523,7 +533,8 @@ export function createAuthSessionController(
         type: "resume_pending",
         epochId: marker.epoch_id,
         transitionKind: marker.kind,
-        error: pendingMarkerError(marker.kind)
+        reason: logoutReason(marker),
+        error: pendingMarkerError(logoutReason(marker))
       });
       return;
     }
@@ -594,7 +605,7 @@ export function createAuthSessionController(
 
     logout(): Promise<void> {
       if (state.kind !== "authenticated" || stopped) return Promise.resolve();
-      return runExclusive(() => performLogout(undefined, "logout", false));
+      return runExclusive(() => performLogout(undefined, "logout"));
     },
 
     resumeLogin(): Promise<void> {
@@ -603,17 +614,18 @@ export function createAuthSessionController(
       return runExclusive(() => performResumeLogin(epochId));
     },
 
-    resumeLogout(): Promise<void> {
+    resumeLogout(confirmation?: "confirm_legacy"): Promise<void> {
       if (state.kind !== "logout_pending" || stopped) return Promise.resolve();
       const { epochId, reason } = state;
-      return runExclusive(() => performLogout(epochId, reason, reason === "session_expired"));
+      if ((reason === "legacy") !== (confirmation === "confirm_legacy")) return Promise.resolve();
+      return runExclusive(() => performLogout(epochId, reason, confirmation));
     },
 
     handleSessionExpired(): Promise<void> {
       if (stopped) return Promise.resolve();
       if (activeAuthOperation !== undefined) return activeAuthOperation;
       if (state.kind !== "authenticated") return Promise.resolve();
-      return runExclusive(() => performLogout(undefined, "session_expired", true));
+      return runExclusive(() => performLogout(undefined, "session_expired"));
     },
 
     registerCheckpointConsumer(consumer): () => void {

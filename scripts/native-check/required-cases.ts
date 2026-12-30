@@ -137,11 +137,22 @@ const unit = {
     "#241 Writer 流的唯一接收者 收到 done 后即使底层连接不主动结束也释放 reader"
   ),
   "web/auth-feature-api": suite(
-    3,
+    4,
+    "Auth feature typed API 过期核对凭证也不能直接发送注销",
     "Auth feature typed API 工作台由原退出轮次跨消息端口续办，后续对账失败不再发送注销"
   ),
+  "web/auth-components": suite(
+    12,
+    "Auth components 换页恢复 session_expired 只显示对应的确认动作",
+    "Auth components 换页恢复 legacy 只显示对应的确认动作"
+  ),
   "web/auth-session-controller": suite(
-    19,
+    24,
+    "Auth session controller 被动过期首次核验断线，换页后只核对登录 有效",
+    "Auth session controller 被动过期首次核验断线，换页后只核对登录 失效",
+    "Auth session controller 主动退出换页只续办原轮次",
+    "Auth session controller 旧版退出中必须本人明确选择收回授权",
+    "Auth session controller 同轮过期原因被替换时不能提交稳定态或注销",
     "Auth session controller 工作台失去原登录引用时，匿名 401 不能证明主动退出成功",
     "Auth session controller 被动过期的对账断线后只复核登录，不主动注销原委托"
   ),
