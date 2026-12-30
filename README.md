@@ -390,4 +390,6 @@ pnpm coverage:m1 db
 
 ## 许可证
 
-仓库目前未提供许可证文件；有关使用和分发，请联系项目维护者。
+Narrative Maestro 采用 [GNU Affero 通用公共许可证](LICENSE)（`AGPL-3.0-or-later`）。你可以选择遵循第 3 版或自由软件基金会发布的任何后续版本。
+
+仓库中另有许可声明的第三方组件保留各自的许可证。

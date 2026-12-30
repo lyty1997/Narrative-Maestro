@@ -1,6 +1,7 @@
 {
   "name": "@narrative-maestro/web",
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "exec bash ../../scripts/dev.sh web",
