@@ -4,7 +4,7 @@
  * 文件摘要：组合独立账本、双包目录和两端签名，核对交叉放行、停止与同号清退。
  */
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -27,7 +27,7 @@ import {
 import { initializeDesktopClaims } from "../../scripts/cross-machine/lab-desktop.ts";
 import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
-import { cleanupHash } from "../../scripts/cross-machine/lab-soak.ts";
+import { collectDesktop } from "../../scripts/cross-machine/managed-desktop-collection.ts";
 import {
   stageDesktop,
   startDesktop,
@@ -414,9 +414,22 @@ function pair() {
 }
 
 const steps = ["prepare", "launch", "freeze", "remove", "remove", "archive", "release"];
-it.each(["writer", "desktop"] as const)(
-  "%s 先选版和启动，各一次；乙先登记仍按甲乙退役，两端原号回收只结算一次",
-  async (first) => {
+it.each([
+  "writer",
+  "desktop",
+  "residue",
+  "lost",
+  "active",
+  "intent",
+  "retired",
+  "stage",
+  "both-lost"
+] as const)(
+  "%s 场景中乙先登记仍按甲乙退役，只有已核清的两端原号回收才能结算一次",
+  // 同一用例需要多次落盘、重开 SQLite 和重验两份包，只放宽测试框架的整例时限。
+  { timeout: 30000 },
+  async (scenario) => {
+    const first = scenario === "desktop" ? "desktop" : "writer";
     const f = pair();
     const earlier = first === "desktop" ? f.selectDesktop() : undefined;
     const writer = await f.selectWriter();
@@ -449,29 +462,91 @@ it.each(["writer", "desktop"] as const)(
       archiveVerified: true
     });
     expect(await f.writer.collect(collect)).toEqual(origin);
-    // 168 的卸载和现场读回由实机另验，这里构造对应的独立签名回执。
-    const report = {
-      devices: f.devices,
-      stopped: true,
-      remaining: 0,
-      unresolved: 0,
-      a: "revoked",
-      b: "restored",
-      uninstalled: 2
+    const cleanupInput = {
+      ...f.prepared,
+      start: f.command("start"),
+      retire,
+      retired,
+      collect,
+      writer: origin
     };
-    const receipt = signLabRecord(
-      "desktop",
-      {
-        ...binding,
-        run,
-        action: "collect",
-        command: op.commandHash,
-        request: op.requestHash,
-        result: "done",
-        evidence: cleanupHash("desktop", report)
-      },
-      keys.desktop.privateKey
-    );
+    const host = f.client(collect);
+    const root = join(host.base, "runs", run);
+    const intent = join(host.privateDir, "lab-desktop", run + ".collecting");
+    const job = { run, build: op.claim.build, round: op.claim.round };
+    const devices = f.devices;
+    const stopped = { ...job, devices, drivers: 0, unresolved: 0, a: "revoked", b: "restored" };
+    const cleaned = { ...job, devices, drivers: 0, unresolved: 0, uninstalled: 2, tasks: 0, remaining: 0 };
+    const uninstall = vi.fn(async () => {
+      // 仅模拟两个普通账号的安装器退出，受管组件需自行核清所有留存文件。
+      expect(JSON.parse(readFileSync(join(root, "retired.json"), "utf8"))).toEqual({ ...job, devices });
+      if (scenario === "lost" || scenario === "both-lost") throw new Error("uninstall response lost");
+      if (scenario === "residue") writeFileSync(join(root, "nm-lab-b", "unknown"), "fixture");
+      if (scenario === "intent") writeFileSync(intent, "0".repeat(64));
+      if (scenario === "retired")
+        writeFileSync(
+          join(root, "retired.json"),
+          JSON.stringify({ ...job, devices: [...devices].reverse() })
+        );
+      if (scenario === "stage") writeFileSync(join(root, "stage.json"), "{}");
+      await Promise.resolve();
+    });
+    const agent = {
+      stopped: () => stopped,
+      result: () => (scenario === "active" ? { ...cleaned, tasks: 1 } : cleaned),
+      uninstall
+    };
+    const issue = () => collectDesktop(host, cleanupInput, agent);
+    const progress = (key: "a" | "b", bound: string | undefined) => {
+      const dir = join(root, "nm-lab-" + key);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "progress.json"), JSON.stringify({ ...job, key, stage: stopped[key], bound }));
+    };
+    await expect(collectDesktop(host, { ...cleanupInput, retired: origin.receipt }, agent)).rejects.toThrow();
+    await expect(
+      collectDesktop(host, { ...cleanupInput, writer: { ...origin, receipt: retired } }, agent)
+    ).rejects.toThrow();
+    progress("a", devices[1]);
+    progress("b", devices[0]);
+    await expect(issue()).rejects.toThrow();
+    progress("a", undefined);
+    progress("b", devices[1]);
+    await expect(issue()).rejects.toThrow();
+    progress("a", devices[0]);
+    for (const name of ["nm-lab-a", "nm-lab-b"]) writeFileSync(join(root, name, "client.pem"), "fixture");
+    writeFileSync(join(root, "verifier-ms"), "0");
+    writeFileSync(join(root, "server.pem"), "fixture");
+    await expect(
+      collectDesktop(host, cleanupInput, { ...agent, stopped: () => ({ ...stopped, drivers: 1 }) })
+    ).rejects.toThrow();
+    expect(uninstall).not.toHaveBeenCalled();
+    if (scenario !== "writer" && scenario !== "desktop") {
+      await expect(issue()).rejects.toThrow();
+      if (scenario === "both-lost") {
+        rmSync(intent);
+        rmSync(join(root, "retired.json"));
+      }
+      await expect(issue()).rejects.toThrow();
+      expect(uninstall).toHaveBeenCalledTimes(1);
+      expect(readFileSync(join(root, "slot.json"), "utf8")).toBeTruthy();
+      if (scenario === "residue")
+        expect(readFileSync(join(root, "nm-lab-b", "unknown"), "utf8")).toBe("fixture");
+      expect(f.query()).toBe("hold");
+      return;
+    }
+    const { report, receipt } = await issue();
+    expect(await issue()).toEqual({ report, receipt });
+    const saved = readFileSync(intent);
+    if (scenario === "writer") rmSync(intent);
+    else writeFileSync(intent, "f".repeat(64));
+    await expect(issue()).rejects.toThrow();
+    expect(uninstall).toHaveBeenCalledTimes(1);
+    writeFileSync(intent, saved);
+    expect(await issue()).toEqual({ report, receipt });
+    await expect(
+      collectDesktop(host, cleanupInput, { ...agent, result: () => ({ ...cleaned, tasks: 1 }) })
+    ).rejects.toThrow();
+    expect(uninstall).toHaveBeenCalledTimes(1);
     const evidence = { writer: origin, desktop: { report, receipt } };
     expect(() => f.writer.finish(collect, { ...evidence, desktop: { report, receipt: desktop } })).toThrow();
     expect(() =>

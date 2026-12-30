@@ -28,7 +28,7 @@ export function initializeDesktopClaims(base: string, local: LabPolicy) {
       "CREATE TABLE policy(id INTEGER PRIMARY KEY CHECK(id=1), campaign TEXT NOT NULL, generation INTEGER NOT NULL) STRICT"
     );
     db.exec(
-      "CREATE TABLE claims(run TEXT PRIMARY KEY, request TEXT NOT NULL, checkpoint TEXT NOT NULL, stage TEXT NOT NULL, start TEXT) STRICT"
+      "CREATE TABLE claims(run TEXT PRIMARY KEY, request TEXT NOT NULL, checkpoint TEXT NOT NULL, stage TEXT NOT NULL, start TEXT, collect TEXT) STRICT"
     );
     db.prepare("INSERT INTO policy VALUES(1,?,?)").run(policy.campaign, policy.generation);
   });
@@ -88,9 +88,10 @@ export function takeDesktopAction(
     guard(current?.["campaign"] === local.campaign && current["generation"] === local.generation);
     guard(action.action === "stage" || action.action === "start");
     const prior = db
-      .prepare("SELECT request,checkpoint,stage,start FROM claims WHERE run=?")
+      .prepare("SELECT request,checkpoint,stage,start,collect FROM claims WHERE run=?")
       .get(op.claim.run);
     if (prior) {
+      guard(prior["collect"] === null);
       guard(prior["request"] === op.requestHash && prior["checkpoint"] === writer.checkpoint);
       const saved = prior[action.action];
       if (saved !== null) {
@@ -107,7 +108,7 @@ export function takeDesktopAction(
       guard(action.action === "stage");
       guard(
         db
-          .prepare("INSERT INTO claims VALUES(?,?,?,?,NULL)")
+          .prepare("INSERT INTO claims VALUES(?,?,?,?,NULL,NULL)")
           .run(op.claim.run, op.requestHash, writer.checkpoint, action.commandHash).changes === 1
       );
     }

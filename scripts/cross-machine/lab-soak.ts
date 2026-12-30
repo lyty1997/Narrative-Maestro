@@ -73,7 +73,7 @@ const cleanup = z.strictObject({
   remaining: z.literal(0),
   unresolved: z.literal(0)
 });
-const writerReport = cleanup.extend({
+export const writerReport = cleanup.extend({
   production: z.literal(true),
   workbench: z.literal(true),
   charged: z.literal(0),

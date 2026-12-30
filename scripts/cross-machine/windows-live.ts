@@ -47,10 +47,11 @@ async function main() {
   });
   const file = join(dir, "progress.json");
   guard(!inspect(file));
+  let bound: string | undefined;
   report = (s) => {
     guard(/^[a-z0-9-]{1,48}$/u.test(s));
     stage = s;
-    writeFileSync(file, JSON.stringify({ run, key, stage, build, round }), { flush: true });
+    writeFileSync(file, JSON.stringify({ run, key, stage, build, round, bound }), { flush: true });
   };
   const check: Check = async (name, action) => {
     report(name);
@@ -104,6 +105,7 @@ async function main() {
       const pending = pair(lab, lease, entry, input.pairing, key === "b", report, managed, wire.signal);
       input.pairing = "";
       const device = await pending;
+      if (managed) bound = digest(run + ":" + device.device);
       const request = digest(checkedBytes(join(dir, "client", "devices", device.device, "request.json")));
       wire.send(
         "paired",

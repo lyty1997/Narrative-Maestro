@@ -24,6 +24,7 @@ import {
   verifyFiles
 } from "../native/files.ts";
 import { digest, receipt, releaseFiles } from "../native/package.ts";
+import { verifyDesktopProgress } from "./desktop-progress.ts";
 
 // slot.json 与 retired.json 只能由控制端在运行目录写入。后者必须等 164 禁用回读和卷回收成功。
 const retired = z.strictObject({
@@ -83,6 +84,16 @@ function cleanup() {
   verifyFiles(version, release);
   const names = [receipt, "v" + release.version];
   const target = row.entry.target;
+  if (managed) {
+    guard(target?.kind === "ssh" && claim.devices.length === 2 && claim.devices[0] !== claim.devices[1]);
+    guard(claim.devices[user === "nm-lab-a" ? 0 : 1] === digest(run + ":" + target.device_id));
+    verifyDesktopProgress(
+      out,
+      { run, build, round },
+      user === "nm-lab-a" ? "a" : "b",
+      digest(run + ":" + target.device_id)
+    );
+  }
   const cleanupFiles: (() => void)[] = [];
   const cleanupDirs: string[] = [];
   step = "device";
