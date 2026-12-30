@@ -3,8 +3,8 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：在专用 Windows 来宾离线核验执行器、系统浏览器和未配对 EXE 的真实 stdio 契约。
  */
-import { execFileSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { installOffline } from "./desktop-background.ts";
 import { join } from "node:path";
 import { userInfo } from "node:os";
 import { chromium } from "playwright-core";
@@ -81,22 +81,7 @@ try {
       await desktopProbe(run, user, exe, dest, (stage) => {
         step = "desktop-" + stage;
       });
-    else {
-      // 用无密码的普通文件走离线安装，避免 Windows 管道类型识别差异。
-      const script = join(scratch, "offline.txt");
-      writeFileSync(script, ["6", dest, "0", "YES", ""].join("\n"), { flag: "wx" });
-      const fd = openSync(script, "r");
-      try {
-        execFileSync(exe, [], {
-          cwd: scratch,
-          windowsHide: true,
-          timeout: 60000,
-          stdio: [fd, "ignore", "ignore"]
-        });
-      } finally {
-        closeSync(fd);
-      }
-    }
+    else installOffline(exe, dest);
     const row = readRegistration(dest);
     guard(row && JSON.stringify(row.package) === JSON.stringify(release));
     for (const attempt of [1, 2]) {

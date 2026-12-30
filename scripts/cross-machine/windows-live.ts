@@ -101,7 +101,9 @@ async function main() {
       wire.send("installed");
       const input = codes.parse(await wire.read("codes"));
       report("pair");
-      const device = await pair(lab, lease, entry, input.pairing, key === "b", report, managed);
+      const pending = pair(lab, lease, entry, input.pairing, key === "b", report, managed, wire.signal);
+      input.pairing = "";
+      const device = await pending;
       const request = digest(checkedBytes(join(dir, "client", "devices", device.device, "request.json")));
       wire.send(
         "paired",

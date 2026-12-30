@@ -148,6 +148,7 @@ async function drive(
 export function trustedPackage(input: Inventory, claim: Owner, managed = false) {
   const lab = inventory.parse(input);
   const lease = owner.parse(claim);
+  if (managed) guard(lease.run === lease.slot);
   guard(
     lab.slot === lease.slot && lease.sha256 === lab.packages[lease.build] && lab.version === lease.version
   );
@@ -174,7 +175,12 @@ export async function install(
   const { dest, user, exe, release } = trustedPackage(lab, lease, managed);
   guard(!inspect(dest));
   checkInstallSpace(exe, release);
-  await drive(user, exe, { action: "install", dest }, report);
+  if (managed) {
+    const { checkBatchIdentity, installOffline } = await import("./desktop-background.ts");
+    checkBatchIdentity(user);
+    report?.("background-install");
+    installOffline(exe, dest);
+  } else await drive(user, exe, { action: "install", dest }, report);
   const row = readRegistration(dest);
   guard(
     row?.entry.target === null &&
@@ -193,7 +199,8 @@ export async function pair(
   code: string,
   manual: boolean,
   report?: (stage: string) => void,
-  managed = false
+  managed = false,
+  signal?: AbortSignal
 ): Promise<Device> {
   const { dest, user, release } = trustedPackage(lab, lease, managed);
   const before = readRegistration(dest);
@@ -204,7 +211,13 @@ export async function pair(
   );
   verifyFiles(dirname(before.path), before.package);
   guard(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/u.test(code));
-  await drive(user, before.path, { action: "pair", code, manual, writer: lab.writer }, report);
+  if (managed) {
+    guard(signal);
+    const { checkBatchIdentity, firstBackgroundPair } = await import("./desktop-background.ts");
+    checkBatchIdentity(user);
+    report?.("background-pair");
+    await firstBackgroundPair(before, lab.writer, code, signal);
+  } else await drive(user, before.path, { action: "pair", code, manual, writer: lab.writer }, report);
   const row = readRegistration(dest);
   guard(row?.entry.target?.kind === "ssh" && row.entry.entry_id === entry && row.path === before.path);
   const binary = release.files["narrative-maestro.exe"];
