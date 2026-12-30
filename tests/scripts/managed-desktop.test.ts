@@ -6,6 +6,8 @@
 import { generateKeyPairSync } from "node:crypto";
 import {
   existsSync,
+  copyFileSync,
+  readdirSync,
   renameSync,
   unlinkSync,
   linkSync,
@@ -39,6 +41,8 @@ import {
   type DesktopManager
 } from "../../scripts/cross-machine/managed-desktop.ts";
 import { verifyWindowsBuild } from "../../scripts/cross-machine/desktop-packages.ts";
+import { packageTotal } from "../../scripts/cross-machine/desktop-intake.ts";
+import { windowsInbox } from "../../scripts/cross-machine/desktop-inbox.ts";
 import { desktopRuntimeHash, desktopTask } from "../../scripts/cross-machine/managed-task.ts";
 import { cleanupHash } from "../../scripts/cross-machine/lab-soak.ts";
 
@@ -198,7 +202,7 @@ function fixture() {
     );
   const launch = vi.fn();
   const issue = (proof = origin()) => startDesktop(host(start), task, start, proof, launch);
-  const stageNow = () => stageDesktop(host(stage), task);
+  const stageNow = () => stageDesktop(host(stage), task, "sealed");
   return {
     root,
     collect: () => {
@@ -245,6 +249,122 @@ function fixture() {
     ledger
   };
 }
+
+it("两包共同计入 2 GiB 限额，清单 64 KiB 和每个文件 512 MiB 均不得越界", () => {
+  const limit = 512 * 1024 * 1024;
+  const total = packageTotal(limit * 3, win.setup, limit);
+  expect(total).toBe(limit * 4);
+  expect(() => packageTotal(total, win.client, 1)).toThrow();
+  expect(() => packageTotal(0, win.client, limit + 1)).toThrow();
+  expect(packageTotal(0, "manifest.json", 65536)).toBe(65536);
+  expect(() => packageTotal(0, "manifest.json", 65537)).toThrow();
+});
+
+it("固定收件程序拒绝其他目录，默认入口不能使用已封存的本机夹具代收", () => {
+  const f = transferred();
+  expect(() => windowsInbox.owners(f.inbox)).toThrow();
+  expect(() => stageDesktop(f.host(f.task.stage), f.task)).toThrow();
+  expect(existsSync(join(f.selected, "stage.json"))).toBe(false);
+  expect(f.launch).not.toHaveBeenCalled();
+});
+
+function transferred() {
+  const f = fixture();
+  const inbox = join(f.root, "transfer", "inbox");
+  mkdirSync(inbox, { recursive: true });
+  for (const build of ["windows", "linux"]) {
+    const dir = join(f.dir, build);
+    for (const file of readdirSync(dir))
+      copyFileSync(join(dir, file), join(inbox, f.op.claim.run + "." + build + "." + file));
+  }
+  const owners = vi.fn(() => true);
+  const receive = () => stageDesktop(f.host(f.task.stage), f.task, { owners });
+  return { ...f, inbox, receive, owners };
+}
+
+it("只从本轮平铺收件区接纳双包，原件丢失后原号只能读回已选结果", () => {
+  const f = transferred();
+  renameSync(f.dir, f.dir + "-offline");
+  const receipt = f.receive();
+  expect(f.owners).toHaveBeenCalledTimes(2);
+  renameSync(f.inbox, f.inbox + "-removed");
+  expect(f.receive()).toEqual(receipt);
+  expect(f.owners).toHaveBeenCalledTimes(2);
+  expect(f.issue()).toBe(true);
+  expect(f.launch).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  "wrong-user",
+  "changed-user",
+  "run",
+  "extra",
+  "hardlink",
+  "missing",
+  "cross",
+  "manifest",
+  "stop"
+] as const)("平铺收件 %s 拒绝后不签回执、不借用本机其他候选", (fault) => {
+  const f = transferred();
+  const source = join(f.inbox, f.op.claim.run + ".linux." + win.setup);
+  if (fault === "wrong-user") f.owners.mockReturnValue(false);
+  if (fault === "changed-user") f.owners.mockReturnValueOnce(true).mockReturnValue(false);
+  if (fault === "run") renameSync(source, join(f.inbox, "c".repeat(24) + ".linux." + win.setup));
+  if (fault === "extra") writeFileSync(join(f.inbox, "extra.exe"), "not listed");
+  if (fault === "hardlink") linkSync(source, join(f.root, "other"));
+  if (fault === "missing") unlinkSync(source);
+  if (fault === "cross") writeFileSync(source, "wrong");
+  if (fault === "manifest")
+    writeFileSync(join(f.inbox, f.op.claim.run + ".windows.manifest.json"), Buffer.alloc(65537));
+  if (fault === "stop")
+    f.owners.mockImplementationOnce(() => {
+      f.queue.stop();
+      return true;
+    });
+  expect(f.receive).toThrow();
+  expect(existsSync(join(f.selected, "stage.json"))).toBe(false);
+  expect(f.issue).toThrow();
+  expect(f.launch).not.toHaveBeenCalled();
+  expect(f.ledger.status().rounds).toBe(1);
+});
+
+it("未核实预扣或控制端已经停机时不访问传送文件", () => {
+  const f = transferred();
+  f.queue.stop();
+  expect(f.receive).toThrow();
+  expect(f.owners).not.toHaveBeenCalled();
+  expect(existsSync(f.selected)).toBe(false);
+});
+
+it.each(["stage", "receipt", "start"] as const)(
+  "等待签名复核时受管交叉包损坏，%s 不能交付或启动",
+  (point) => {
+    const f = transferred();
+    const launching = point === "start";
+    if (launching) f.receive();
+    const host = f.host(launching ? f.start : f.task.stage);
+    const at = point === "receipt" ? 3 : 2;
+    let count = 0;
+    const delayed: DesktopManager = {
+      ...host,
+      refresh(nonce) {
+        const result = host.refresh(nonce);
+        if (++count === at) writeFileSync(join(f.selected, "packages", "linux", win.setup), "changed");
+        return result;
+      }
+    };
+    const receive = () =>
+      launching
+        ? startDesktop(delayed, f.task, f.start, f.origin(), f.launch)
+        : stageDesktop(delayed, f.task, { owners: f.owners });
+    expect(receive).toThrow();
+    expect(count).toBe(at);
+    if (point === "stage") expect(existsSync(join(f.selected, "stage.json"))).toBe(false);
+    expect(f.receive).toThrow();
+    expect(f.issue).toThrow();
+    expect(f.launch).not.toHaveBeenCalled();
+  }
+);
 
 it("固定任务的整树摘要涵盖嵌套文件，链接、额外执行器和缺少入口不能冒充核准版", () => {
   const { root } = fixture();

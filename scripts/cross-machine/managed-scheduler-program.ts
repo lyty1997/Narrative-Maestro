@@ -3,13 +3,17 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：只在 168 的专用服务令牌中调用系统 COM。程序、任务和参数固定，不拼接远程输入。
  */
-export const schedulerProgram = String.raw`
+export const requireDesktopService = String.raw`
 $ErrorActionPreference='Stop'
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if($identity.User.Value -ne 'S-1-5-19' -or [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -or
    [Environment]::MachineName -ine 'nm-35d23f71' -or ![Environment]::Is64BitProcess){exit 31}
 $serviceSid=[Security.Principal.NTAccount]::new('NT SERVICE','NM348Desktop').Translate([Security.Principal.SecurityIdentifier])
 if(![Security.Principal.WindowsPrincipal]::new($identity).IsInRole($serviceSid)){exit 31}
+`;
+export const schedulerProgram =
+  requireDesktopService +
+  String.raw`
 if($env:NM_MODE -cne 'inspect' -and $env:NM_MODE -cne 'launch'){exit 31}
 $ErrorActionPreference='Stop'
 $slot=$env:NM_SLOT

@@ -393,7 +393,7 @@ function pair() {
   });
   const launch = vi.fn();
   const selectWriter = async () => (await writer.stage(stage, confirm(stage))).proof;
-  const selectDesktop = () => stageDesktop(client(stage), prepared);
+  const selectDesktop = () => stageDesktop(client(stage), prepared, "sealed");
   const startWriter = (desktop: SignedLabRecord) => writer.start(start, stage, desktop, confirm(start));
   const startClient = (proof: SignedLabRecord) => startDesktop(client(start), prepared, start, proof, launch);
   const query = () => {
@@ -749,7 +749,7 @@ it.each(["stage", "start"] as const)("168 在 %s 首签后失去派发许可，�
     }
   };
   if (action === "stage") {
-    expect(() => stageDesktop(stopped, f.prepared)).toThrow();
+    expect(() => stageDesktop(stopped, f.prepared, "sealed")).toThrow();
     expect(() => readDesktopStage(client, f.prepared)).toThrow();
   } else expect(() => startDesktop(stopped, f.prepared, raw, writer, f.launch)).toThrow();
   expect(nonces.size).toBeGreaterThan(1);

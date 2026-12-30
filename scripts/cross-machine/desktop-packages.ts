@@ -9,6 +9,7 @@ import { checkedBytes, directory, inspect } from "../native/files.ts";
 import { digest, packageFor, windowsDesktop } from "../native/package.ts";
 import { builds, guard, type Inventory } from "./lab.ts";
 import { parseLabRecord } from "./dedicated.ts";
+import { packageTotal } from "./desktop-intake.ts";
 
 const win = packageFor("win32");
 const payloadLimit = 512 * 1024 * 1024;
@@ -41,6 +42,15 @@ export function verifyWindowsBuild(dir: string, expected: string, dest?: string)
 
 export function verifyDesktopBuilds(root: string, slot: Inventory, dest?: string) {
   exactContents(root, builds);
+  let total = 0;
+  for (const build of builds) {
+    const path = directory(join(root, build));
+    for (const name of readdirSync(path)) {
+      const file = inspect(join(path, name));
+      guard(file && file.isFile() && file.nlink === 1);
+      total = packageTotal(total, name, file.size);
+    }
+  }
   if (dest) {
     guard(!inspect(dest));
     mkdirSync(dest);

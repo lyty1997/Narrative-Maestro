@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { checkedBytes, directory, inspect } from "../native/files.ts";
 import { parseLabRecord } from "./dedicated.ts";
 import { verifyDesktopBuilds } from "./desktop-packages.ts";
+import { receivePackages, type DesktopTransfer } from "./desktop-intake.ts";
+import { windowsInbox } from "./desktop-inbox.ts";
 import { guard, type Owner } from "./lab.ts";
 import {
   candidateId,
@@ -74,7 +76,11 @@ export function readDesktopStage(host: DesktopManager, task: Prepared) {
   return receipt;
 }
 
-export function stageDesktop(host: DesktopManager, task: Prepared) {
+export function stageDesktop(
+  host: DesktopManager,
+  task: Prepared,
+  source: DesktopTransfer | "sealed" = windowsInbox
+) {
   const { local, op, candidate, root } = stageContext(host, task);
   const permit = takeDesktopAction(
     host.privateDir,
@@ -85,13 +91,17 @@ export function stageDesktop(host: DesktopManager, task: Prepared) {
     host.refresh
   );
   if (!permit) return readDesktopStage(host, task);
-  const source = directory(join(host.base, "incoming", candidate));
   guard(!inspect(root));
   mkdirSync(root);
   const packages = join(root, "packages");
-  verifyDesktopBuilds(source, op.claim.slot, packages);
+  // 已封存的本机夹具和传送区分别接收，缺件或失联也不能退回另一种来源。
+  if (source === "sealed")
+    verifyDesktopBuilds(directory(join(host.base, "incoming", candidate)), op.claim.slot, packages);
+  else receivePackages(host.base, op.claim.run, packages, source);
   verifyDesktopBuilds(packages, op.claim.slot);
-  permit();
+  permit(() => {
+    verifyDesktopBuilds(packages, op.claim.slot);
+  });
   const write = (name: string, value: unknown) => {
     writeFileSync(join(root, name), JSON.stringify(value), { flag: "wx", flush: true });
   };
@@ -112,7 +122,7 @@ export function stageDesktop(host: DesktopManager, task: Prepared) {
   );
   checkStage(local, op, "desktop", proof);
   write("stage.json", proof);
-  permit();
+  permit(() => readDesktopStage(host, task));
   return proof;
 }
 
@@ -140,9 +150,11 @@ export function startDesktop(
     host.refresh
   );
   if (!permit) return false;
-  readDesktopStage(host, task);
-  permit();
+  const recheck = () => {
+    permit(() => readDesktopStage(host, task));
+  };
+  recheck();
   const { run, build, round } = op.claim;
-  launch(Object.freeze({ run, build, round }), permit);
+  launch(Object.freeze({ run, build, round }), recheck);
   return true;
 }

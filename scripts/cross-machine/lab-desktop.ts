@@ -117,12 +117,16 @@ export function takeDesktopAction(
   // COMMIT 可能等待读锁。等待期间若本机停用或时间已耗尽，保留领取记录，禁止执行和重领。
   if (!claimed) return null;
   validate();
-  return () => {
+  return (verifyLocal: () => void) => {
     // 耗时的包核对和回读期间控制端可能已停调度，独立检查点不一定随之变化。
     // 领取后只重新问询，不重领。先后两份证明都必须仍在原来的时间窗口内。
     validate();
     const current = randomBytes(32).toString("hex");
     const reply = refresh(current);
+    validate();
+    validate(reply, current);
+    // 对端等待期间本机原件可能被替换。复验原件也不能延长这次领取的期限。
+    verifyLocal();
     validate();
     validate(reply, current);
   };

@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { confirmTask, taskSlot } from "../../scripts/cross-machine/managed-scheduler.ts";
 import { schedulerProgram } from "../../scripts/cross-machine/managed-scheduler-program.ts";
+import { inboxProgram } from "../../scripts/cross-machine/desktop-inbox.ts";
 
 const a = "bb8c2b97-dca1-48a9-8b3c-7a257e04391c";
 const b = "8f012c8e-374f-4407-a832-1a39f963c5c7";
@@ -85,18 +86,23 @@ it.runIf(process.platform === "win32")("用 Windows PowerShell 解析固定程�
   const shell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
   const options = { encoding: "utf8" as const, timeout: 15000, windowsHide: true };
   const args = ["-NoProfile", "-NonInteractive", "-Command"];
-  const check = spawnSync(
-    shell,
-    [...args, "$ErrorActionPreference='Stop'; $null=[ScriptBlock]::Create([Console]::In.ReadToEnd()); 'OK'"],
-    { ...options, input: schedulerProgram }
-  );
-  expect(check.stdout.trim()).toBe("OK");
-  const result = spawnSync(shell, [...args, schedulerProgram], {
-    ...options,
-    env: { NODE_ENV: "test", SystemRoot: "C:\\Windows", NM_SLOT: "A", NM_MODE: "inspect" }
-  });
-  expect(result.status).toBe(31);
-  expect(result.stdout).toBe("");
+  for (const program of [schedulerProgram, inboxProgram]) {
+    const check = spawnSync(
+      shell,
+      [
+        ...args,
+        "$ErrorActionPreference='Stop'; $null=[ScriptBlock]::Create([Console]::In.ReadToEnd()); 'OK'"
+      ],
+      { ...options, input: program }
+    );
+    expect(check.stdout.trim()).toBe("OK");
+    const result = spawnSync(shell, [...args, program], {
+      ...options,
+      env: { NODE_ENV: "test", SystemRoot: "C:\\Windows", NM_SLOT: "A", NM_MODE: "inspect" }
+    });
+    expect(result.status).toBe(31);
+    expect(result.stdout).toBe("");
+  }
 });
 it.runIf(process.platform === "win32")(
   "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止",
