@@ -14,7 +14,8 @@ import { checkedBytes, directory, inspect, readRegistration } from "../native/fi
 import { offlineDiscovery } from "./client.ts";
 import { desktopRoot, install, pair, verifyMachine } from "./desktop.ts";
 import { codes } from "./fixture.ts";
-import { guard, inventory, owner, type Check } from "./lab.ts";
+import { guard, owner, type Check } from "./lab.ts";
+import { desktopSlot } from "./dedicated.ts";
 import { beginDesktop, link, peer, pin, port, publicCert, tlsPolicy, trial } from "./live-link.ts";
 import { enrollment, permission, exerciseWorkbench } from "./workbench.ts";
 import { paired } from "./batch-policy.ts";
@@ -27,10 +28,8 @@ async function main() {
   const user = process.argv[3] ?? "";
   const dir = directory(desktopRoot(run, user, userInfo().username));
   const root = dirname(dir);
-  const slot = inventory.parse(JSON.parse(checkedBytes(join(root, "slot.json")).toString("utf8")));
-  guard(slot.slot === run && slot.windows.user === "nm-lab-a" && slot.windowsB.user === "nm-lab-b");
+  const lab = desktopSlot(checkedBytes(join(root, "slot.json")), run, user);
   const key = user === "nm-lab-a" ? "a" : "b";
-  const lab = key === "a" ? slot : { ...slot, windows: slot.windowsB, windowsB: slot.windows };
   verifyMachine(lab.windows.instance);
   const build = owner.shape.build.parse(process.argv[4] ?? "windows");
   const round = owner.shape.round.parse(Number(process.argv[5] ?? "1"));

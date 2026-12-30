@@ -5,12 +5,19 @@
  */
 import { z } from "zod";
 import { actors } from "./fixture.ts";
-import { guard, inventory, owner } from "./lab.ts";
+import { guard, owner } from "./lab.ts";
+import { clientAddress, dedicatedSlot } from "./dedicated.ts";
 import { trial } from "./live-link.ts";
 
 export const batchSocket = "/run/nm348-batch/control.sock";
 const sha = z.hash("sha256");
-export const pins = z.strictObject({ slot: inventory, client: z.ipv4(), gate: sha, worker: sha, node: sha });
+export const pins = z.strictObject({
+  slot: dedicatedSlot,
+  client: z.literal(clientAddress),
+  gate: sha,
+  worker: sha,
+  node: sha
+});
 export const pack = z.strictObject({ build: owner.shape.build, round: owner.shape.round, sha256: sha });
 const who = z.strictObject({ account: z.uuid(), tenant: z.uuid() });
 export const start = z

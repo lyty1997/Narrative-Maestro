@@ -27,6 +27,7 @@ settings=(--platform=node --format=esm --target=node26 --bundle --minify)
 import {readFileSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {isBuiltin} from 'node:module';
+import {clientAddress,dedicatedSlot,parseLabRecord} from '../scripts/cross-machine/dedicated.ts';
 const read=(p)=>JSON.parse(readFileSync(p,'utf8'));
 const hash=(p)=>createHash('sha256').update(readFileSync(p)).digest('hex');
 const node='6ed25b3b5f44fc7cc4802bd4e71535b0a55a0b693f4d60c7f134b0ee06042a33';
@@ -36,7 +37,8 @@ for (const name of ['worker','console']) {
   const [out]=Object.values(read(name+'.json').outputs);
   if(out.imports.some(x=>!isBuiltin(x.path)&&!(name==='worker'&&x.path===process.argv[3])))throw Error('dependency');
 }
-writeFileSync('pins.json',JSON.stringify({slot:read(process.argv[2]),client:'192.168.0.168',gate,node,worker:hash('worker.mjs')}));
+const slot=parseLabRecord(readFileSync(process.argv[2]),dedicatedSlot);
+writeFileSync('pins.json',JSON.stringify({slot,client:clientAddress,gate,node,worker:hash('worker.mjs')}));
 writeFileSync('sea.json',JSON.stringify({
   main:'console.mjs',mainFormat:'module',output:'batch',execArgvExtension:'none',
   disableExperimentalSEAWarning:true,useSnapshot:false,useCodeCache:false,

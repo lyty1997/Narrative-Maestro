@@ -6,23 +6,17 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as pause } from "node:timers/promises";
 import { z } from "zod";
-import { guard, inventory, owner, verifierTime, verifyClocks } from "./lab.ts";
+import { guard, owner, verifierTime, verifyClocks } from "./lab.ts";
+import { batchManifest, clientAddress, parseLabRecord, writerAddress, writerInstance } from "./dedicated.ts";
+import { checkedBytes } from "../native/files.ts";
 import { certificateDelay, publicCert, trial } from "./live-link.ts";
 import { originFailure, watchInstallation, watchOrigin } from "./origin-result.ts";
 import { digest } from "../native/package.ts";
 
-const manifest = z.strictObject({
-  slot: inventory,
-  runner: z.string().regex(/^runner[0-9]{1,3}$/u),
-  release: z.string().regex(/^e03[a-z0-9]+$/u),
-  previous: z.strictObject({ run: trial, deviceHash: z.hash("sha256") }).optional(),
-  script: z.hash("sha256"),
-  check: z.hash("sha256")
-});
 const report = z.strictObject({
   name: z.enum(["nm-lab-a", "nm-lab-b"]),
   stage: z.string().regex(/^[a-z0-9-]{1,48}$/u),
@@ -33,12 +27,12 @@ const sshRoot = join(homedir(), ".ssh");
 const clients = {
   win168: {
     account: "lyzim",
-    address: "192.168.0.168",
+    address: clientAddress,
     fingerprint: "L8h9xJ7T5W9Dj1vqFHwdLIQytEJaPS/9a2RDHOB0ZxE"
   },
   linux164: {
     account: "lyty",
-    address: "192.168.0.164",
+    address: writerAddress,
     fingerprint: "hTXBTcWN3iuJKsL4+0ymZOkDSOh8UYYeqvzYwmglS9M"
   }
 };
@@ -98,7 +92,7 @@ const linuxBase =
     "set -eu",
     "umask 077",
     'test "$(id -un)" = lyty',
-    'test "$(systemd-id128 machine-id --uuid)" = f08d2de2-0bfe-45ec-8f01-81e3c3a257f1',
+    'test "$(systemd-id128 machine-id --uuid)" = ' + writerInstance,
     'cd "$HOME/nm348-lab"',
     'test "$(pwd -P)" = "$HOME/nm348-lab"',
     'test "$(stat -c %a .)" = 700'
@@ -130,7 +124,9 @@ async function main() {
   const mode = z.enum(["check", "run", "workbench", "collect-old", "offline"]).parse(process.argv[2]);
   const creative = mode === "workbench";
   const offline = mode === "offline";
-  const m = manifest.parse(JSON.parse(readFileSync(z.string().parse(process.argv[3]), "utf8")));
+  step = "manifest";
+  const m = parseLabRecord(checkedBytes(resolve(z.string().parse(process.argv[3]))), batchManifest);
+  step = "input";
   const build = owner.shape.build.parse(process.argv[4]);
   const round = owner.shape.round.parse(Number(process.argv[5]));
   const legacy = mode === "collect-old";
@@ -142,13 +138,6 @@ async function main() {
     .split(/\r?\n/u)
     .filter((line) => line.trim() && !line.trimStart().startsWith("#"))
     .join("\n");
-  guard(
-    slot.writer === clients.linux164.address && slot.linux.instance === "f08d2de2-0bfe-45ec-8f01-81e3c3a257f1"
-  );
-  guard(
-    slot.windows.instance === "35d23f71-14f3-4621-a6ff-ec6451273084" &&
-      slot.windowsB.instance === slot.windows.instance
-  );
   const desktop = installation.bind((op, extra = {}) => {
     const cfg = Buffer.from(
       JSON.stringify({ slot, runner, op, legacy, offline, creative, build, round, ...extra })

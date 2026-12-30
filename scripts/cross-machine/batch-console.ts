@@ -33,6 +33,7 @@ import { digest } from "../native/package.ts";
 import { fileHash } from "../native/files.ts";
 import { receive } from "./origin-control.ts";
 import { referenceHash } from "./removal-history.ts";
+import { parseLabRecord } from "./dedicated.ts";
 import { watchWorker, watchTermination } from "./batch-lifetime.ts";
 
 const directory = dirname(batchSocket);
@@ -42,7 +43,7 @@ const release = home + "/nm348-e02-ff2";
 const node = release + "/node-v26.15.1-linux-x64/bin/node";
 const now = () => Number(readFileSync("/proc/uptime", "ascii").split(" ")[0]) * 1000;
 const shutdown = new AbortController();
-const config = () => pins.parse(JSON.parse(getAsset("pins", "utf8")));
+const config = () => parseLabRecord(new Uint8Array(getAsset("pins")), pins);
 type Config = ReturnType<typeof config>;
 function check(p: Config) {
   guard(readFileSync("/etc/machine-id", "utf8").trim() === p.slot.linux.instance.replaceAll("-", ""));
@@ -197,13 +198,7 @@ async function batch() {
   process.umask(0o077);
   const p = config();
   const preparer = serviceUser("lyty");
-  guard(preparer.uid === 1000 && p.slot.linux.user === "nm-lab-writer");
-  guard(p.slot.writer === "192.168.0.164" && p.client === "192.168.0.168");
-  guard(
-    p.slot.windows.instance === "35d23f71-14f3-4621-a6ff-ec6451273084" &&
-      p.slot.windowsB.instance === p.slot.windows.instance
-  );
-  guard(p.slot.windows.user === "nm-lab-a" && p.slot.windowsB.user === "nm-lab-b");
+  guard(preparer.uid === 1000);
   owner("/run", true);
   owner("/usr/bin/setpriv", false);
   let baseline = empty(p);

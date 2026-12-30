@@ -9,8 +9,9 @@ import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { desktopRoot, trustedPackage } from "./desktop.ts";
-import { guard, inventory, owner } from "./lab.ts";
+import { desktopRoot, trustedPackage, verifyMachine } from "./desktop.ts";
+import { guard, owner } from "./lab.ts";
+import { desktopSlot, parseLabRecord } from "./dedicated.ts";
 import { trial } from "./live-link.ts";
 import { captureSessions } from "./session-cleanup.ts";
 import { hasCreator } from "../native/cache.ts";
@@ -50,12 +51,10 @@ function cleanup() {
   const user = process.argv[3] ?? "";
   const out = directory(desktopRoot(run, user, userInfo().username));
   const root = dirname(out);
-  const read = (name: string): unknown => JSON.parse(checkedBytes(join(root, name)).toString("utf8"));
-  const slot = inventory.parse(read("slot.json"));
-  const claim = retired.parse(read("retired.json"));
-  guard(slot.slot === run && claim.run === run && slot.writer === "192.168.0.164");
-  const lab = user === slot.windows.user ? slot : { ...slot, windows: slot.windowsB, windowsB: slot.windows };
-  guard(lab.windows.instance === "35d23f71-14f3-4621-a6ff-ec6451273084");
+  const lab = desktopSlot(checkedBytes(join(root, "slot.json")), run, user);
+  verifyMachine(lab.windows.instance);
+  const claim = parseLabRecord(checkedBytes(join(root, "retired.json")), retired);
+  guard(claim.run === run);
   const { build, round } = claim;
   const { dest, exe, release } = trustedPackage(lab, {
     slot: run,
