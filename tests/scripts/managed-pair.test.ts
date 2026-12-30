@@ -430,6 +430,8 @@ it.each([
   "busy-b",
   "mixed",
   "no-instance",
+  "skipped-check",
+  "repeated-check",
   "bad-exit"
 ])("固定双任务 %s 逐账号核对交付和清理，失败不能重发", { timeout: 30000 }, async (scenario) => {
   const f = pair();
@@ -448,11 +450,32 @@ it.each([
   }
   writeFileSync(join(managed, "policy.json"), JSON.stringify(local));
   const seen: string[] = [];
+  let cancelled = false;
   const tasks: ManagedTasks = {
     idle: (user) => (scenario === "busy-b" && user === "nm-lab-b" ? "unknown" : true),
-    run: (user) => {
+    run: (user, check, signal) => {
       if (scenario === "no-instance") return undefined as unknown as Promise<void>;
-      return runTaskForAccount(user) as Promise<void>;
+      if (scenario === "skipped-check") return Promise.resolve();
+      check();
+      if (scenario === "repeated-check") check();
+      const result = runTaskForAccount(user);
+      const waitForAbort =
+        (scenario === "lost" && seen.length === 1) || (scenario === "collect-lost" && seen.length === 3);
+      if (waitForAbort)
+        return result.then(
+          () =>
+            new Promise<void>((resolve) => {
+              const timeout = setTimeout(resolve, 800);
+              const stop = () => {
+                clearTimeout(timeout);
+                cancelled = true;
+                resolve();
+              };
+              if (signal.aborted) stop();
+              else signal.addEventListener("abort", stop, { once: true });
+            })
+        );
+      return result as Promise<void>;
     }
   };
   async function runTaskForAccount(user: (typeof users)[number]) {
@@ -496,13 +519,16 @@ it.each([
   }
   if (!["complete", "collect-lost"].includes(scenario)) {
     await expect(issue()).rejects.toThrow();
-    const count = ["old-b", "busy-b", "no-instance"].includes(scenario)
+    if (scenario === "lost") expect(cancelled).toBe(true);
+    const count = ["old-b", "busy-b", "no-instance", "skipped-check", "repeated-check"].includes(scenario)
       ? 0
       : ["lost", "bad-exit"].includes(scenario)
         ? 2
         : 1;
     expect(seen).toHaveLength(count);
-    if (!count && scenario !== "no-instance") expect(readdirSync(inbox("nm-lab-a"))).toEqual([]);
+    if (!count && ["old-b", "busy-b"].includes(scenario)) expect(readdirSync(inbox("nm-lab-a"))).toEqual([]);
+    if (!count && scenario.endsWith("-check"))
+      expect(readdirSync(inbox("nm-lab-a"))).toContain("command.json");
     expect(await issue()).toBe(false);
     expect(seen).toHaveLength(count);
     return;
@@ -529,6 +555,7 @@ it.each([
     );
   if (scenario === "collect-lost") {
     await expect(clean()).rejects.toThrow();
+    expect(cancelled).toBe(true);
     await expect(clean()).rejects.toThrow();
   } else {
     const first = await clean();

@@ -16,10 +16,10 @@ import { desktopTask } from "./managed-task.ts";
 const users = ["nm-lab-a", "nm-lab-b"] as const;
 type User = (typeof users)[number];
 // 操作由固定宿主实现。任务名、命令、参数及凭据均不从传送材料读取。
-// run 须同步发起一次，再按本次任务实例确认退出。异常或结果不明均拒绝确认。
+// run 须在打开本机管道后、请求系统启动前再次调用 check，再按本次任务实例确认退出。
 export interface ManagedTasks {
   idle(user: User): unknown;
-  run(user: User): Promise<void>;
+  run(user: User, check: () => void, signal: AbortSignal): Promise<void>;
 }
 type StartInput = Parameters<typeof startDesktop>[1] & { start: Uint8Array; staged: SignedLabRecord };
 type CollectInput = Parameters<typeof collectDesktop>[1];
@@ -91,19 +91,41 @@ async function publish(
   unchanged();
   for (const user of users) read(user);
   const exits: Promise<void>[] = [];
+  const group = new AbortController();
   try {
     for (const user of users) {
       unchanged();
       read(user);
       guard(tasks.idle(user) === true);
       recheck();
-      const exit = tasks.run(user);
+      let checks = 0;
+      let permitted = false;
+      const exit = tasks.run(
+        user,
+        () => {
+          group.signal.throwIfAborted();
+          checks += 1;
+          guard(checks === 1);
+          unchanged();
+          read(user);
+          recheck();
+          permitted = true;
+        },
+        group.signal
+      );
       guard(exit instanceof Promise);
-      exits.push(exit);
+      exits.push(
+        exit.then((status) => {
+          guard(permitted && checks === 1 && status === undefined);
+        })
+      );
     }
-  } finally {
-    const settled = await Promise.allSettled(exits);
-    guard(settled.every((v) => v.status === "fulfilled" && v.value === undefined));
+    await Promise.all(exits);
+  } catch (error) {
+    // 一端未确认就通知本轮的另一个监控者停止，等到它退出再交还控制权。
+    group.abort();
+    await Promise.allSettled(exits);
+    throw error;
   }
   for (const user of users) guard(tasks.idle(user) === true);
   unchanged();
