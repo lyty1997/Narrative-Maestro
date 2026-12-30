@@ -3,6 +3,7 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：管理 Rule revision PATCH、未知结果对账和只读冲突证据。
  */
+import { requestTimeout } from "../../api/request-timeout.ts";
 import {
   createUuidV7,
   UuidSchema,
@@ -224,7 +225,7 @@ export function createRulePatchController(
     const timed = async <T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> => {
       const deadline = new AbortController();
       const timer = setTimeout(() => {
-        deadline.abort(new Error("Rule 读取超时"));
+        deadline.abort(requestTimeout(new Error("Rule 读取超时")));
       }, READ_TIMEOUT_MS);
       const signal = AbortSignal.any([abort.signal, deadline.signal]);
       try {

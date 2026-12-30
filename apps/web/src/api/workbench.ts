@@ -4,11 +4,14 @@
  * 文件摘要：本地工作台的同源 Worker 桥接，不导出认证引用。原站沿用浏览器 fetch。
  */
 
+import { isRequestTimeout } from "./request-timeout.ts";
+import { publishAuthSessionExpired } from "./auth-session-events.ts";
+
 let worker: SharedWorker | undefined;
 export class WorkbenchDisconnectedError extends Error {
   constructor() {
     super(
-      "工作台连接已中断，无法确认最后的修改是否已保存。请从托盘重新打开工作台，核对登录、版本和操作结果。若正在退出，请核实作品授权是否已收回。"
+      "工作台连接已中断，无法确认最后的修改是否已保存。请从托盘选择「重开工作台」，核对登录、版本和操作结果。若正在退出，请核实作品授权是否已收回。"
     );
   }
 }
@@ -34,6 +37,8 @@ function sharedWorker() {
     worker.addEventListener("error", disconnect);
     worker.port.onmessage = (event: MessageEvent<unknown>) => {
       if (event.data === "disconnected") disconnect();
+      if (event.data === "session_expired")
+        void publishAuthSessionExpired(new Error("工作台登录已过期")).catch(disconnect);
     };
   }
   return worker;
@@ -62,7 +67,7 @@ export async function workbenchFetch(
       port1.close();
     };
     function fail() {
-      port1.postMessage(deadline.aborted && !init.signal?.aborted ? "timeout" : "cancel");
+      port1.postMessage(isRequestTimeout(signal.reason) ? "timeout" : "cancel");
       clean();
       reject(new TypeError("工作台请求未完成"));
     }

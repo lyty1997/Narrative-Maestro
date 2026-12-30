@@ -191,7 +191,12 @@ async function perform({ path, method, headers, body }, signal) {
       owner = checked;
     }
     // 业务的 401 还可能是作品分享码失效。只有 /me 能对账原登录，登录失败则匿名引用已被消费。
-    if ((path === me && result.status === 401) || (path === login && !signedIn && !result.ok)) clear();
+    if (path === me && result.status === 401) {
+      const expired = signedIn;
+      clear();
+      // 仅从已登录切换到匿名时通知。匿名启动和退出后的对账不能递归触发新的核验。
+      if (expired) for (const page of pages) page.deref()?.postMessage("session_expired");
+    } else if (path === login && !signedIn && !result.ok) clear();
     if (result.ok && (path === csrfPath || path === login)) {
       const rotated = result.headers.get(header);
       // 已登录的防伪刷新只可能复用原引用，不能把新匿名上下文当作原登录继续提交。
@@ -211,7 +216,7 @@ async function perform({ path, method, headers, body }, signal) {
     }
   } catch (error) {
     // 只有原连接仍可核实时才允许同轮续办。页面取消和旧轮完成也不代表当前连接失效。
-    if (!life.aborted && !signal.aborted) disconnect();
+    if (!life.aborted && (!signal.aborted || (path === me && signedIn))) disconnect();
     throw error;
   }
   const fields = responseFields(method, path, result.status, (k) => result.headers.get(k));
@@ -294,9 +299,11 @@ async function dispatch(job, signal) {
     };
     queue = queue.then(async () => {
       try {
-        stop.signal.throwIfAborted();
         if (admitted !== session) throw Error();
-        const result = await dispatch(job, stop.signal);
+        // 已登录时 /me 是所有页面共享的检查。单页取消只放弃领取结果。
+        const sharedCheck = job.path === me && signedIn;
+        if (!sharedCheck) stop.signal.throwIfAborted();
+        const result = await dispatch(job, sharedCheck ? AbortSignal.timeout(30000) : stop.signal);
         if (typeof result.text === "string") reply.postMessage(result);
         else reply.postMessage(result, [result.text]);
       } catch {

@@ -4,6 +4,7 @@
  * 文件摘要：持有大纲 revision PATCH 与未知结果对账，不自动重发或乐观写树。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import {
   createUuidV7,
   OutlineRevisionConflictCurrentSchema,
@@ -245,7 +246,7 @@ export function createOutlinePatchController(
     const readWithDeadline = async <T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> => {
       const deadline = new AbortController();
       const timer = setTimeout(() => {
-        deadline.abort(new Error("大纲树读取超时"));
+        deadline.abort(requestTimeout(new Error("大纲树读取超时")));
       }, READ_TIMEOUT_MS);
       const signal = AbortSignal.any([abort.signal, deadline.signal]);
       try {

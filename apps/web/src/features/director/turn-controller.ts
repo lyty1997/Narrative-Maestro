@@ -4,6 +4,7 @@
  * 文件摘要：持有一个 Director 发送意图，按请求证据和有界窗口编排同步发送、对账与释放。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import {
   createUuidV7,
   DirectorMessageCreateRequestSchema,
@@ -356,7 +357,9 @@ function createTurnOwner(
         ? undefined
         : setTimeout(() => {
             controller.abort(
-              new DirectorTurnControllerError(kind === "post" ? "本章委托等待超时" : "权威历史读取超时")
+              requestTimeout(
+                new DirectorTurnControllerError(kind === "post" ? "本章委托等待超时" : "权威历史读取超时")
+              )
             );
           }, timeoutMs);
     try {
@@ -492,7 +495,7 @@ function createTurnOwner(
     const timer = window
       ? undefined
       : setTimeout(() => {
-          controller.abort(new DirectorTurnControllerError("项目刷新超时"));
+          controller.abort(requestTimeout(new DirectorTurnControllerError("项目刷新超时")));
         }, RECONCILIATION_WINDOW_MS);
     try {
       // 在发布错误给视图前同步登记项目未确认状态，避免同步卸载时遗失刷新责任。
@@ -560,8 +563,12 @@ function createTurnOwner(
     const projectPending = projectRequest !== undefined;
     const known = terminal(owner);
     endWindow(owner);
-    request?.abort(historyPending ? new DirectorTurnControllerError("权威历史读取超时") : undefined);
-    projectRequest?.abort(projectPending ? new DirectorTurnControllerError("项目刷新超时") : undefined);
+    request?.abort(
+      historyPending ? requestTimeout(new DirectorTurnControllerError("权威历史读取超时")) : undefined
+    );
+    projectRequest?.abort(
+      projectPending ? requestTimeout(new DirectorTurnControllerError("项目刷新超时")) : undefined
+    );
     reduce(
       owner,
       { type: "outcome_unknown" },

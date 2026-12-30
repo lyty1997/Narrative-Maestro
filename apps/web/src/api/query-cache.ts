@@ -4,6 +4,7 @@
  * 文件摘要：提供由 query-key 工厂驱动的精确 cache invalidation 与 draft remove 基元。
  */
 
+import { requestTimeout } from "./request-timeout.ts";
 import {
   CancelledError,
   QueryObserver,
@@ -71,7 +72,7 @@ export async function withQueryReadTimeout<T>(
   const deadline = new AbortController();
   const signal = AbortSignal.any([owner, deadline.signal]);
   const timer = setTimeout(() => {
-    deadline.abort(new QueryReadTimeoutError("刷新等待超时"));
+    deadline.abort(requestTimeout(new QueryReadTimeoutError("刷新等待超时")));
   }, 30_000);
   try {
     return await read(signal);

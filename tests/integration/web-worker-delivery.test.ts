@@ -3,7 +3,7 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：以同一 Worker 的双页面请求对照身份核验、排队保存和核验后的再次保存。
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   AuthMeResponseSchema,
   createUuidV7,
@@ -93,6 +93,84 @@ it.each(["断网", "502", "超时", "失去原绑定", "刷新引用"] as const)
       expect(await exchange(b, WEB_LOGOUT, "POST", epoch).response).toBeNull();
       expect(calls).toBe(mode === "失去原绑定" || mode === "刷新引用" ? 0 : 1);
     } finally {
+      close(a, b);
+    }
+  }
+);
+
+it.each(["过期", "关闭核验页时过期", "关闭核验页时有效"] as const)(
+  "登录核验属于全体页面 %s",
+  async (mode) => {
+    let released!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      released = resolve;
+    });
+    let checks = 0,
+      writes = 0;
+    const open = workbenchWorker(async (path, init) => {
+      const auth = signIn(path, init);
+      if (auth) return auth;
+      if (path === WEB_ME) {
+        checks++;
+        await gate;
+        init.signal?.throwIfAborted();
+        return mode === "关闭核验页时有效"
+          ? Response.json({ data: webAuthor, meta })
+          : Response.json({ error_code: "auth.session_expired", params: {}, ...meta }, { status: 401 });
+      }
+      writes++;
+      return Response.json({});
+    });
+    const a = open(),
+      b = open();
+    const events: unknown[] = [];
+    a.port1.onmessage = (e) => {
+      events.push(e.data);
+    };
+    try {
+      expect((await exchange(a, WEB_LOGIN, "POST").response)?.status).toBe(200);
+      const cancelled = new Promise<void>((resolve) => {
+        b.port2.addEventListener(
+          "message",
+          (e) => {
+            e.ports[0]?.addEventListener(
+              "message",
+              () => {
+                resolve();
+              },
+              { once: true }
+            );
+          },
+          { once: true }
+        );
+      });
+      const checking = exchange(b, WEB_ME);
+      await expect.poll(() => checks).toBe(1);
+      const queued = exchange(a, chapter + "/draft", "PATCH");
+      if (mode !== "过期") checking.cancel("cancel");
+      // 工作台收到两条消息后才放行 /me。关闭核验页不能释放负责其余页面的准入检查。
+      await new Promise<void>((resolve) => {
+        a.port2.addEventListener(
+          "message",
+          () => {
+            resolve();
+          },
+          { once: true }
+        );
+      });
+      if (mode !== "过期") await cancelled;
+      released();
+      await checking.response;
+      await queued.response;
+      await exchange(a, chapter + "/draft", "PATCH").response;
+      expect(writes).toBe(mode === "关闭核验页时有效" ? 2 : 0);
+      if (mode === "关闭核验页时有效") expect(events).toEqual([]);
+      else {
+        await expect.poll(() => events).toEqual(["session_expired"]);
+        expect((await exchange(a, WEB_LOGIN, "POST").response)?.status).toBe(200);
+      }
+    } finally {
+      released();
       close(a, b);
     }
   }
@@ -333,3 +411,103 @@ it.each([
     }
   }
 });
+
+it.each(["写超时", "读超时", "原生超时", "手动取消", "跨页到期"] as const)(
+  "工作台真实桥接与业务截止 %s",
+  async (mode) => {
+    vi.resetModules();
+    const { onWorkbenchDisconnect, workbenchFetch } = await import("../../apps/web/src/api/workbench.ts");
+    const { subscribeAuthSessionExpired } = await import("../../apps/web/src/api/auth-session-events.ts");
+    const { waitForWriteOperation } = await import("../../apps/web/src/api/operation-utils.ts");
+    const { withQueryReadTimeout } = await import("../../apps/web/src/api/query-cache.ts");
+    let start!: () => void, settle!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const settled = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    let sent = 0,
+      disconnected = 0,
+      expired = 0;
+    const open = workbenchWorker((path, init) => {
+      const auth = signIn(path, init);
+      if (auth) return Promise.resolve(auth);
+      if (path === WEB_ME) return Promise.resolve(Response.json({}, { status: 401 }));
+      sent++;
+      if (sent !== 1 || mode === "跨页到期") return Promise.resolve(Response.json({}));
+      start();
+      return new Promise<Response>((_, reject) => {
+        init.signal?.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("中止"));
+            settle();
+          },
+          { once: true }
+        );
+      });
+    });
+    const page = open();
+    vi.stubGlobal("window", {
+      location: { origin: "http://nm-" + "c".repeat(32) + ".localhost:12345" },
+      isSecureContext: true
+    });
+    vi.stubGlobal(
+      "SharedWorker",
+      class extends EventTarget {
+        port = page.port1;
+      }
+    );
+    const detach = onWorkbenchDisconnect(() => {
+      disconnected++;
+    });
+    const unsubscribe = subscribeAuthSessionExpired(() => {
+      expired++;
+      return Promise.resolve();
+    });
+    try {
+      if (mode === "跨页到期") await workbenchFetch(WEB_ME, {});
+      await workbenchFetch(WEB_LOGIN, { method: "POST" });
+      if (mode === "跨页到期") {
+        await workbenchFetch(WEB_ME, {});
+        await workbenchFetch(WEB_ME, {});
+        await vi.waitFor(() => {
+          expect(expired).toBe(1);
+        });
+        await workbenchFetch(WEB_LOGIN, { method: "POST" });
+      } else {
+        const caller = new AbortController();
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const send = (signal: AbortSignal) =>
+          workbenchFetch(chapter + "/draft", { method: mode === "读超时" ? "GET" : "PATCH", signal });
+        const outcome = (
+          mode === "读超时"
+            ? withQueryReadTimeout(caller.signal, send)
+            : waitForWriteOperation(send, caller.signal, () => undefined)
+        ).catch((error: unknown) => error);
+        await started;
+        if (mode === "手动取消") caller.abort();
+        else if (mode === "原生超时") caller.abort(new DOMException("deadline", "TimeoutError"));
+        else vi.advanceTimersByTime(30000);
+        vi.useRealTimers();
+        await outcome;
+        await settled;
+      }
+      const usable = mode === "手动取消" || mode === "跨页到期";
+      const next = workbenchFetch(chapter + "/draft", { method: "PATCH" }).catch(() => undefined);
+      expect((await next)?.ok === true).toBe(usable);
+      await vi.waitFor(() => {
+        expect(disconnected).toBe(usable ? 0 : 1);
+      });
+      expect(sent).toBe(mode === "手动取消" ? 2 : 1);
+      expect(expired).toBe(mode === "跨页到期" ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+      unsubscribe();
+      detach();
+      close(page);
+      vi.unstubAllGlobals();
+    }
+  }
+);

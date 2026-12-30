@@ -4,6 +4,7 @@
  * 文件摘要：统一 Writer 对账及权威读取的串行退避节奏与窗口截止。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import { operationTimeRemaining, waitForOperation } from "../../api/operation-utils.ts";
 import { QueryReadTimeoutError } from "../../api/query-cache.ts";
 
@@ -32,7 +33,7 @@ export async function runWriterWindow<T extends object>(
   const signal = AbortSignal.any([owner, deadline.signal]);
   const remaining = operationTimeRemaining(WINDOW_MS);
   const expire = (): void => {
-    deadline.abort(new QueryReadTimeoutError("章节对账等待超时"));
+    deadline.abort(requestTimeout(new QueryReadTimeoutError("章节对账等待超时")));
   };
   const assertOpen = (): void => {
     if (remaining() <= 0) expire();

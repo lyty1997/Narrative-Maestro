@@ -4,6 +4,7 @@
  * 文件摘要：持有一次显式阶段决策及其重试身份，按权威项目读取收敛未知结果。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import {
   createUuidV7,
   type ProjectResource,
@@ -166,7 +167,7 @@ export function createStageAdvanceController(
     assertActive(current);
     const deadline = new AbortController();
     const timer = setTimeout(() => {
-      deadline.abort(new StageAdvanceReadError("读取项目超时，请重新确认当前阶段"));
+      deadline.abort(requestTimeout(new StageAdvanceReadError("读取项目超时，请重新确认当前阶段")));
     }, STAGE_PROJECT_READ_TIMEOUT_MS);
     const signal = AbortSignal.any([current.abort.signal, deadline.signal]);
     const assertReadActive = (): void => {

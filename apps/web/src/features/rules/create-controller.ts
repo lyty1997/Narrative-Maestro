@@ -3,6 +3,7 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：持有 Rule 创建的冻结命令、未知结果对账与章节冲突查询。
  */
+import { requestTimeout } from "../../api/request-timeout.ts";
 import {
   createUuidV7,
   RuleCreateRequestSchema,
@@ -226,7 +227,7 @@ export function createRuleCreateController(
       publish({ kind: "submitting", form, operation, readingConflict: true });
       const deadline = new AbortController();
       const timer = setTimeout(() => {
-        deadline.abort(new Error("Rule 查询超时"));
+        deadline.abort(requestTimeout(new Error("Rule 查询超时")));
       }, RULE_CREATE_REFRESH_TIMEOUT_MS);
       const signal = AbortSignal.any([abort.signal, deadline.signal]);
       let conflictRule: RuleResource | null = null;
@@ -313,7 +314,7 @@ export function createRuleCreateController(
       let refreshError: unknown = null;
       const deadline = new AbortController();
       const timer = setTimeout(() => {
-        deadline.abort(new Error("Rule 列表刷新超时"));
+        deadline.abort(requestTimeout(new Error("Rule 列表刷新超时")));
       }, RULE_CREATE_REFRESH_TIMEOUT_MS);
       const signal = AbortSignal.any([abort.signal, deadline.signal]);
       try {

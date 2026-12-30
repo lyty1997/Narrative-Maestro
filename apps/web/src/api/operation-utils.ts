@@ -4,6 +4,7 @@
  * 文件摘要：提供业务操作的 JSON 语义比较、快照冻结与可取消等待基元。
  */
 
+import { requestTimeout } from "./request-timeout.ts";
 import { ERROR_HTTP_STATUS, type ErrorCode } from "@narrative-maestro/shared";
 import { ApiClientContractError, ApiError, type RequestGuard } from "./client.ts";
 
@@ -78,7 +79,7 @@ export async function waitForWriteOperation<T>(
   const deadline = new AbortController();
   const remaining = operationTimeRemaining(WRITE_TIMEOUT_MS);
   const expire = (): void => {
-    deadline.abort(new WriteTimeoutError("写请求等待超时"));
+    deadline.abort(requestTimeout(new WriteTimeoutError("写请求等待超时")));
   };
   const timer = setTimeout(expire, WRITE_TIMEOUT_MS);
   const signal = AbortSignal.any([parentSignal, deadline.signal]);
