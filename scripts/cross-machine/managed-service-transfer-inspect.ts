@@ -25,7 +25,7 @@ import { guard } from "./lab.ts";
 import { preparationPins, preparationSnapshot } from "./managed-linux-inspect.ts";
 import {
   checkSubIds,
-  confirmDisabled,
+  checkedExpiry,
   confirmTransferKey,
   inspectTransferPolicy,
   transferUser,
@@ -126,10 +126,10 @@ export function vacantTransfer(uid?: number) {
   guard(!field("passwd", n) && !field("group", n));
   return n;
 }
-export function disabledTransfer(binding: TransferReceipt) {
+export function transferExpiry(binding: TransferReceipt) {
   const { uid } = binding;
   freeRange(uid);
-  confirmDisabled(
+  const state = checkedExpiry(
     {
       byName: field("passwd", transferUser),
       byNumber: field("passwd", uid),
@@ -142,4 +142,8 @@ export function disabledTransfer(binding: TransferReceipt) {
     binding
   );
   unusedLogin(serviceUser(transferUser), uid);
+  return state;
+}
+export function disabledTransfer(binding: TransferReceipt) {
+  guard(transferExpiry(binding) === "expired");
 }

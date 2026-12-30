@@ -11,6 +11,7 @@ import {
   disabledTransfer,
   inspectTransferHost,
   stagedPublic,
+  transferExpiry,
   transferLock,
   vacantTransfer
 } from "./managed-service-transfer-inspect.ts";
@@ -118,6 +119,20 @@ export function localTransferCheck(pins: TransferPins, local: () => string, prog
             ],
             manual
           );
+          // shadow 4.13 在 --system 模式可能忽略 --expiredate。仅本次新建并已核对
+          // 身份、停用 shell、锁、组及空闲的原件可补一次纪元第 1 天。旧件不自动修补。
+          progress("CREATED");
+          sameTransfer(plan, record);
+          if (transferExpiry(record.binding) === "unset") {
+            check();
+            progress("EXPIRY_TARGET");
+            sameTransfer(plan, record);
+            guard(transferExpiry(record.binding) === "unset");
+            guard(local() === image);
+            sameTransfer(plan, record);
+            progress("EXPIRE");
+            command("/usr/bin/chage", ["--expiredate", "1", transferUser], manual);
+          }
           account(record);
           check();
           account(record);

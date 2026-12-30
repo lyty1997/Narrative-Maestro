@@ -158,7 +158,8 @@ export interface DisabledAccount {
   readonly status: string;
   readonly expiry: string;
 }
-export function confirmDisabled(state: DisabledAccount, binding: Pick<TransferReceipt, "uid" | "tag">) {
+// 仅新建后的首次核对允许报告缺失的到期字段，不能把这种状态用于 CHECK 或撤回。
+export function checkedExpiry(state: DisabledAccount, binding: Pick<TransferReceipt, "uid" | "tag">) {
   const { uid, tag } = binding;
   const row = [transferUser, "x", uid, uid, tag, transferHome, suspended].join(":");
   const group = transferUser + ":x:" + String(uid) + ":";
@@ -167,5 +168,12 @@ export function confirmDisabled(state: DisabledAccount, binding: Pick<TransferRe
   const fields = state.status.split(/\s+/u);
   guard(fields.length === 7 && fields[0] === transferUser && fields[1] === "L");
   const expiry = state.expiry.split("\n").filter((s) => s.startsWith("Account expires"));
-  guard(expiry.length === 1 && /^Account expires\s*:\s*(?:Jan 0?2, 1970|1970-01-02)$/u.test(expiry[0] ?? ""));
+  guard(expiry.length === 1);
+  const line = expiry[0] ?? "";
+  if (/^Account expires\s*:\s*never$/u.test(line)) return "unset";
+  guard(/^Account expires\s*:\s*(?:Jan 0?2, 1970|1970-01-02)$/u.test(line));
+  return "expired";
+}
+export function confirmDisabled(state: DisabledAccount, binding: Pick<TransferReceipt, "uid" | "tag">) {
+  guard(checkedExpiry(state, binding) === "expired");
 }

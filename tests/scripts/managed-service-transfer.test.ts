@@ -63,6 +63,7 @@ vi.mock("../../scripts/cross-machine/managed-service-transfer-inspect.ts", async
   },
   inspectTransferHost: fx.host,
   disabledTransfer: fx.disabled,
+  transferExpiry: () => "expired",
   vacantTransfer: fx.vacant,
   stagedPublic: fx.staged,
   transferPublic: (path: string, pins: Policy.TransferPins) => {
