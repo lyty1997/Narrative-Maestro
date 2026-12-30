@@ -58,8 +58,12 @@ function candidates(local: Index, owner: string, selection: string) {
     return row?.owner === owner && row.shared && !row.closing && row.selection === selection;
   });
 }
-function sharedBooks(registration: Registration) {
+// 在发起网络请求前用同一事务固定已选和待核对象。申请意图不能替代授权，
+// 已退役且待查回执的记录仍有 scope，也绝不能靠 requested 复活。
+export function bookSnapshot(registration: Registration, project?: string) {
   const owner = ownerOf(registration);
+  const requested = project === undefined ? undefined : digest(project);
+  const generic = digest("project");
   const catalog = digest("catalog");
   requireCurrent(registration);
   return (
@@ -67,27 +71,30 @@ function sharedBooks(registration: Registration) {
       registration,
       (local) => {
         requireCurrent(registration);
-        return local.sessions().flatMap((id) => {
+        const pending: string[] = [];
+        const selected = local.sessions().flatMap((id) => {
           const row = local.get(id, saved);
+          if (row?.owner !== owner || !row.shared || row.closing) return [];
+          if (row.selection) {
+            if (requested ? requested !== row.selection : row.selection === catalog) return [];
+            return [{ id, selection: row.selection, scope: row.scope, until: row.until }];
+          }
           if (
-            row?.owner !== owner ||
-            !row.shared ||
-            row.closing ||
-            !row.selection ||
-            row.selection === catalog
+            row.pending &&
+            !row.scope &&
+            row.requested &&
+            row.requested !== generic &&
+            row.requested !== catalog &&
+            (!requested || row.requested === requested)
           )
-            return [];
-          return [{ id, selection: row.selection, scope: row.scope, until: row.until }];
+            pending.push(id);
+          return [];
         });
+        return { selected, pending };
       },
       false
-    ) ?? []
+    ) ?? { selected: [], pending: [] }
   );
-}
-export function sharedBookSessions(registration: Registration): string[] {
-  return sharedBooks(registration)
-    .map(({ id }) => id)
-    .sort();
 }
 // 汇总要在同一份本机快照中复核。逐本读取之间的换发、撤权或并存不能
 // 变成已确认的空清单，也不能让第一本书沿用刚刚被另一进程替掉的授权。
@@ -96,11 +103,9 @@ export function checkBooks(
   books: Extract<CliSessionStatus, { scope: "project" }>[],
   project?: string
 ) {
-  const selected = project && digest(project);
   const expected = new Map(books.map((book) => [digest(book.project_id), book]));
   if (expected.size !== books.length) throw new LostSession();
-  for (const { id, selection, scope, until } of sharedBooks(registration)) {
-    if (selected && selection !== selected) continue;
+  for (const { id, selection, scope, until } of bookSnapshot(registration, project).selected) {
     const book = expected.get(selection);
     if (book?.binding.session_id !== id || scope !== digest(identity(book)) || until !== book.expires_at)
       throw new LostSession();

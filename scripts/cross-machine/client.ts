@@ -138,6 +138,13 @@ export async function request(d: Device, b: Book) {
 }
 export async function readOnly(d: Device, b: Book, session: string) {
   const project_id = b.project;
+  // 每次 invoke 都是独立进程。首次读不能先用原申请号建立本机选书索引。
+  guard(
+    isDeepStrictEqual(await invoke(d, "project_list", {}), {
+      items: [{ project_id, title: b.title }],
+      next_cursor: null
+    })
+  );
   const status = z
     .object({
       status: z.object({
@@ -150,12 +157,6 @@ export async function readOnly(d: Device, b: Book, session: string) {
     })
     .parse(await invoke(d, "status", { session_id: session }));
   guard(!status.pending_operations.length);
-  guard(
-    isDeepStrictEqual(await invoke(d, "project_list", {}), {
-      items: [{ project_id, title: b.title }],
-      next_cursor: null
-    })
-  );
   const source = CliContextSchema.parse(await invoke(d, "context", { project_id }));
   const [m] = source.materials;
   guard(

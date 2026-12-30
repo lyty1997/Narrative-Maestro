@@ -715,6 +715,200 @@ it("中断的创建可回收，跳时和并行清理不会擦除仍在创建的�
   expect(other.restore()).toHaveLength(32);
 }, 15000);
 
+function unobservedBook() {
+  const f = onlineFixture();
+  const { ref, current, vault, active, project_id } = f;
+  ref.forget();
+  const signal = AbortSignal.timeout(5000);
+  vi.spyOn(installedVault, "put").mockImplementation(vault.put.bind(vault));
+  const pending = { state: "pending" as const, pending_until: new Date(Date.now() + 600_000).toISOString() };
+  vi.spyOn(transport, "begin").mockImplementation(({ session_id }) =>
+    Promise.resolve({
+      session_id,
+      pair_code: "z".repeat(43),
+      pending_until: pending.pending_until
+    })
+  );
+  const request = async (project?: string) => {
+    const response = await dispatch(current)(
+      "request_access",
+      { scope: "project", ...(project && { project_id: project }) },
+      signal
+    );
+    if (!response || typeof response !== "object" || !("session_id" in response)) throw Error("未登记");
+    const id = String(response.session_id);
+    return { ...active, binding: { ...active.binding, session_id: id } };
+  };
+  return { ...f, signal, pending, request, project_id };
+}
+
+it.each(["status", "project_show", "project_list", "project_search", "CLI", "托盘"] as const)(
+  "原助手申请指定作品后关闭，批准后由新入口直接恢复 %s",
+  async (entry) => {
+    const { current, project_id, signal, request } = unobservedBook();
+    const active = await request(project_id);
+    const id = active.binding.session_id;
+    const online = vi.spyOn(transport, "runAction").mockImplementation((s, c) => {
+      expect([s.session_id, c.op]).toEqual([id, "status"]);
+      return Promise.resolve(active);
+    });
+    const show = { project_id, title: active.title };
+    const call = dispatch(current);
+    if (entry === "托盘") expect(await verifiedBooks(current, signal)).toEqual([active]);
+    else if (entry === "CLI") expect(await independent.resolveBook(current, project_id, signal)).toBe(id);
+    else if (entry === "status")
+      expect(await call(entry, { scope: "project", project_id }, signal)).toMatchObject({ status: active });
+    else if (entry === "project_show") expect(await call(entry, { project_id }, signal)).toEqual(show);
+    else
+      expect(await call(entry, entry === "project_search" ? { q: active.title } : {}, signal)).toEqual({
+        items: [show],
+        next_cursor: null
+      });
+    expect(online).toHaveBeenCalled();
+    expect(selectBook(current, project_id)).toBe(id);
+  }
+);
+
+it("不能用待批替换现有委托，也不按其他作品或通用申请试探", async () => {
+  const { current, project_id, pending, request, signal, denied, slots } = unobservedBook();
+  const approved = await request(project_id);
+  const waiting = await request(project_id);
+  const other = await request(uuid());
+  await request();
+  const online = vi.spyOn(transport, "runAction").mockImplementation((s, c) => {
+    expect(c.op).toBe("status");
+    if (s.session_id === approved.binding.session_id) return Promise.resolve(approved);
+    expect(s.session_id).toBe(waiting.binding.session_id);
+    return Promise.resolve(pending);
+  });
+  const call = dispatch(current);
+  expect(await call("project_show", { project_id: uuid() }, signal)).toEqual(denied);
+  expect(online).not.toHaveBeenCalled();
+  expect(await call("project_show", { project_id }, signal)).toEqual({ project_id, title: approved.title });
+  expect(await call("status", { session_id: waiting.binding.session_id }, signal)).toMatchObject({
+    status: pending
+  });
+  online.mockImplementation((s) =>
+    Promise.resolve(
+      s.session_id === approved.binding.session_id
+        ? approved
+        : s.session_id === waiting.binding.session_id
+          ? waiting
+          : other
+    )
+  );
+  expect(await call("project_show", { project_id }, signal)).toEqual(denied);
+  expect(slots.size).toBe(4);
+});
+
+it.each(["context", "project_list", "project_show"] as const)(
+  "核对待批期间换发，不能把原调用转给后来加入的委托 %s",
+  async (entry) => {
+    const { current, project_id, signal, request, make, pending, denied } = unobservedBook();
+    const first = make();
+    const waiting = await request(project_id);
+    let next: ReturnType<typeof make> | undefined;
+    const sent: string[] = [];
+    vi.spyOn(transport, "runAction").mockImplementation((s, cmd) => {
+      if (s.session_id === waiting.binding.session_id) {
+        if (!next) {
+          first.ref.forget();
+          next = make();
+        }
+        return Promise.resolve(pending);
+      }
+      const actual = next ?? first;
+      if (cmd.op === "context") {
+        sent.push(s.session_id);
+        return Promise.resolve({ question: "虚构", materials: [], basis_id: actual.active.basis_id });
+      }
+      return Promise.resolve(actual.active);
+    });
+    const call = dispatch(current);
+    const result = await call(entry, entry === "project_list" ? {} : { project_id }, signal);
+    expect(next).toBeDefined();
+    expect({ sent, result }).toEqual({ sent: [], result: denied });
+    expect(await call("context", { project_id }, signal)).toMatchObject({ basis_id: next?.active.basis_id });
+    expect(sent).toEqual([next?.ref.id]);
+  }
+);
+
+it.each(["status", "project_list"] as const)(
+  "同一调用只核对一次同书待批，显式委托不探测其他申请 %s",
+  async (entry) => {
+    const { current, project_id, signal, request, make, pending } = unobservedBook();
+    const approved = make();
+    const waiting = await request(project_id);
+    let probes = 0;
+    vi.spyOn(transport, "runAction").mockImplementation((s) => {
+      if (s.session_id === approved.ref.id) return Promise.resolve(approved.active);
+      expect(s.session_id).toBe(waiting.binding.session_id);
+      probes++;
+      return Promise.resolve(pending);
+    });
+    const call = dispatch(current);
+    const result = await call(entry, entry === "status" ? { scope: "project", project_id } : {}, signal);
+    expect(result).toMatchObject(
+      entry === "status" ? { status: approved.active } : { items: [{ project_id }] }
+    );
+    expect(probes).toBe(1);
+    expect(await call("status", { session_id: approved.ref.id }, signal)).toMatchObject({
+      status: approved.active
+    });
+    expect(probes).toBe(1);
+  }
+);
+
+it.each(["错书", "错委托", "断线", "撤销", "待批", "新批准后迟到拒绝"] as const)(
+  "按申请恢复必须在线核实绑定 %s",
+  async (mode) => {
+    const { current, project_id, signal, request, pending, denied, slots, vault } = unobservedBook();
+    const active = await request(project_id);
+    const ref = new Delegation(current, active.binding.session_id, vault);
+    const server = vi.spyOn(transport, "runAction").mockImplementation((s, c) => {
+      expect([s.session_id, c.op]).toEqual([ref.id, "status"]);
+      if (mode === "断线") throw Error("不可用");
+      if (mode === "待批") return Promise.resolve(pending);
+      if (mode === "错书") return Promise.resolve({ ...active, project_id: uuid() });
+      if (mode === "错委托")
+        return Promise.resolve({ ...active, binding: { ...active.binding, session_id: uuid() } });
+      if (mode === "新批准后迟到拒绝") ref.check(active);
+      return Promise.resolve(denied);
+    });
+    const call = dispatch(current);
+    const read = call("context", { project_id }, signal);
+    if (mode === "断线") await expect(read).rejects.toThrow("不可用");
+    else await expect(read).resolves.toEqual(denied);
+    expect(server).toHaveBeenCalledTimes(1);
+    expect(slots.size).toBe(mode === "撤销" ? 0 : 1);
+    if (mode === "新批准后迟到拒绝") expect(selectBook(current, project_id)).toBe(ref.id);
+    else expect(() => selectBook(current, project_id)).toThrow(LostSession);
+    if (mode === "待批")
+      expect(await call("project_list", {}, signal)).toEqual({ items: [], next_cursor: null });
+    if (mode === "断线" || mode === "待批") {
+      server.mockResolvedValue(active);
+      expect(await call("project_show", { project_id }, signal)).toEqual({ project_id, title: active.title });
+    }
+  }
+);
+
+it("通用申请不能自动试探，撤下选书索引的待查委托不能恢复", async () => {
+  const { current, request, project_id, vault, op, denied, signal, slots } = unobservedBook();
+  await request();
+  const active = await request(project_id);
+  const ref = new Delegation(current, active.binding.session_id, vault);
+  ref.check(active);
+  reserve(ref, op);
+  ref.retire(ref.current((_local, row) => row));
+  const server = vi.spyOn(transport, "runAction");
+  const call = dispatch(current);
+  expect(await call("project_list", {}, signal)).toEqual({ items: [], next_cursor: null });
+  expect(await call("project_show", { project_id }, signal)).toEqual(denied);
+  expect(server).not.toHaveBeenCalled();
+  expect(slots.size).toBe(2);
+  expect(pendingPage(ref).pending_operations).toEqual([op.operation_id]);
+});
+
 it.each(["原先", "反序"] as const)("同书换发后 CLI、MCP 和管理窗口一致，仅退出失效委托 %s", async (order) => {
   const { current, project_id, active, ref, make, denied, slots } = onlineFixture();
   const newer = make();

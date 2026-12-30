@@ -16,7 +16,14 @@ import { begin, logout, runAction, verifyExecutor, single, type Session } from "
 import { checkScope } from "../maestro/scope.ts";
 import { EntryChanged, requireCurrent } from "./files.ts";
 import { sharedDevice } from "./shared-device.ts";
-import { bookCandidates, clearRetired, Delegation, LostSession, selectBook } from "./delegation.ts";
+import {
+  bookCandidates,
+  bookSnapshot,
+  clearRetired,
+  Delegation,
+  LostSession,
+  selectBook
+} from "./delegation.ts";
 import { reserve, confirm, refused } from "./journal.ts";
 import { VaultUnavailable } from "./vault.ts";
 import { invocation, InvalidInput, type Invocation } from "./invocation.ts";
@@ -62,30 +69,60 @@ async function checkedStatus(ref: Delegation, session: Session) {
   return status;
 }
 
-// 只有本机索引存在多份候选时才逐一向原写作机复核。不能跨事务持锁等待网络，
-// 末尾重读索引并要求唯一命中本次实际验证的候选，禁止把调用切换到并发加入的委托。
+async function probe(registration: Registration, id: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const ref = new Delegation(registration, id);
+  const secret = ref.restore();
+  try {
+    const status = await checkedStatus(ref, { registration, signal, shared: true, session_id: id, secret });
+    if ("error_code" in status) {
+      if (status.error_code !== "cli.grant_invalid") throw Error("无法核实原授权");
+      return false;
+    }
+    return "binding" in status;
+  } finally {
+    secret.fill(0);
+  }
+}
+
+// 发起申请的进程可能先于网页批准退出。用原凭据逐笔核实，只有 check 接受有效绑定
+// 才能建立选书索引。待批不影响同书已有授权，失联或答复矛盾则不返回不完整结果。
+export async function recoverBookSessions(
+  registration: Registration,
+  signal: AbortSignal,
+  project?: string
+): Promise<string[]> {
+  const { selected, pending } = bookSnapshot(registration, project);
+  const ids = selected.map(({ id }) => id);
+  for (const id of pending) {
+    if (await probe(registration, id, signal)) ids.push(id);
+  }
+  signal.throwIfAborted();
+  return ids;
+}
+
 export async function resolveBook(
   registration: Registration,
   scope: string,
   signal: AbortSignal
 ): Promise<string> {
-  const ids = bookCandidates(registration, scope);
-  if (ids.length === 1 && ids[0]) return ids[0];
-  let active: string | undefined;
-  for (const id of ids) {
-    signal.throwIfAborted();
-    const ref = new Delegation(registration, id);
-    const secret = ref.restore();
-    try {
-      const status = await checkedStatus(ref, { registration, signal, shared: true, session_id: id, secret });
-      if ("error_code" in status) {
-        if (status.error_code !== "cli.grant_invalid") throw Error("无法核实原授权");
-        continue;
-      }
-      if (!("binding" in status) || active) throw new LostSession();
+  const ids = await recoverBookSessions(registration, signal, scope);
+  return resolveSelected(registration, scope, signal, ids);
+}
+
+// 末尾重读索引只用于核对，不能向最初的集合补入中途出现的委托。
+async function resolveSelected(
+  registration: Registration,
+  scope: string,
+  signal: AbortSignal,
+  ids: string[]
+): Promise<string> {
+  let active = ids.length === 1 ? ids[0] : undefined;
+  if (ids.length > 1) {
+    for (const id of ids) {
+      if (!(await probe(registration, id, signal))) continue;
+      if (active) throw new LostSession();
       active = id;
-    } finally {
-      secret.fill(0);
     }
   }
   if (!active || selectBook(registration, scope) !== active) throw new LostSession();
@@ -101,8 +138,15 @@ export async function business(ref: Delegation, session: Session, action: Action
     return { error_code: "cli.scope_denied" };
   }
   const scope = status.scope === "project" ? status.project_id : "catalog";
-  if (ref.shared && (await resolveBook(ref.registration, scope, session.signal)) !== ref.id)
-    throw new LostSession();
+  // 已指定原委托，只复核已选冲突。这里再次发现待批会重复访问其他申请。
+  if (ref.shared) {
+    const ids = bookCandidates(ref.registration, scope);
+    if (
+      !ids.includes(ref.id) ||
+      (await resolveSelected(ref.registration, scope, session.signal, ids)) !== ref.id
+    )
+      throw new LostSession();
+  }
   if (action.op === "status") {
     ref.withStatus(status, () => undefined);
     // 本机墙钟仅能触发额外查询，不能用来认定授权有效或失效。

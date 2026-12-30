@@ -65,7 +65,10 @@ async function activateFixture(path: string, fingerprint: string, test: object, 
 }
 function client(dir: string, env: NodeJS.ProcessEnv) {
   const pids = new Set<number>();
-  async function call(op: "login" | "context", id?: string): Promise<unknown> {
+  async function call(
+    op: "login" | "context" | "request_access" | "read_book",
+    id?: string
+  ): Promise<unknown> {
     const child = spawn(process.execPath, ["v1.4.2/narrative-maestro.mjs"], {
       cwd: dir,
       env,
@@ -147,7 +150,11 @@ it.runIf(process.platform === "linux" && testVaultAvailable())(
         });
         const headers = { ...originHeaders, "X-Maestro-Version": "3" };
         for (const mode of ["revoke", "expire"]) {
-          const p = z.object({ session_id: z.uuidv7(), pair_code: z.string() }).parse(await call("login"));
+          // 原申请进程已退出。既保留按原委托读取，也覆盖从未查过申请号的单书恢复。
+          const byBook = mode === "expire";
+          const p = z
+            .object({ session_id: z.uuidv7(), pair_code: z.string() })
+            .parse(byBook ? await call("request_access", a.project) : await call("login"));
           const body = {
             ...p,
             question: "核对线索",
@@ -172,14 +179,16 @@ it.runIf(process.platform === "linux" && testVaultAvailable())(
           const [g] =
             await f.admin`select period_kind as kind,expires_at-created_at=interval '8 hours' as eight from cli_grants where id=${gid}`;
           expect(g).toMatchObject({ kind: "creation", eight: true });
-          const read = async () => {
-            const x = await call("context", p.session_id);
+          const read = async (useBook = false) => {
+            const x = useBook ? await call("read_book", a.project) : await call("context", p.session_id);
             expect(
               z.object({ materials: z.tuple([z.object({ text: z.literal("只在原稿可见") })]) }).safeParse(x)
                 .success
             ).toBe(true);
           };
-          await read();
+          if (byBook)
+            expect(await call("read_book", b.project)).toHaveProperty("error_code", "cli.grant_invalid");
+          await read(byBook);
           await read();
           if (mode === "revoke") {
             const url = z.string().parse(process.env["APP_DATABASE_URL"]);
@@ -204,7 +213,7 @@ it.runIf(process.platform === "linux" && testVaultAvailable())(
             await read();
           }
         }
-        expect(pids.size).toBe(9);
+        expect(pids.size).toBe(10);
       } finally {
         await server.close();
       }

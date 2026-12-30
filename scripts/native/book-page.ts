@@ -5,8 +5,8 @@
  */
 import { createHash } from "node:crypto";
 import { CliSessionStatusSchema, type CliSessionStatus } from "@narrative-maestro/shared";
-import { LostSession, checkBooks, sharedBookSessions } from "./delegation.ts";
-import { resume, resolveBook } from "./independent.ts";
+import { LostSession, checkBooks } from "./delegation.ts";
+import { recoverBookSessions, resume, resolveBook } from "./independent.ts";
 import type { Registration } from "./package.ts";
 
 type Project = Extract<CliSessionStatus, { scope: "project" }>;
@@ -14,7 +14,9 @@ type Project = Extract<CliSessionStatus, { scope: "project" }>;
 // MCP 与管理窗口使用同一在线筛选。未能核实某本书时不能从缓存拼出书目；
 // 收集后再次核对本机选择，拦住读取下一本书时并发退出、切机或更换授权。
 export async function verifiedBooks(row: Registration, signal: AbortSignal, project?: string) {
-  const sessions = project ? [await resolveBook(row, project, signal)] : sharedBookSessions(row);
+  const sessions = project
+    ? [await resolveBook(row, project, signal)]
+    : (await recoverBookSessions(row, signal)).sort();
   const books: Project[] = [];
   for (const id of sessions) {
     signal.throwIfAborted();
