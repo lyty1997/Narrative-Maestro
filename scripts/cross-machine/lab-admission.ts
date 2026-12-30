@@ -102,6 +102,7 @@ const signed = z.strictObject({
   payload: z.string().min(2).max(8192),
   signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u)
 });
+export { signed as signedLabRecord };
 export type SignedLabRecord = z.infer<typeof signed>;
 const evidence = z.strictObject({ native: signed, cross: signed, controller: signed, command: signed });
 export type LabEvidence = z.infer<typeof evidence>;

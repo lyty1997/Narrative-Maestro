@@ -34,7 +34,8 @@ async function main() {
   const build = owner.shape.build.parse(process.argv[4] ?? "windows");
   const round = owner.shape.round.parse(Number(process.argv[5] ?? "1"));
   const offline = process.argv.length === 7 && process.argv[6] === "--offline";
-  const creative = process.argv.length === 7 && process.argv[6] === "--workbench";
+  const managed = process.argv.length === 7 && process.argv[6] === "--managed-workbench";
+  const creative = managed || (process.argv.length === 7 && process.argv[6] === "--workbench");
   guard(process.argv.length === 4 || process.argv.length === 6 || offline || creative);
   const lease = owner.parse({
     slot: run,
@@ -56,7 +57,7 @@ async function main() {
     await action();
   };
   report("install");
-  const entry = await install(lab, lease, report);
+  const entry = await install(lab, lease, report, managed);
   if (offline) {
     const row = readRegistration(join(dir, "client"));
     guard(row?.entry.entry_id === entry && row.entry.target === null);
@@ -100,7 +101,7 @@ async function main() {
       wire.send("installed");
       const input = codes.parse(await wire.read("codes"));
       report("pair");
-      const device = await pair(lab, lease, entry, input.pairing, key === "b", report);
+      const device = await pair(lab, lease, entry, input.pairing, key === "b", report, managed);
       const request = digest(checkedBytes(join(dir, "client", "devices", device.device, "request.json")));
       wire.send(
         "paired",

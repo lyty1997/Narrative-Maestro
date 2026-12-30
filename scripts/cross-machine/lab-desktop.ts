@@ -36,7 +36,12 @@ export function initializeDesktopClaims(base: string, local: LabPolicy) {
 
 // 读到的实测值须由本机固定任务和当前受信的写作机回执提供，不能从候选命令复制。
 // 只登记执行意图。领取后若发生中断，按原号核实结果，不能把领取记录当成功。
-export function claimDesktopAction(
+export function claimDesktopAction(...args: Parameters<typeof takeDesktopAction>): boolean {
+  return !!takeDesktopAction(...args);
+}
+
+// 保留本次握手的起点。固定执行器在完成磁盘操作后、真正启动前用同一个截止窗口复核。
+export function takeDesktopAction(
   base: string,
   raw: Uint8Array,
   reserve: Uint8Array,
@@ -54,14 +59,14 @@ export function claimDesktopAction(
   const nonce = randomBytes(32).toString("hex");
   const checked = refresh(nonce);
   const store = openLabStore(base, "desktop");
-  const validate = () => {
+  const validate = (answer = checked, challenge = nonce) => {
     const { local, observed } = observe();
     const op = verifyDesktopReservation(local, reserve, receipt, observed);
     const action = verifyLabOperation(local, raw);
     guard(action.commandHash === phase.commandHash && op.requestHash === first.requestHash);
     guard(action.requestHash === op.requestHash && (action.action === "stage" || action.action === "start"));
-    const { status: writer, request } = currentCheck(local, action, nonce, checked.writer);
-    const { proof, remainingMs } = checked.controller;
+    const { status: writer, request } = currentCheck(local, action, challenge, answer.writer);
+    const { proof, remainingMs } = answer.controller;
     verifyControllerCheck(local, proof, op.claim.run, checkedWindow(request, remainingMs));
     const left = Math.min(remainingMs, writer.remainingMs);
     const elapsed = uptime() - start;
@@ -109,6 +114,15 @@ export function claimDesktopAction(
     return true;
   });
   // COMMIT 可能等待读锁。等待期间若本机停用或时间已耗尽，保留领取记录，禁止执行和重领。
-  if (claimed) validate();
-  return claimed;
+  if (!claimed) return null;
+  validate();
+  return () => {
+    // 耗时的包核对和回读期间控制端可能已停调度，独立检查点不一定随之变化。
+    // 领取后只重新问询，不重领。先后两份证明都必须仍在原来的时间窗口内。
+    validate();
+    const current = randomBytes(32).toString("hex");
+    const reply = refresh(current);
+    validate();
+    validate(reply, current);
+  };
 }

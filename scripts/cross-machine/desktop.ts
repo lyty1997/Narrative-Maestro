@@ -9,15 +9,9 @@ import { userInfo, hostname } from "node:os";
 import { once } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
 import { statfsSync, statSync } from "node:fs";
-import {
-  checkedBytes,
-  directory,
-  fileHash,
-  inspect,
-  readRegistration,
-  verifyFiles
-} from "../native/files.ts";
-import { digest, manifest, releaseFiles, setup, windowsDesktop, type Manifest } from "../native/package.ts";
+import { directory, inspect, readRegistration, verifyFiles } from "../native/files.ts";
+import { releaseFiles, windowsDesktop, type Manifest } from "../native/package.ts";
+import { verifyWindowsBuild } from "./desktop-packages.ts";
 import { Blocked, guard, inventory, owner, type Inventory, type Owner } from "./lab.ts";
 import { checkDevice, type Device } from "./client.ts";
 
@@ -151,7 +145,7 @@ async function drive(
   }
   guard((await closed) === 0);
 }
-export function trustedPackage(input: Inventory, claim: Owner) {
+export function trustedPackage(input: Inventory, claim: Owner, managed = false) {
   const lab = inventory.parse(input);
   const lease = owner.parse(claim);
   guard(
@@ -160,23 +154,24 @@ export function trustedPackage(input: Inventory, claim: Owner) {
   const user = lab.windows.user;
   guard(userInfo().username === user);
   verifyMachine(lab.windows.instance);
-  const { exe, release } = checkPackage(lease.build, lease.sha256);
+  // 固定任务只用本轮目录，任何缺件均停止，不能回退到人工短批的全局包。
+  const { exe, release } = managed
+    ? verifyWindowsBuild(join(base, "runs", lease.run, "packages", lease.build), lease.sha256)
+    : checkPackage(lease.build, lease.sha256);
   guard(release.version === lease.version);
   const dest = join(directory(desktopRoot(lease.run, user, userInfo().username)), "client");
   return { dest, exe, user, release };
 }
 export function checkPackage(build: Owner["build"], expected: string) {
-  const dir = directory(join(base, "packages", build));
-  const exe = join(dir, setup);
-  const bytes = checkedBytes(join(dir, "manifest.json"));
-  guard(digest(fileHash(exe) + ":" + digest(bytes)) === expected);
-  const release = manifest.parse(JSON.parse(bytes.toString("utf8")));
-  guard(release.files[windowsDesktop]);
-  verifyFiles(dir, release);
-  return { exe, release };
+  return verifyWindowsBuild(join(base, "packages", build), expected);
 }
-export async function install(lab: Inventory, lease: Owner, report?: (stage: string) => void) {
-  const { dest, user, exe, release } = trustedPackage(lab, lease);
+export async function install(
+  lab: Inventory,
+  lease: Owner,
+  report?: (stage: string) => void,
+  managed = false
+) {
+  const { dest, user, exe, release } = trustedPackage(lab, lease, managed);
   guard(!inspect(dest));
   checkInstallSpace(exe, release);
   await drive(user, exe, { action: "install", dest }, report);
@@ -197,9 +192,10 @@ export async function pair(
   entry: string,
   code: string,
   manual: boolean,
-  report?: (stage: string) => void
+  report?: (stage: string) => void,
+  managed = false
 ): Promise<Device> {
-  const { dest, user, release } = trustedPackage(lab, lease);
+  const { dest, user, release } = trustedPackage(lab, lease, managed);
   const before = readRegistration(dest);
   guard(
     before?.entry.target === null &&

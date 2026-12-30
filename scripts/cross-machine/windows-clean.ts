@@ -46,7 +46,8 @@ function owned(file: string) {
 }
 let step = "claim";
 function cleanup() {
-  guard(process.platform === "win32" && process.argv.length === 4);
+  const managed = process.argv.length === 5 && process.argv[4] === "--managed-workbench";
+  guard(process.platform === "win32" && (process.argv.length === 4 || managed));
   const run = trial.parse(process.argv[2]);
   const user = process.argv[3] ?? "";
   const out = directory(desktopRoot(run, user, userInfo().username));
@@ -56,14 +57,18 @@ function cleanup() {
   const claim = parseLabRecord(checkedBytes(join(root, "retired.json")), retired);
   guard(claim.run === run);
   const { build, round } = claim;
-  const { dest, exe, release } = trustedPackage(lab, {
-    slot: run,
-    run,
-    build,
-    round,
-    version: lab.version,
-    sha256: lab.packages[build]
-  });
+  const { dest, exe, release } = trustedPackage(
+    lab,
+    {
+      slot: run,
+      run,
+      build,
+      round,
+      version: lab.version,
+      sha256: lab.packages[build]
+    },
+    managed
+  );
   step = "registration";
   const row = readRegistration(dest);
   guard(
