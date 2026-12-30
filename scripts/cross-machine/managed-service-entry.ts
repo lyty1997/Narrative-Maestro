@@ -11,7 +11,7 @@ import { owner, rootText } from "../remote/system.ts";
 import { watchTermination } from "./batch-lifetime.ts";
 import { parseLabRecord } from "./dedicated.ts";
 import { guard } from "./lab.ts";
-import { readEntry, submitEntry } from "./managed-service-entry-channel.ts";
+import { relayEntry } from "./managed-service-wire-relay.ts";
 import { entryDevice } from "./managed-service-entry-address.ts";
 import {
   checkEntryLogin,
@@ -58,7 +58,7 @@ async function run() {
     );
   }
   const stopped = new AbortController();
-  const signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(30000)]);
+  const signal = stopped.signal;
   const unwatch = watchTermination(stopped, process.stdin);
   const abort = () => {
     stopped.abort();
@@ -69,17 +69,7 @@ async function run() {
   process.stdout.on("error", abort);
   signal.addEventListener("abort", cancel, { once: true });
   try {
-    const input = await readEntry(process.stdin, signal);
-    recheck();
-    const output = await submitEntry(input, signal);
-    recheck();
-    signal.throwIfAborted();
-    await new Promise<void>((resolve, reject) => {
-      process.stdout.write(output, (error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
+    await relayEntry(process.stdin, process.stdout, signal, recheck);
     signal.throwIfAborted();
   } finally {
     unwatch();
@@ -89,4 +79,5 @@ async function run() {
 void run().catch(() => {
   process.exitCode = 1;
   process.stdin.destroy();
+  process.stdout.destroy();
 });

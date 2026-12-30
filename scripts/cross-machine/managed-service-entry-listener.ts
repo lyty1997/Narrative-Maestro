@@ -13,13 +13,18 @@ import { owner } from "../remote/system.ts";
 import { guard } from "./lab.ts";
 import { entryDevice } from "./managed-service-entry-address.ts";
 import { receiveEntry } from "./managed-service-entry-channel.ts";
-import { dispatchEntry, type EntryRoutes } from "./managed-service-entry-envelope.ts";
+import { wireDispatch } from "./managed-service-wire-dispatch.ts";
 import { entryScope, entrySocket, type EntryScope } from "./managed-service-entry-policy.ts";
 import { servicePaths } from "./managed-service-unit.ts";
 import { readSitePolicy } from "./managed-site-files.ts";
 
 // measure 必须静态绑定本机已核准的身份及入口原件。它没有网络输入。
-export async function serveEntry(routes: EntryRoutes, stop: AbortSignal, measure: () => EntryScope) {
+export async function serveEntry(
+  routes: Parameters<typeof wireDispatch>[0],
+  stop: AbortSignal,
+  measure: () => EntryScope,
+  gate: Parameters<typeof wireDispatch>[2]
+) {
   stop.throwIfAborted();
   const slot = entryScope.parse(measure());
   owner("/run", true);
@@ -62,16 +67,14 @@ export async function serveEntry(routes: EntryRoutes, stop: AbortSignal, measure
       }
     }
     current();
-    // 只处理单文档动作。套接字断开不释放仍在处理退役或对账的工作槽。
+    // 保留原单文档入口；当轮交互和原件有独立边界。断开不释放尚在收尾的任务。
+    const dispatch = wireDispatch(routes, current, gate);
     server.on("connection", (socket) => {
       if (!ready || signal.aborted || work.size >= 4) {
         socket.destroy();
         return;
       }
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
-      const job = receiveEntry(socket, slot.uid, deadline, (raw, active) =>
-        dispatchEntry(raw, routes, current, active)
-      );
+      const job = receiveEntry(socket, slot.uid, signal, dispatch.legacy, dispatch.framed);
       work.add(job);
       const settled = () => {
         work.delete(job);

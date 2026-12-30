@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：固定 Unix 流两端核验内核 UID，一次只传一个有界文档，正常半关闭后才允许处理。
+ * 文件摘要：固定 Unix 流两端核验内核 UID，每条连接只处理一次原清单或按用途限定的交互。
  */
 
 import { once } from "node:events";
@@ -12,8 +12,11 @@ import { peerUid } from "../../apps/api/src/cli/peer.ts";
 import { guard } from "./lab.ts";
 import { entryInput, entryOutput } from "./managed-service-entry-envelope.ts";
 import { entrySocket } from "./managed-service-entry-policy.ts";
+import { whileActive } from "./managed-service-pipe-io.ts";
+import { wireBudget, wireReader, writeWire, type WireReader } from "./managed-service-wire-io.ts";
+import { controlLimit, wireReply, type WireRequest } from "./managed-service-wire-format.ts";
 
-const limit = 64 * 1024;
+const limit = controlLimit;
 
 export async function readEntry(stream: Readable, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -39,11 +42,12 @@ export async function readEntry(stream: Readable, signal: AbortSignal) {
   }
 }
 
-async function send(socket: Socket, bytes: Buffer, signal: AbortSignal) {
+export async function endEntry(socket: Socket, bytes: Buffer | undefined, signal: AbortSignal) {
   signal.throwIfAborted();
-  guard(!socket.destroyed && bytes.length > 0 && bytes.length <= limit);
+  guard(!socket.destroyed && (!bytes || (bytes.length > 0 && bytes.length <= limit)));
   const flushed = finished(socket, { readable: false, cleanup: true, signal });
-  socket.end(bytes);
+  if (bytes) socket.end(bytes);
+  else socket.end();
   await flushed;
   guard(socket.writableFinished);
 }
@@ -68,35 +72,69 @@ async function usingPeer<T>(socket: Socket, signal: AbortSignal, work: (active: 
   }
 }
 
+export type FramedEntry = (
+  request: WireRequest,
+  reader: WireReader,
+  send: (bytes: Buffer) => Promise<void>,
+  window: ReturnType<typeof wireBudget>["normal"]
+) => Promise<Buffer>;
+
 export function receiveEntry(
   socket: Socket,
   uid: number,
   signal: AbortSignal,
-  handle: (input: Buffer, active: AbortSignal) => Promise<Buffer>
+  handle: (input: Buffer, active: AbortSignal) => Promise<Buffer>,
+  framed?: FramedEntry
 ) {
   return usingPeer(socket, signal, async (active) => {
-    guard(uid > 0 && (await peerUid(socket)) === uid);
-    active.throwIfAborted();
-    const input = await readEntry(socket, active);
-    entryInput(input);
-    active.throwIfAborted();
-    const result = await handle(input, active);
-    entryOutput(result);
-    await send(socket, result, active);
+    const { normal, supply } = wireBudget(active);
+    guard(uid > 0 && (await whileActive(normal.signal, peerUid(socket))) === uid);
+    const reader = wireReader(socket);
+    const { bytes, request } = await reader.first(normal.signal);
+    normal.check();
+    if (!request) {
+      const result = await handle(bytes, normal.signal);
+      entryOutput(result);
+      normal.check();
+      await endEntry(socket, result, normal.signal);
+      return;
+    }
+    guard(framed);
+    const window = request.op === "supply" ? supply : normal;
+    const result = await framed(request, reader, (frame) => writeWire(socket, frame, window.signal), window);
+    window.check();
+    const reply = wireReply(request.op, result);
+    guard(!("nonce" in reply));
+    if (request.op === "stage" || request.op === "start") {
+      reader.clear();
+      await writeWire(socket, result, window.signal);
+      await reader.end(window.signal);
+      window.check();
+      await endEntry(socket, undefined, window.signal);
+    } else await endEntry(socket, result, window.signal);
   });
 }
 
 // 不能由参数、原始命令、请求字段或环境变量选择目的地。
-export function submitEntry(input: Buffer, signal: AbortSignal) {
-  const raw = Buffer.from(input);
-  entryInput(raw);
+export function connectEntry<T>(
+  signal: AbortSignal,
+  run: (socket: Socket, active: AbortSignal) => Promise<T>
+) {
   const socket = new Socket({ allowHalfOpen: true });
   return usingPeer(socket, signal, async (active) => {
     const connected = once(socket, "connect", { signal: active });
     socket.connect(entrySocket);
     await connected;
-    guard((await peerUid(socket)) === 0);
-    await send(socket, raw, active);
+    guard((await whileActive(active, peerUid(socket))) === 0);
+    return run(socket, active);
+  });
+}
+
+export function submitEntry(input: Buffer, signal: AbortSignal) {
+  const raw = Buffer.from(input);
+  entryInput(raw);
+  return connectEntry(signal, async (socket, active) => {
+    await endEntry(socket, raw, active);
     const result = await readEntry(socket, active);
     entryOutput(result);
     return result;

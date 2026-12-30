@@ -19,7 +19,7 @@ import { cleanupHash, writerReport } from "./lab-soak.ts";
 import type { FixedService } from "./managed-service.ts";
 import { checkWriterLimits } from "./managed-writer-capacity.ts";
 
-const envelope = z.strictObject({
+export const entryEvidence = z.strictObject({
   native: signedLabRecord,
   cross: signedLabRecord,
   controller: signedLabRecord,
@@ -46,7 +46,7 @@ function one<T>(raw: Uint8Array, schema: z.ZodType<T>) {
 }
 
 export function entryInput(raw: Uint8Array) {
-  one(raw, envelope);
+  one(raw, entryEvidence);
 }
 
 export function entryOutput(raw: Uint8Array) {
@@ -55,7 +55,7 @@ export function entryOutput(raw: Uint8Array) {
   return parsed;
 }
 
-// 这里只提供单清单已有动作。stage/start 还缺控制端当次核对，finish 还缺双端回收证据。
+// 这里只提供单清单已有动作。stage/start 需控制端当次核对，finish 需双端回收证据。
 // 这三类均不能由清单代为完成。check 只读预检也不能充当核对或领取回执。
 export async function dispatchEntry(
   input: Uint8Array,

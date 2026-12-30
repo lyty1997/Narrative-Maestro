@@ -1,0 +1,927 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：核实冷启动和双向问答，真实流转发、暂存、失联和路由跨阶段拒绝。
+ */
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
+import { writerJournal } from "../../scripts/cross-machine/managed-writer-journal.ts";
+import { writerAdmission } from "../../scripts/cross-machine/managed-service-wire-admission.ts";
+import { receiveEntry } from "../../scripts/cross-machine/managed-service-entry-channel.ts";
+import { wireDispatch } from "../../scripts/cross-machine/managed-service-wire-dispatch.ts";
+import { wireBudget, wireReader } from "../../scripts/cross-machine/managed-service-wire-io.ts";
+import { encodeWire, wireReply } from "../../scripts/cross-machine/managed-service-wire-format.ts";
+import { relayEntry } from "../../scripts/cross-machine/managed-service-wire-relay.ts";
+import { guard } from "../../scripts/cross-machine/lab.ts";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough, Readable } from "node:stream";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { deviceRegistry } from "../../packages/core/src/services/cli-device.ts";
+import type * as Dedicated from "../../scripts/cross-machine/dedicated.ts";
+import { writerInstance } from "../../scripts/cross-machine/dedicated.ts";
+import {
+  candidateId,
+  checkedWindow,
+  labPolicy,
+  proofHash,
+  signLabRecord,
+  verifyLabOperation,
+  verifyLabReceipt,
+  type LabAction
+} from "../../scripts/cross-machine/lab-admission.ts";
+import { currentCheck, reservationFor } from "../../scripts/cross-machine/lab-reservation.ts";
+import { cleanupHash } from "../../scripts/cross-machine/lab-soak.ts";
+import { readSiteRelease } from "../../scripts/cross-machine/managed-site-files.ts";
+import {
+  initializeManagedWriter,
+  ManagedWriter,
+  type WriterHost
+} from "../../scripts/cross-machine/managed-writer.ts";
+import { writerReceipt, type ConfirmDispatch } from "../../scripts/cross-machine/managed-writer-release.ts";
+import { digest } from "../../scripts/native/package.ts";
+
+const sandbox = vi.hoisted(() => ({ base: "", socket: "" }));
+vi.mock("../../scripts/cross-machine/managed-service-unit.ts", () => ({ servicePaths: sandbox }));
+const hostKey = vi.hoisted(() => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA" + "Z".repeat(42));
+vi.mock("../../scripts/cross-machine/dedicated.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof Dedicated>();
+  const { inventory } = await import("../../scripts/cross-machine/lab.ts");
+  const { digest } = await import("../../scripts/native/package.ts");
+  return {
+    ...actual,
+    dedicatedSlot: inventory.refine(
+      (s) =>
+        s.hostKey === digest(hostKey) &&
+        actual.dedicatedSlot.safeParse({
+          ...s,
+          hostKey: "a80cd622338b5ecedf8b1a137196f5132555015cbdbec8f8a44f013286d1fe51"
+        }).success
+    )
+  };
+});
+
+const payload = Buffer.from("隔离工作台\0".repeat(18000));
+const hash = (n: number) => n.toString(16).padStart(64, "0");
+const id = (n: number) => hash(n).slice(-24);
+const pack = (input: unknown) => Buffer.from(JSON.stringify(input));
+const users = "35d23f71-14f3-4621-a6ff-ec6451273084";
+const slot = {
+  slot: id(1),
+  writer: "192.168.0.164",
+  linux: { instance: writerInstance, user: "nm-lab-writer" },
+  windows: { instance: users, user: "nm-lab-a" },
+  windowsB: { instance: users, user: "nm-lab-b" },
+  hostKey: digest(hostKey),
+  version: "1.5.15",
+  packages: { windows: hash(1), linux: hash(2) }
+};
+const pair = () => generateKeyPairSync("ed25519");
+const roles = { controller: pair(), native: pair(), cross: pair(), writer: pair(), desktop: pair() };
+const keys = Object.fromEntries(
+  Object.entries(roles).map(([name, k]) => [
+    name,
+    k.publicKey.export({ format: "der", type: "spki" }).toString("base64url")
+  ])
+);
+const binding = { campaign: id(9), generation: 1 };
+const managers = {
+  writerManager: hash(3),
+  desktopManager: hash(4),
+  writerRunner: hash(5),
+  desktopRunner: hash(6)
+};
+const local = labPolicy.parse({
+  ...binding,
+  ...managers,
+  keys,
+  enabled: true,
+  revoked: [],
+  writerUid: 1001,
+  windowsA: "S-1-5-21-1-2-3-1002",
+  windowsB: "S-1-5-21-1-2-3-1003"
+});
+const source = {
+  repository: "lyty1997/Narrative-Maestro",
+  version: slot.version,
+  commit: "1".repeat(40),
+  adapter: hash(7),
+  migrations: hash(8),
+  lock: hash(9)
+} as const;
+const native = signLabRecord(
+  "native",
+  { ...binding, source, tools: hash(10), package: slot.packages.windows },
+  roles.native.privateKey
+);
+const cross = signLabRecord(
+  "cross",
+  { ...binding, source, tools: hash(11), package: slot.packages.linux, workbench: digest(payload) },
+  roles.cross.privateKey
+);
+const requestFields = {
+  ...binding,
+  ...managers,
+  slot,
+  run: slot.slot,
+  batch: id(2),
+  nativeProof: proofHash(native),
+  crossProof: proofHash(cross),
+  scenario: "workbench",
+  build: "windows",
+  round: 1
+} as const;
+const controller = signLabRecord("controller", requestFields, roles.controller.privateKey);
+function command(action: LabAction, claim = controller, run = slot.slot, second = cross) {
+  return pack({
+    native,
+    cross: second,
+    controller: claim,
+    command: signLabRecord(
+      "command",
+      {
+        ...binding,
+        run,
+        request: proofHash(claim),
+        action
+      },
+      roles.controller.privateKey
+    )
+  });
+}
+
+const stage = command("stage"),
+  start = command("start"),
+  collect = command("collect");
+const staged = verifyLabOperation(local, stage);
+const candidate = candidateId(staged.claim);
+
+function desktop(action: LabAction, evidence = candidate) {
+  const op = verifyLabOperation(local, command(action));
+  return signLabRecord(
+    "desktop",
+    {
+      ...binding,
+      run: slot.slot,
+      request: op.requestHash,
+      action,
+      command: op.commandHash,
+      result: "done",
+      evidence
+    },
+    roles.desktop.privateKey
+  );
+}
+
+function confirm(raw: Uint8Array): ConfirmDispatch {
+  const op = verifyLabOperation(local, raw);
+  return (nonce, check, signal) => {
+    signal.throwIfAborted();
+    const { request } = currentCheck(local, op, nonce, check);
+    const remainingMs = 30000;
+    const proof = signLabRecord(
+      "command",
+      { ...binding, run: slot.slot, request: checkedWindow(request, remainingMs), action: "check" },
+      roles.controller.privateKey
+    );
+    return Promise.resolve({ proof, remainingMs });
+  };
+}
+
+vi.mock("../../scripts/cross-machine/managed-service-entry-policy.ts", () => ({
+  get entrySocket() {
+    return sandbox.socket;
+  }
+}));
+vi.mock("../../apps/api/src/cli/peer.ts", () => ({
+  peerUid: (s: { pending: boolean; server?: unknown }) => Promise.resolve(s.server ? 911 : 0)
+}));
+const raw = (action: LabAction) => JSON.parse(command(action).toString()) as unknown;
+const supply = encodeWire({ op: "supply", raw: raw("stage"), bytes: payload.length });
+function noUse(): never {
+  throw Error("不得提前运行收尾");
+}
+
+function rig() {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "wi-")));
+  sandbox.base = base;
+  sandbox.socket = join(base, "local");
+  onTestFinished(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+  const store = join(base, "candidates");
+  mkdirSync(store, { mode: 0o700 });
+  mkdirSync(join(base, "intake"), { mode: 0o700 });
+  writeFileSync(join(base, "policy.json"), pack(local), { mode: 0o400 });
+  const link = new AbortController();
+  initializeManagedWriter(base, local);
+  let policy = local;
+  const prepare = vi.fn(() =>
+    Promise.resolve({
+      run: slot.slot,
+      pack: { build: "windows", round: 1, sha256: slot.packages.windows },
+      a: { account: randomUUID(), tenant: randomUUID() },
+      b: { account: randomUUID(), tenant: randomUUID() }
+    })
+  );
+  const launch = vi.fn(() => Promise.resolve());
+  const contain = vi.fn();
+  const host: WriterHost = {
+    site: () => ({
+      local: policy,
+      instance: writerInstance,
+      address: slot.writer,
+      hostKey: slot.hostKey,
+      manager: local.writerManager,
+      runner: local.writerRunner,
+      isolated: true,
+      stopped: false,
+      service: {
+        uid: 1001,
+        gid: 1001,
+        name: slot.linux.user,
+        dir: "/home/" + slot.linux.user,
+        shell: "/usr/sbin/nologin"
+      }
+    }),
+    idle: () => true,
+    measure: (id) => readSiteRelease(base, policy, id),
+    read: () => ({
+      registry: deviceRegistry(JSON.stringify({ transportUid: 1002, devices: [] })),
+      keys: "",
+      history: undefined,
+      hostKey,
+      port: 22,
+      pending: [],
+      disabled: [],
+      expired: 0
+    }),
+    exclusive: (fn) => fn(),
+    prepare,
+    launch,
+    contain,
+    stopped: noUse,
+    remove: noUse,
+    disabledRows: noUse,
+    archive: noUse,
+    freeze: noUse,
+    audit: noUse,
+    release: noUse
+  };
+  const writer = new ManagedWriter(base, host, roles.writer.privateKey, () => ({
+    bootId: writerInstance,
+    uptimeMs: 100
+  }));
+  writer.restart();
+  const now = () => ({ bootId: writerInstance, uptimeMs: 100 });
+  const ledger = new LabLedger(base, 1, now);
+  const journal = writerJournal(base, local);
+  const hold = vi.fn(() => {
+    ledger.stop();
+  });
+  const view = vi.fn(() => hash(33));
+  const gate = writerAdmission(local, { inspect: view, hold, ledger, journal });
+  gate.recover();
+  const routes = wireDispatch(writer, () => policy, gate);
+  const target = join(store, candidate);
+  const admission = async (input: Readable, active = link.signal) => {
+    const reader = wireReader(input);
+    const { request } = await reader.first(active);
+    if (!request) throw Error("missing");
+    return wireReply(request.op, await routes.framed(request, reader, noUse, wireBudget(active).supply));
+  };
+  const upload = (data = payload) => admission(Readable.from([supply, data]));
+  const reserve = () => {
+    expect(writer.reserve(command("open")).fresh).toBe(true);
+    expect(writer.reserve(command("reserve")).fresh).toBe(true);
+  };
+  return {
+    store,
+    target,
+    link,
+    ledger,
+    writer,
+    gate,
+    root: join(base, "intake"),
+    restart() {
+      writer.restart();
+      const reopened = writerAdmission(local, {
+        ledger: new LabLedger(base, 1, now),
+        journal: writerJournal(base, local),
+        inspect: view,
+        hold
+      });
+      reopened.recover();
+      return wireDispatch(writer, () => policy, reopened);
+    },
+    journal,
+    view,
+    hold,
+    routes,
+    admission,
+    upload,
+    reserve,
+    prepare,
+    launch,
+    contain,
+    stop() {
+      policy = { ...local, enabled: false };
+    }
+  };
+}
+function collected(reverse = false) {
+  const common = { devices: [hash(502), hash(503)], stopped: true, remaining: 0, unresolved: 0 };
+  const a = { ...common, production: true, workbench: true, charged: 0, active: 0, archiveVerified: true };
+  const b = {
+    ...common,
+    devices: reverse ? [...common.devices].reverse() : common.devices,
+    a: "revoked",
+    b: "restored",
+    uninstalled: 2
+  };
+  return {
+    writer: {
+      report: a,
+      receipt: writerReceipt(
+        local,
+        verifyLabOperation(local, collect),
+        roles.writer.privateKey,
+        "done",
+        cleanupHash("writer", a)
+      )
+    },
+    desktop: { report: b, receipt: desktop("collect", cleanupHash("desktop", b)) }
+  };
+}
+
+type Rig = ReturnType<typeof rig>;
+async function channel(site: Rig) {
+  const errors: unknown[] = [];
+  const tasks: Promise<void>[] = [];
+  const server = createServer({ pauseOnConnect: true, allowHalfOpen: true }, (socket) => {
+    const job = receiveEntry(socket, 911, site.link.signal, site.routes.legacy, site.routes.framed);
+    tasks.push(
+      job.catch((error: unknown) => {
+        errors.push(error);
+      })
+    );
+  });
+  server.listen(sandbox.socket);
+  await once(server, "listening");
+  onTestFinished(async () => {
+    site.link.abort();
+    server.close();
+    await once(server, "close");
+    await Promise.all(tasks);
+  });
+  async function exchange(input: Buffer, body?: Buffer) {
+    const output = new PassThrough();
+    const data = body ? [input.subarray(0, 3), input.subarray(3), body] : [input];
+    await relayEntry(Readable.from(data), output, site.link.signal, () => {
+      site.link.signal.throwIfAborted();
+    });
+    return output.read() as Buffer;
+  }
+  async function dispatch(
+    op: "stage" | "start",
+    fault?: "old" | "disconnect" | "early" | "desktop" | "late" | "after-preparation"
+  ) {
+    const send = new PassThrough(),
+      receive = new PassThrough();
+    const failed = new AbortController();
+    const end = AbortSignal.any([site.link.signal, failed.signal, AbortSignal.timeout(5000)]);
+    const task = relayEntry(send, receive, end, () => {
+      end.throwIfAborted();
+    });
+    const complete = task.finally(() => {
+      receive.end();
+    });
+    void complete.catch(() => undefined);
+    const row =
+      op === "stage"
+        ? { op, raw: raw(op) }
+        : {
+            op,
+            raw: raw(op),
+            stage: raw("stage"),
+            desktop: desktop("stage", fault === "desktop" ? hash(99) : candidate)
+          };
+    send.write(encodeWire(row));
+    const response = wireReader(receive);
+    let previous: Buffer | undefined;
+    const nonces = new Set<string>();
+    try {
+      for (;;) {
+        const received = wireReply(op, await response.line(end));
+        if (!("nonce" in received)) {
+          guard("proof" in received && "fresh" in received && nonces.size > 0);
+          send.end();
+          await complete;
+          await response.end(end);
+          return verifyLabReceipt(local, "writer", received.proof, verifyLabOperation(local, command(op)));
+        }
+        guard(!nonces.has(received.nonce));
+        nonces.add(received.nonce);
+        if (fault === "disconnect" || (fault === "after-preparation" && site.prepare.mock.calls.length > 0))
+          failed.abort();
+        if (fault === "late") site.stop();
+        const proof = await confirm(op === "stage" ? stage : start)(received.nonce, received.writer, end);
+        const reply = encodeWire(proof);
+        if (fault === "early") send.write(Buffer.concat([reply, reply]));
+        else send.write(fault === "old" && previous ? previous : reply);
+        previous = reply;
+      }
+    } finally {
+      failed.abort();
+      send.destroy();
+      receive.destroy();
+      await Promise.allSettled([complete]);
+    }
+  }
+  return { errors, exchange, dispatch };
+}
+
+const linux = process.platform === "linux";
+describe.runIf(linux)("写作机收件和当轮复核", () => {
+  it("冷启动按阶段收存、预检、开批、预扣、双方核对与启动，查回不能代替完整回收", async () => {
+    const site = rig();
+    const { exchange, dispatch } = await channel(site);
+    const before = site.ledger.status();
+    await expect(exchange(command("check"))).rejects.toThrow();
+    expect(readdirSync(site.store)).toEqual([]);
+    expect(wireReply("supply", await exchange(supply, payload))).toEqual({ candidate, fresh: true });
+    expect(wireReply("supply", await exchange(supply, payload))).toEqual({ candidate, fresh: false });
+    expect(site.ledger.status()).toEqual(before);
+    expect(site.journal.inventory().count).toBe(0);
+    expect(site.prepare).not.toHaveBeenCalled();
+    expect(site.launch).not.toHaveBeenCalled();
+    await exchange(command("check"));
+    await exchange(command("open"));
+    await exchange(command("reserve"));
+    const dst = wireReply(
+      "check",
+      await exchange(encodeWire({ op: "check", raw: raw("stage"), nonce: hash(35) }))
+    );
+    guard("status" in dst);
+    expect(currentCheck(local, staged, hash(35), dst).request).toMatch(/^[a-f0-9]{64}$/u);
+    expect((await dispatch("stage")).result).toBe("done");
+    await expect(dispatch("start", "desktop")).rejects.toThrow();
+    expect(site.prepare).not.toHaveBeenCalled();
+    expect((await dispatch("start")).result).toBe("accepted");
+    expect(site.prepare).toHaveBeenCalledTimes(1);
+    expect(site.launch).toHaveBeenCalledTimes(1);
+    await expect(
+      exchange(encodeWire({ op: "finish", raw: raw("collect"), evidence: collected() }))
+    ).rejects.toThrow();
+    const found = site.writer.reserve(command("query"));
+    expect(
+      verifyLabReceipt(local, "writer", found.proof, verifyLabOperation(local, command("query"))).result
+    ).toBe("hold");
+    expect(site.ledger.status()).toMatchObject({ rounds: 1, pendingRun: slot.slot });
+  });
+
+  it.each(["old", "early", "disconnect", "late"] as const)(
+    "确认时 %s 不能派发、重扣或丢掉未完成记账",
+    async (fault) => {
+      const site = rig();
+      await site.upload();
+      site.reserve();
+      const { dispatch } = await channel(site);
+      await expect(dispatch("stage", fault)).rejects.toThrow();
+      expect(site.journal.inventory().count).toBe(0);
+      expect(site.ledger.status()).toMatchObject({ rounds: 1, pendingRun: slot.slot });
+      expect(site.prepare).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(["short", "suffix", "digest", "extra", "aborted", "timeout"] as const)(
+    "首次交付 %s，未发布且保留未明原件",
+    async (fault) => {
+      const site = rig();
+      const input = new PassThrough();
+      const task = site.admission(input);
+      const denied = expect(task).rejects.toThrow();
+      input.write(supply);
+      await vi.waitFor(() => {
+        expect(existsSync(join(site.store, ".incoming"))).toBe(true);
+      });
+      if (fault === "aborted") input.destroy(Error("lost"));
+      else if (fault === "timeout") site.link.abort();
+      else
+        input.end(
+          fault === "short"
+            ? payload.subarray(1)
+            : fault === "digest"
+              ? Buffer.alloc(payload.length)
+              : Buffer.concat([payload, fault === "extra" ? supply : Buffer.of(0)])
+        );
+      await denied;
+      input.destroy();
+      expect(site.hold).toHaveBeenCalledTimes(1);
+      expect(readdirSync(site.store)).toEqual([".incoming"]);
+      expect(site.ledger.status()).toMatchObject({ rounds: 0, batches: 0, stopped: "manual" });
+    }
+  );
+
+  it("重复收件仍核对完整流，截断、尾随、同长换内容都不覆盖已封存原件", async () => {
+    const site = rig();
+    expect(await site.upload()).toEqual({ candidate, fresh: true });
+    await expect(site.upload(payload.subarray(1))).rejects.toThrow();
+    await expect(site.upload(Buffer.alloc(payload.length))).rejects.toThrow();
+    await expect(site.upload(Buffer.concat([payload, Buffer.of(10)]))).rejects.toThrow();
+    expect(await site.upload()).toEqual({ candidate, fresh: false });
+    expect(readFileSync(join(site.target, "workbench"))).toEqual(payload);
+    expect(site.hold).not.toHaveBeenCalled();
+    expect(site.ledger.status().rounds).toBe(0);
+  });
+  it("三份无归属记录的旧目录不能用来续收，保留全部现场", async () => {
+    const site = rig();
+    for (const k of [97, 98, 99]) mkdirSync(join(site.store, hash(k)), { mode: 0o700 });
+    await expect(site.upload()).rejects.toThrow();
+    expect(readdirSync(site.store)).toEqual([97, 98, 99].map(hash));
+    expect(site.hold).toHaveBeenCalledOnce();
+  });
+  it("未完流互斥，开批不能抢跑，收件中本机停用不得发布", async () => {
+    const site = rig();
+    const source = new PassThrough();
+    const unsealed = site.admission(source);
+    source.write(supply);
+    await vi.waitFor(() => {
+      expect(existsSync(join(site.store, ".incoming"))).toBe(true);
+    });
+    await expect(site.upload()).rejects.toThrow();
+    await expect(site.routes.legacy(command("open"), site.link.signal)).rejects.toThrow();
+    site.ledger.stop();
+    source.end(payload);
+    await expect(unsealed).rejects.toThrow();
+    expect(site.ledger.status()).toMatchObject({ rounds: 0, batches: 0 });
+    expect(existsSync(site.target)).toBe(false);
+  });
+});
+describe.runIf(linux)("收件记录先于预扣", () => {
+  it("收件后重启复核同一原件，开批预扣只读原记录且同号不重扣", async () => {
+    const site = rig();
+    expect(await site.upload()).toEqual({ candidate, fresh: true });
+    const file = join(site.root, "01.json");
+    const before = readFileSync(file);
+    expect(JSON.parse(before.toString())).toEqual({
+      generation: 1,
+      sequence: 1,
+      run: slot.slot,
+      request: staged.requestHash,
+      candidate
+    });
+    const reboot = site.restart();
+    await reboot.legacy(command("open"), site.link.signal);
+    await reboot.legacy(command("reserve"), site.link.signal);
+    await reboot.legacy(command("reserve"), site.link.signal);
+    expect(site.ledger.status()).toMatchObject({ batches: 1, rounds: 1, pendingRun: slot.slot });
+    expect(readFileSync(file)).toEqual(before);
+    expect(site.journal.inventory().count).toBe(0);
+    expect(site.prepare).not.toHaveBeenCalled();
+    await expect(site.upload()).rejects.toThrow();
+    expect(site.hold).not.toHaveBeenCalled();
+  });
+  it("记录持久化后、建暂存区前中断，重启不得补造收件或开批", () => {
+    const site = rig();
+    site.gate.admit(stage, () => {
+      site.link.signal.throwIfAborted();
+    });
+    expect(readdirSync(site.root)).toEqual(["01.json"]);
+    expect(readdirSync(site.store)).toEqual([]);
+    expect(() => site.restart()).toThrow();
+    expect(site.ledger.status()).toMatchObject({ rounds: 0, batches: 0, stopped: "manual" });
+  });
+  it.each(["lost", "truncated", "extra", "generation", "workbench", "orphan"] as const)(
+    "重启前 %s，拒绝用不完整现场恢复",
+    async (fault) => {
+      const site = rig();
+      await site.upload();
+      const file = join(site.root, "01.json");
+      const original = readFileSync(file);
+      const fs = await import("node:fs");
+      if (fault === "lost") fs.unlinkSync(file);
+      if (fault === "extra") writeFileSync(join(site.root, "03.json"), original, { mode: 0o400 });
+      if (fault === "orphan") mkdirSync(join(site.store, ".incoming"), { mode: 0o700 });
+      if (fault === "truncated" || fault === "generation") {
+        fs.unlinkSync(file);
+        writeFileSync(
+          file,
+          fault === "truncated"
+            ? original.subarray(0, 35)
+            : original.toString().replace('"generation":1', '"generation":2'),
+          { mode: 0o400 }
+        );
+      }
+      if (fault === "workbench") {
+        const path = join(site.target, "workbench");
+        fs.unlinkSync(path);
+        writeFileSync(path, Buffer.alloc(payload.length), { mode: 0o400 });
+      }
+      expect(() => site.restart()).toThrow();
+      expect(site.hold).toHaveBeenCalledOnce();
+      expect(site.ledger.status().rounds).toBe(0);
+      expect(site.prepare).not.toHaveBeenCalled();
+    }
+  );
+  it.each(["other-request", "other-run", "other-candidate"] as const)(
+    "收件重启后有效签名 %s 不能改同号或同轮",
+    async (fault) => {
+      const site = rig();
+      await site.upload();
+      const reboot = site.restart();
+      const run = fault === "other-run" ? id(91) : slot.slot;
+      const second =
+        fault === "other-candidate"
+          ? signLabRecord(
+              "cross",
+              {
+                ...binding,
+                source,
+                tools: hash(37),
+                package: slot.packages.linux,
+                workbench: digest(payload)
+              },
+              roles.cross.privateKey
+            )
+          : cross;
+      const proposal = signLabRecord(
+        "controller",
+        {
+          ...requestFields,
+          slot: { ...slot, slot: run },
+          run,
+          crossProof: proofHash(second),
+          batch: fault === "other-request" ? id(53) : requestFields.batch
+        },
+        roles.controller.privateKey
+      );
+      const changed = command("stage", proposal, run, second);
+      const op = verifyLabOperation(local, changed);
+      expect(op.requestHash).not.toBe(staged.requestHash);
+      const input = wireReader(Readable.from([payload]));
+      await expect(
+        reboot.framed(
+          {
+            op: "supply",
+            bytes: payload.length,
+            raw: {
+              native,
+              cross: second,
+              controller: proposal,
+              command: signLabRecord(
+                "command",
+                { ...binding, run, action: "stage", request: op.requestHash },
+                roles.controller.privateKey
+              )
+            }
+          },
+          input,
+          noUse,
+          wireBudget(site.link.signal).supply
+        )
+      ).rejects.toThrow();
+      expect(site.hold).toHaveBeenCalledOnce();
+      expect(site.ledger.status()).toMatchObject({ stopped: "manual", batches: 0, rounds: 0 });
+      expect(readdirSync(site.store)).toEqual([candidate]);
+      expect(readdirSync(site.root)).toEqual(["01.json"]);
+    }
+  );
+  it.each(["open", "reserve"] as const)("%s 不得在收件记录缺失时反向补造", async (action) => {
+    const site = rig();
+    await site.upload();
+    if (action === "reserve") await site.routes.legacy(command("open"), site.link.signal);
+    const fs = await import("node:fs");
+    fs.unlinkSync(join(site.root, "01.json"));
+    await expect(site.routes.legacy(command(action), site.link.signal)).rejects.toThrow();
+    expect(site.hold).toHaveBeenCalledOnce();
+    expect(readdirSync(site.root)).toEqual([]);
+    expect(site.ledger.status()).toMatchObject({ batches: Number(action === "reserve"), rounds: 0 });
+  });
+  it("原件已封存但打开前已停，不能改写收件记录", async () => {
+    const site = rig();
+    site.ledger.stop();
+    await expect(site.upload()).rejects.toThrow();
+    expect(readdirSync(site.root)).toEqual([]);
+    expect(readdirSync(site.store)).toEqual([]);
+  });
+});
+function nextAttempt(
+  buildId: number,
+  tools = 11,
+  batch = 123,
+  step: 1 | 2 = 1,
+  build: "windows" | "linux" = "windows"
+) {
+  const run = id(buildId);
+  const second = signLabRecord(
+    "cross",
+    { ...binding, source, tools: hash(tools), package: slot.packages.linux, workbench: digest(payload) },
+    roles.cross.privateKey
+  );
+  const next = signLabRecord(
+    "controller",
+    {
+      ...requestFields,
+      slot: { ...slot, slot: run },
+      run,
+      batch: id(batch),
+      round: step,
+      build,
+      crossProof: proofHash(second)
+    },
+    roles.controller.privateKey
+  );
+  const nextRaw = command("stage", next, run, second);
+  const op = verifyLabOperation(local, nextRaw);
+  const frame = encodeWire({
+    op: "supply",
+    bytes: payload.length,
+    raw: JSON.parse(nextRaw.toString()) as unknown
+  });
+  return { frame, op, run, raw: nextRaw };
+}
+function priorRound(site: Rig, rawBytes: Buffer) {
+  const op = verifyLabOperation(local, rawBytes);
+  const key = reservationFor(op);
+  if (!site.ledger.status().activeBatch) site.ledger.openBatch(key);
+  const row = site.ledger.reserve(key);
+  site.journal.select(row.sequence, {
+    run: key.run,
+    request: key.request,
+    candidate: key.candidate,
+    stage: op.commandHash,
+    baseline: hash(33),
+    staged: true,
+    start: hash(34),
+    job: hash(35),
+    running: true,
+    retire: hash(38),
+    devices: [hash(502), hash(503)],
+    archive: hash(33),
+    collect: rawBytes.equals(stage) ? verifyLabOperation(local, collect).commandHash : hash(37),
+    cleared: true,
+    rollback: false
+  });
+  site.ledger.finish(key, "passed");
+  if ((row.sequence - 1) % 4 === 0) site.ledger.closeBatch({ batch: key.batch, candidate: key.candidate });
+}
+describe.runIf(linux)("换轮复用与封存容量", () => {
+  it("下一轮复用旧候选遇到截断，不得留下可开批的新记录", async () => {
+    const site = rig();
+    await site.upload();
+    priorRound(site, stage);
+    const next = nextAttempt(21);
+    expect(candidateId(next.op.claim)).toBe(candidate);
+    await expect(site.admission(Readable.from([next.frame, payload.subarray(1)]))).rejects.toThrow();
+    expect(readdirSync(site.root)).toEqual(["01.json"]);
+    expect(site.ledger.status()).toMatchObject({ rounds: 1, batches: 1 });
+    expect(await site.admission(Readable.from([next.frame, payload]))).toEqual({ candidate, fresh: false });
+    expect(readdirSync(site.root)).toEqual(["01.json", "02.json"]);
+    expect(readFileSync(join(site.target, "workbench"))).toEqual(payload);
+  });
+  it("同代第三份候选可完整发布与查回，第四份不写记录也不替换前三份", async () => {
+    const site = rig();
+    await site.upload();
+    priorRound(site, stage);
+    for (const batch of [2, 3]) {
+      for (const offset of [0, 1, 2, 3]) {
+        const next = nextAttempt(
+          batch * 10 + offset,
+          batch + 20,
+          batch + 50,
+          offset % 2 ? 2 : 1,
+          offset < 2 ? "windows" : "linux"
+        );
+        const expected = candidateId(next.op.claim);
+        const give = () => site.admission(Readable.from([next.frame, payload]));
+        expect(await give()).toEqual({ candidate: expected, fresh: offset === 0 });
+        if (offset === 0) expect(await give()).toEqual({ candidate: expected, fresh: false });
+        priorRound(site, next.raw);
+      }
+    }
+    const before = readdirSync(site.store);
+    expect(before).toHaveLength(3);
+    const extra = nextAttempt(45, 44, 67);
+    await expect(site.admission(Readable.from([extra.frame, payload]))).rejects.toThrow();
+    expect(readdirSync(site.store)).toEqual(before);
+    expect(readdirSync(site.root)).toHaveLength(9);
+    expect(site.ledger.status()).toMatchObject({ rounds: 9, batches: 3 });
+  });
+});
+describe.runIf(linux)("已收原件复核", () => {
+  it.each(["duplicate", "open", "reserve"] as const)(
+    "原件同长替换发生在 %s 前，拒绝并保留停用现场",
+    async (action) => {
+      const site = rig();
+      await site.upload();
+      if (action === "reserve") await site.routes.legacy(command("open"), site.link.signal);
+      const fs = await import("node:fs");
+      const file = join(site.target, "workbench");
+      fs.unlinkSync(file);
+      writeFileSync(file, Buffer.alloc(payload.length), { mode: 0o400 });
+      if (action === "duplicate") await expect(site.upload()).rejects.toThrow();
+      else await expect(site.routes.legacy(command(action), site.link.signal)).rejects.toThrow();
+      expect(site.ledger.status().rounds).toBe(0);
+      expect(site.hold).toHaveBeenCalledOnce();
+      expect(site.ledger.status().stopped).toBe("manual");
+      expect(readdirSync(site.root)).toEqual(["01.json"]);
+      expect(existsSync(file)).toBe(true);
+    }
+  );
+  it("收件中途只读查询与停止不会越过未完成的交付", async () => {
+    const site = rig();
+    const body = new PassThrough();
+    const job = site.admission(body);
+    const denied = expect(job).rejects.toThrow();
+    body.write(supply);
+    await vi.waitFor(() => {
+      expect(existsSync(join(site.store, ".incoming"))).toBe(true);
+    });
+    await site.routes.legacy(command("stop"), site.link.signal);
+    expect(site.ledger.status()).toMatchObject({ batches: 0, rounds: 0, stopped: "manual" });
+    body.end(payload);
+    await denied;
+    expect(readdirSync(site.root)).toEqual(["01.json"]);
+    expect(readdirSync(site.store)).toEqual([".incoming"]);
+    expect(site.prepare).not.toHaveBeenCalled();
+  });
+});
+it.runIf(linux)("复用同一制品时收件记录单独丢失，不把再次传送当成首次收件", async () => {
+  const site = rig();
+  await site.upload();
+  priorRound(site, stage);
+  const next = nextAttempt(88);
+  const give = () => site.admission(Readable.from([next.frame, payload]));
+  await give();
+  const fs = await import("node:fs");
+  const record = join(site.root, "02.json");
+  fs.unlinkSync(record);
+  await expect(give()).rejects.toThrow();
+  expect(site.hold).toHaveBeenCalledOnce();
+  expect(existsSync(record)).toBe(false);
+  expect(site.ledger.status()).toMatchObject({ rounds: 1, batches: 1 });
+});
+describe.runIf(linux)("当轮动作结算", () => {
+  it("已准备时控制端断联，保留已扣轮次，不能启动或再次准备", async () => {
+    const site = rig();
+    await site.upload();
+    site.reserve();
+    const { dispatch } = await channel(site);
+    expect((await dispatch("stage")).result).toBe("done");
+    await expect(dispatch("start", "after-preparation")).rejects.toThrow();
+    await vi.waitFor(() => {
+      expect(site.ledger.status().stopped).toBe("manual");
+    });
+    expect(site.prepare).toHaveBeenCalledOnce();
+    expect(site.launch).not.toHaveBeenCalled();
+    expect(site.ledger.status()).toMatchObject({ rounds: 1, pendingRun: slot.slot });
+    await expect(dispatch("start")).rejects.toThrow();
+    expect(site.prepare).toHaveBeenCalledOnce();
+  });
+  it("最后回执丢失时以双方原报告查回，任一端失败都不能借用历史成功或重清", async () => {
+    const site = rig();
+    await site.upload();
+    priorRound(site, stage);
+    const { exchange } = await channel(site);
+    const before = site.ledger.status();
+    const evidence = collected();
+    const frame = (e: unknown) => encodeWire({ op: "finish", raw: raw("collect"), evidence: e });
+    for (const role of ["writer", "desktop"] as const) {
+      const proof = evidence[role];
+      const failed = { ...evidence, [role]: { ...proof, report: { ...proof.report, remaining: 1 } } };
+      await expect(exchange(frame(failed))).rejects.toThrow();
+      const missing = role === "writer" ? { desktop: evidence.desktop } : { writer: evidence.writer };
+      await expect(exchange(frame(missing))).rejects.toThrow();
+    }
+    await expect(exchange(frame(collected(true)))).rejects.toThrow();
+    const reply = await exchange(frame(evidence));
+    const verified = wireReply("finish", reply);
+    expect(verified).toMatchObject({
+      run: slot.slot,
+      batch: staged.claim.batch,
+      candidate,
+      clean: true,
+      retired: 2,
+      charged: 0,
+      unresolved: 0
+    });
+    expect(await exchange(frame(evidence))).toEqual(reply);
+    expect(site.ledger.status()).toEqual(before);
+    expect(site.journal.inventory().count).toBe(1);
+    expect(site.prepare).not.toHaveBeenCalled();
+    expect(site.launch).not.toHaveBeenCalled();
+  });
+});

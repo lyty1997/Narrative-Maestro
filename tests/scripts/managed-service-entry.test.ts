@@ -243,7 +243,17 @@ async function fixture(
   try {
     initializeLabLedger(ctl.base, binding.generation);
     writeFileSync(join(ctl.base, "policy.json"), pack(local), { mode: 0o400, flag: "wx" });
-    service = serveEntry(routes, stop.signal, ready);
+    // 此组只测旧单清单传输。回读与本轮相同的已收件标识，不允许由这里补发原件。
+    service = serveEntry(routes, stop.signal, ready, {
+      require(op) {
+        expect(op.requestHash).toBe(verifyLabOperation(local, command("stage")).requestHash);
+      },
+      admit() {
+        throw Error("不允许收存制品");
+      },
+      recover: vi.fn(),
+      hold: vi.fn()
+    });
     await Promise.race([
       service.then(() => {
         throw Error("early close");

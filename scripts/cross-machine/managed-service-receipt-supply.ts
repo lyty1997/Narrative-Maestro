@@ -32,14 +32,17 @@ import { servicePaths } from "./managed-service-unit.ts";
 import { readSitePolicy, readSiteRelease } from "./managed-site-files.ts";
 import { privateDirectory } from "./managed-site-lock.ts";
 import { verifyWriterRelease } from "./managed-writer-release.ts";
+import { workbenchLimit } from "./managed-service-wire-format.ts";
 
-// 只能由已持有生命周期锁的固定本机组件提供。长度、限额、截止及准入检查均不从传送帧读取。
+// 只能由已持有生命周期锁的固定本机组件提供。声明长度仅用于核验，限额、截止和检查由本机决定。
 // 授权给定原件的本机收取与 stage 的选版签收是两个步骤，不能相互替代。
 interface LocalSupply {
   readonly command: string;
   readonly bytes: number;
   readonly limit: number;
   readonly signal: AbortSignal;
+  readonly receiving?: true;
+  readonly cached?: boolean;
   check(): void;
   open(): Readable;
 }
@@ -53,7 +56,7 @@ function flush(path: string) {
   }
 }
 
-async function materialize(fd: number, source: Readable, bytes: number, signal: AbortSignal) {
+async function materialize(fd: number | undefined, source: Readable, bytes: number, signal: AbortSignal) {
   const hash = createHash("sha256");
   let length = 0;
   const iterator = source.iterator({ destroyOnReturn: false });
@@ -67,7 +70,7 @@ async function materialize(fd: number, source: Readable, bytes: number, signal: 
       guard(chunk instanceof Uint8Array && chunk.length > 0 && chunk.length <= bytes - length);
       const data = Buffer.from(chunk);
       let written = 0;
-      while (written < data.length) {
+      while (fd !== undefined && written < data.length) {
         const count = writeSync(fd, data, written, data.length - written);
         guard(count > 0);
         written += count;
@@ -75,7 +78,12 @@ async function materialize(fd: number, source: Readable, bytes: number, signal: 
       hash.update(data);
       length += data.length;
     }
-    guard(source.readableEnded && !source.errored && length === bytes && fstatSync(fd).size === bytes);
+    guard(
+      source.readableEnded &&
+        !source.errored &&
+        length === bytes &&
+        (fd === undefined || fstatSync(fd).size === bytes)
+    );
     return hash.digest("hex");
   } finally {
     if (!source.destroyed) source.destroy();
@@ -90,7 +98,8 @@ export async function sealWorkbench(input: Uint8Array, local: LocalSupply) {
       Number.isSafeInteger(bytes) &&
       Number.isSafeInteger(limit) &&
       bytes > 0 &&
-      bytes <= limit
+      bytes <= limit &&
+      bytes <= workbenchLimit
   );
   signal.throwIfAborted();
   entryInput(input);
@@ -127,9 +136,22 @@ export async function sealWorkbench(input: Uint8Array, local: LocalSupply) {
   }
 
   check();
-  // 上次中断、并发收件或未知现场都不能由新请求清空。重查已有原件也不再消费输入。
-  guard(!present(temporary));
-  if (present(target)) return result(false);
+  // 只允许三个本代候选。上次中断、并发收件或未知现场都不能由新请求清空。
+  function inventory() {
+    const entries = readdirSync(store);
+    guard(entries.length <= 3 && entries.every((name) => /^[a-f0-9]{64}$/u.test(name)));
+    for (const name of entries) privateDirectory(join(store, name));
+    return entries.sort();
+  }
+  const previous = inventory();
+  if (local.receiving) guard(local.cached === present(target));
+  if (present(target)) {
+    // 本机重查没有新流。传送入口即使命中缓存，也必须把本次完整输入核对到正常 EOF。
+    if (local.receiving) guard((await materialize(undefined, local.open(), bytes, signal)) === op.workbench);
+    guard(isDeepStrictEqual(inventory(), previous));
+    return result(false);
+  }
+  guard(previous.length < 3);
   mkdirSync(temporary, { mode: 0o700 });
   // 保留与封存区相同的布局，发布前后都使用选版时的实物读取逻辑。
   const staging = join(temporary, "candidates");
@@ -172,7 +194,8 @@ export async function sealWorkbench(input: Uint8Array, local: LocalSupply) {
       ready.ino === holder.ino &&
       readdirSync(temporary).length === 1 &&
       readdirSync(staging).length === 1 &&
-      !present(target)
+      !present(target) &&
+      isDeepStrictEqual(readdirSync(store).sort(), [".incoming", ...previous])
   );
   renameSync(bundle, target);
   flush(staging);
@@ -181,5 +204,6 @@ export async function sealWorkbench(input: Uint8Array, local: LocalSupply) {
   rmdirSync(staging);
   rmdirSync(temporary);
   flush(store);
+  guard(isDeepStrictEqual(inventory(), [...previous, candidate].sort()));
   return result(true);
 }

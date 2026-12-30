@@ -20,6 +20,10 @@ import { writerDrivers, type LocalTasks } from "./managed-service-round.ts";
 import { requireServiceUnit, servicePaths } from "./managed-service-unit.ts";
 import { withManagedSite } from "./managed-site.ts";
 import { writerJournal } from "./managed-writer-journal.ts";
+import { installedSite } from "./managed-site-linux.ts";
+import { inspectWriter } from "./managed-writer-release.ts";
+import { assertRegistration, baseline } from "./managed-writer-retirement.ts";
+import { writerAdmission, type WriterAdmission } from "./managed-service-wire-admission.ts";
 
 type Routes = Parameters<Parameters<typeof withManagedSite>[3]>[0];
 
@@ -28,7 +32,7 @@ type Routes = Parameters<Parameters<typeof withManagedSite>[3]>[0];
 export interface FixedService {
   readonly binding: () => string;
   readonly tasks: LocalTasks;
-  serve(routes: Routes, signal: AbortSignal): Promise<void>;
+  serve(routes: Routes, signal: AbortSignal, admission: WriterAdmission): Promise<void>;
 }
 
 function localKey(expected: string) {
@@ -131,7 +135,33 @@ export async function runWriterManager(fixed: FixedService) {
         }
       }, 1000);
       try {
-        await fixed.serve(routes, stop.signal);
+        // 收件早于普通选版预检。只复用本机权威的身份、空闲与归档核验，不把
+        // 未收存的制品假作已验证，也不把本机私钥或驱动对象交给传送入口。
+        let installed: ReturnType<typeof installedSite> | undefined;
+        const admission = writerAdmission(policy, {
+          ledger,
+          journal,
+          hold,
+          inspect(raw, op) {
+            permitted();
+            const site = (installed ??= installedSite(base));
+            guard(!drivers.halted() && drivers.idle() && site.idle());
+            const actual = { ...site.identity(policy), local: policy, stopped: drivers.halted() };
+            guard(!actual.stopped && inspectWriter(actual, key, raw).op.commandHash === op.commandHash);
+            const inventory = { ...site.registration(policy), ...drivers.activity() };
+            assertRegistration(inventory, op);
+            guard(
+              inventory.keys === "" &&
+                inventory.registry.devices.length === 0 &&
+                drivers.idle() &&
+                site.idle()
+            );
+            permitted();
+            return baseline(inventory);
+          }
+        });
+        admission.recover();
+        await fixed.serve(routes, stop.signal, admission);
         guard(stop.signal.aborted && !failed);
       } finally {
         clearInterval(timer);

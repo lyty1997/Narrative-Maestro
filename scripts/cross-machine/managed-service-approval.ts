@@ -147,6 +147,7 @@ export async function sealFirstApproval(
     recheck();
     seal(join(base, "policy.json"), JSON.stringify(policy));
     mkdirSync(join(base, "candidates"), { mode: 0o700 });
+    mkdirSync(join(base, "intake"), { mode: 0o700 });
     initializeManagedWriter(base, policy);
     const initial = new LabLedger(base, policy.generation).status();
     guard(initial.rounds === 0 && initial.batches === 0 && !initial.stopped);
@@ -172,6 +173,7 @@ export function checkSeals(site: LocalAuthority, approval: ReturnType<typeof bin
   sameSeal(join(config, "claimed"), hash);
   sameSeal(join(base, "approved"), hash);
   privateDirectory(join(base, "candidates"));
+  privateDirectory(join(base, "intake"));
   guard(!localStopPresent(site));
 }
 
