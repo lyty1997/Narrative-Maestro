@@ -275,6 +275,31 @@ const cleanup = suite(
 );
 
 const unit = {
+  "scripts/managed-desktop": suite(
+    33,
+    "两包共同计入 2 GiB 限额，清单 64 KiB 和每个文件 512 MiB 均不得越界",
+    "固定收件程序拒绝其他目录，默认入口不能使用已封存的本机夹具代收",
+    "只从本轮平铺收件区接纳双包，原件丢失后原号只能读回已选结果",
+    "未核实预扣或控制端已经停机时不访问传送文件",
+    ...["wrong-user", "changed-user", "run", "extra", "hardlink", "missing", "cross", "manifest", "stop"].map(
+      (fault) => "平铺收件 " + fault + " 拒绝后不签回执、不借用本机其他候选"
+    ),
+    ...["stage", "receipt", "start"].map(
+      (phase) => "等待签名复核时受管交叉包损坏，" + phase + " 不能交付或启动"
+    )
+  ),
+  "scripts/managed-service-runner": suite(
+    42,
+    "准备、登记、两端停机、移除摘要、原站正常退出和同次清卷依次各一次",
+    "登记核验中旧启动意图被替换，不能签回就绪",
+    "登记尚在核实，执行器退出后迟到的就绪不能放行",
+    ...["prep-open", "prep-read", "prep-ready", "prep-live"].map(
+      (phase) => "真实 fd3 普通准备进程在 " + phase + " 退出，持有者立即停止且禁止清卷"
+    ),
+    ...["no-business", "late-error", "partial-error"].map(
+      (fault) => "移除原件核对后 " + fault + " 不能成为业务成功或清卷证据"
+    )
+  ),
   "scripts/managed-pair": suite(
     29,
     "未选中的交叉包损坏，不能用本机证明替代对端选版回执",
@@ -657,6 +682,7 @@ export const matrices = {
   integration,
   db,
   windows: {
+    "scripts/managed-desktop": unit["scripts/managed-desktop"],
     "scripts/managed-service-entry-binding": unit["scripts/managed-service-entry-binding"],
     "scripts/managed-scheduler": suite(
       22,

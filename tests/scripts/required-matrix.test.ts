@@ -80,6 +80,8 @@ it.each([
     "同一旧封存和授权摘要可复核停用、受限接收及回退读回，禁止把未启用当作服务"
   ],
   ["unit", "managed-pair", "固定双任务 collect-lost 逐账号核对交付和清理，失败不能重发"],
+  ["unit", "managed-service-runner", "登记核验中旧启动意图被替换，不能签回就绪"],
+  ["windows", "managed-desktop", "等待签名复核时受管交叉包损坏，receipt 不能交付或启动"],
   ["unit", "managed-service-pipe", "普通子进程经真实私有管道封存到隔离目录并正常退出，原件逐字节核对"],
   ["unit", "managed-service-pipe-io", "独立准备端拒绝 抢先回收，不能靠受管端预检替代"]
 ] as const)("无人值守回归 %s / %s 缺文件、跳过或换名都不可签收", (target, file, name) => {
