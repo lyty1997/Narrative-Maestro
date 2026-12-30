@@ -4,6 +4,7 @@
  * 文件摘要：将工作台流绑定到单次受信连接，只按发布清单调度并在交付前复核归属。
  */
 
+import { addAbortListener } from "node:events";
 import type { IncomingHttpHeaders } from "node:http2";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
@@ -60,6 +61,40 @@ function requireValid(valid: boolean): asserts valid {
   if (!valid) throw new Error("工作台通道不可用");
 }
 
+// 系统池的只读核验不一定响应取消。交付可以先结束，查询在实际结束前仍占用核验名额。
+// 每条流最多一项在途；再按 DeviceConnections 的 32 个连接封顶，避免断开重连不断积压。
+const pendingChecks = new Set<Promise<unknown>>();
+function verificationGuard() {
+  let pending = 0;
+  return async function inspect<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>) {
+    signal.throwIfAborted();
+    requireValid(pending < WEB_STREAMS && pendingChecks.size < 32 * WEB_STREAMS);
+    let stop: Disposable | undefined;
+    const cancelled = new Promise<never>((_, reject) => {
+      stop = addAbortListener(signal, () => {
+        reject(new Error("工作台核验已取消"));
+      });
+    });
+    const task = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return read(signal);
+    });
+    pending++;
+    pendingChecks.add(task);
+    const settled = task.finally(() => {
+      pendingChecks.delete(task);
+      pending--;
+    });
+    try {
+      const value = await Promise.race([settled, cancelled]);
+      signal.throwIfAborted();
+      return value;
+    } finally {
+      stop?.[Symbol.dispose]();
+    }
+  };
+}
+
 export interface WebChannel {
   readonly reply: Readonly<{ channel_id: string }>;
   readonly origin: string;
@@ -72,7 +107,11 @@ export interface WebChannel {
     path: string,
     cancel: AbortSignal,
     write: (chunk: Uint8Array, signal: AbortSignal) => Promise<void>,
-    exchange?: WebExchange
+    exchange?: WebExchange,
+    completion?: {
+      wait(signal: AbortSignal): Promise<void>;
+      complete(): void;
+    }
   ): Promise<void>;
 }
 
@@ -86,7 +125,8 @@ export async function openWebChannel(
   requireValid(parsed.success);
   connection.throwIfAborted();
   const { origin_id, local_port } = parsed.data;
-  const verified = await verify(connection);
+  const inspect = verificationGuard();
+  const verified = await inspect(connection, verify);
   if (!verified) throw Error("工作台通道不可用");
   const owner = Object.freeze({ ...verified });
   connection.throwIfAborted();
@@ -112,7 +152,7 @@ export async function openWebChannel(
   const signal = AbortSignal.any([connection, lifetime.signal]);
   let active = 0,
     streaming = 0;
-  async function check(request: AbortSignal): Promise<void> {
+  async function identity(request: AbortSignal): Promise<void> {
     request.throwIfAborted();
     let valid = false;
     try {
@@ -123,19 +163,21 @@ export async function openWebChannel(
     }
     request.throwIfAborted();
   }
+  const check = (request: AbortSignal) => inspect(request, identity);
   return {
     reply: Object.freeze({ channel_id }),
     origin: "http://nm-" + origin_id + ".localhost:" + String(local_port),
     signal,
     async accepts(account, tenant) {
       if (signal.aborted || owner.account !== account || owner.tenant !== tenant) return false;
-      await check(signal);
+      await check(AbortSignal.any([signal, AbortSignal.timeout(CLI_REQUEST_MS)]));
+      signal.throwIfAborted();
       return true;
     },
     close() {
       lifetime.abort();
     },
-    async deliver(channel, method, path, cancel, write, exchange) {
+    async deliver(channel, method, path, cancel, write, exchange, completion) {
       const route =
         allowed.get(method + " " + path) ??
         (workbenchApi(method, path) ? allowed.get(method + " /web-api") : undefined);
@@ -183,23 +225,39 @@ export async function openWebChannel(
         // 写出前才确认登录。不能在路由开始、设备查询或上一段背压等待之前预支本次权限。
         const publish = async () => {
           await check(delivery);
-          if (checkSession) await checkSession();
+          if (checkSession) {
+            await inspect(delivery, checkSession);
+            // 登录查询等待期间设备可能已移除或换绑，正文、响应头和尾部都不能复用旧归属。
+            await check(delivery);
+          }
           delivery.throwIfAborted();
           if (exchange && !sent) {
             requireValid(!!response);
             exchange.respond(...response);
-            sent = true;
           }
         };
         for await (const chunk of route.read(request, meta)) {
           requireValid(chunk.byteLength > 0 && chunk.byteLength <= 65536);
           await publish();
+          sent = true;
           delivery.throwIfAborted();
           await write(chunk, delivery);
           delivery.throwIfAborted();
           idle.refresh();
         }
+        // 空体也先核验并发送响应头。窗口可能长时间为零，等待尾部时仍持有
+        // 本次交付的租期、登录保护和并发名额，不能沿用写入最后一块前的判断。
+        if (completion) {
+          if (!sent) {
+            await publish();
+            sent = true;
+          }
+          delivery.throwIfAborted();
+          await completion.wait(delivery);
+        }
         await publish();
+        delivery.throwIfAborted();
+        completion?.complete();
       } finally {
         clearTimeout(idle);
         finished.abort();

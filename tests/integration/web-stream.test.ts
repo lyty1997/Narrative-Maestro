@@ -10,6 +10,8 @@ import { describe, expect, it } from "vitest";
 import {
   WEB_AUTHORITY,
   WEB_CHANNEL,
+  WEB_DELIVERY,
+  WEB_DELIVERY_VERSION,
   WEB_PROJECTS,
   WEB_ME,
   ERROR_HTTP_STATUS,
@@ -205,6 +207,7 @@ describe("SSH Web", () => {
               ":path": WEB_ME,
               ":authority": WEB_AUTHORITY,
               [WEB_CHANNEL]: link.channel,
+              [WEB_DELIVERY]: WEB_DELIVERY_VERSION,
               "x-trace-id": createUuidV7(),
               ...headers
             });

@@ -20,6 +20,10 @@ import {
   CLI_REQUEST_MS,
   WEB_AUTHORITY,
   WEB_CHANNEL,
+  WEB_COMPLETE,
+  WEB_COMPLETE_VALUE,
+  WEB_DELIVERY,
+  WEB_DELIVERY_VERSION,
   WEB_FIELDS,
   workbenchApi,
   webLimit,
@@ -37,14 +41,22 @@ const allowed = new Set([
   ":scheme",
   ":path",
   WEB_CHANNEL,
+  WEB_DELIVERY,
   "x-trace-id",
   ...WEB_FIELDS
 ]);
 
-async function deliver(stream: ServerHttp2Stream, h: IncomingHttpHeaders, c: WebChannel) {
+async function deliver(
+  stream: ServerHttp2Stream,
+  h: IncomingHttpHeaders,
+  raw: readonly string[],
+  c: WebChannel
+): Promise<void> {
   const path = h[":path"];
   const trace = UuidSchema.safeParse(h["x-trace-id"]);
   if (
+    h[WEB_DELIVERY] !== WEB_DELIVERY_VERSION ||
+    raw.filter((name, i) => i % 2 === 0 && name === WEB_DELIVERY).length !== 1 ||
     !path ||
     !workbenchMedia(path) ||
     (!workbenchApi(h[":method"] ?? "", path) &&
@@ -65,7 +77,8 @@ async function deliver(stream: ServerHttp2Stream, h: IncomingHttpHeaders, c: Web
   stream.once("close", stop);
   stream.once("aborted", stop);
   stream.setTimeout(CLI_REQUEST_MS, () => {
-    stream.close(constants.NGHTTP2_CANCEL);
+    cancel.abort();
+    stream.destroy(new Error("工作台交付超时"));
   });
   const method = h[":method"] ?? "GET";
   const parts: Buffer[] = [];
@@ -89,11 +102,25 @@ async function deliver(stream: ServerHttp2Stream, h: IncomingHttpHeaders, c: Web
       trace: trace.data,
       input: { channel: c, method, path, headers: h, body: Buffer.concat(parts) },
       respond(status, headers) {
-        stream.respond({ ":status": status, ...headers });
+        stream.respond({ ":status": status, ...headers }, { waitForTrailers: true });
+      }
+    },
+    {
+      async wait(signal) {
+        const ready = once(stream, "wantTrailers", { signal });
+        try {
+          stream.end();
+        } catch (error) {
+          cancel.abort(error);
+        }
+        await ready;
+      },
+      complete() {
+        if (stream.closed || stream.destroyed || stream.aborted) throw Error();
+        stream.sendTrailers({ [WEB_COMPLETE]: WEB_COMPLETE_VALUE });
       }
     }
   );
-  stream.end();
 }
 
 // 接管前已退出逐行迭代器。握手答复写完前不发送任何 HTTP/2 字节。
@@ -125,7 +152,7 @@ export async function serveWebStreams(socket: Socket, channel: WebChannel) {
     session.on("error", stop);
     session.once("close", stop);
     session.setTimeout(CLI_IDLE_MS, stop);
-    session.on("stream", (stream, h, flags) => {
+    session.on("stream", (stream, h, flags, raw) => {
       stream.on("error", () => {
         stream.close();
       });
@@ -139,9 +166,12 @@ export async function serveWebStreams(socket: Socket, channel: WebChannel) {
         stream.close(constants.NGHTTP2_REFUSED_STREAM);
         return;
       }
-      const task = deliver(stream, h, channel)
+      const task = deliver(stream, h, raw, channel)
         .catch(() => {
-          if (!stream.destroyed) stream.close(constants.NGHTTP2_CANCEL);
+          if (stream.destroyed) return;
+          // 等待尾部时仅 close(CANCEL) 可能与已排队的 DATA 竞争，甚至继续等待尾部。
+          if (stream.headersSent) stream.destroy(new Error("工作台交付未完成"));
+          else stream.close(constants.NGHTTP2_CANCEL);
         })
         .finally(() => tasks.delete(task));
       tasks.add(task);
@@ -175,9 +205,11 @@ export async function acceptWeb(
   const record = enrollment(original);
   if (!record || !sharedEntries(record.request.data)) throw Error();
   const match = JSON.stringify(original);
-  const verify = async () => {
+  const verify = async (signal: AbortSignal) => {
+    signal.throwIfAborted();
     if (JSON.stringify(lookup()) !== match) return;
     const actor = await service.pairing.webOwner(original.deviceId, original.fingerprint);
+    signal.throwIfAborted();
     if (!actor || JSON.stringify(lookup()) !== match) return;
     return {
       instance,

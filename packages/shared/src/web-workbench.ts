@@ -15,6 +15,11 @@ export function chapterWorkbenchPath(id: string, view: keyof typeof workbenchQue
 export const WEB_AUTHORITY = "workbench.localhost";
 export const WEB_OPEN = "web.open ";
 export const WEB_CHANNEL = "x-maestro-web-channel";
+// 仅用于 SSH 内部的单条 HTTP/2 流。不得加入浏览器可提交的 WEB_FIELDS。
+export const WEB_DELIVERY = "x-maestro-web-delivery";
+export const WEB_DELIVERY_VERSION = "trailers-v1";
+export const WEB_COMPLETE = "x-maestro-web-complete";
+export const WEB_COMPLETE_VALUE = "1";
 export const WEB_STREAMS = 8;
 export const WEB_PROJECTS = "/projects";
 export const WEB_ME = "/api/v1/auth/me";

@@ -6,7 +6,7 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { connect, type ClientHttp2Session } from "node:http2";
+import { connect, constants, type ClientHttp2Session, type ClientHttp2Stream } from "node:http2";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { Duplex, Readable, Writable } from "node:stream";
@@ -16,6 +16,10 @@ import {
   ERROR_HTTP_STATUS,
   WEB_AUTHORITY,
   WEB_CHANNEL,
+  WEB_COMPLETE,
+  WEB_COMPLETE_VALUE,
+  WEB_DELIVERY,
+  WEB_DELIVERY_VERSION,
   WEB_FIELDS,
   WEB_REF,
   WEB_LOGIN,
@@ -77,6 +81,49 @@ export async function negotiate(socket: Duplex, site: LocalSite, signal: AbortSi
   }
 }
 
+// 服务端最后一次核验失败时，已排队的数据仍可能先到，甚至读到 rstCode 0。
+// 回执必须在这条流的唯一尾部中出现。普通响应头、其他流或业务 done 都不能代替。
+function trackDelivery(stream: ClientHttp2Stream, request: AbortSignal) {
+  const failed = new AbortController();
+  const signal = AbortSignal.any([request, failed.signal]);
+  let complete = false;
+  const fail = (): void => {
+    failed.abort();
+    stream.destroy();
+  };
+  stream.on("error", fail);
+  stream.once("aborted", fail);
+  stream.setTimeout(CLI_REQUEST_MS, fail);
+  stream.once("close", () => {
+    if (!complete || stream.rstCode !== constants.NGHTTP2_NO_ERROR) failed.abort();
+  });
+  stream.on("headers", (headers) => {
+    if (headers[WEB_COMPLETE] !== undefined || headers[WEB_DELIVERY] !== undefined) fail();
+  });
+  stream.on("trailers", (headers, flags, raw) => {
+    if (
+      complete ||
+      !(flags & constants.NGHTTP2_FLAG_END_STREAM) ||
+      raw.length !== 2 ||
+      raw[0] !== WEB_COMPLETE ||
+      raw[1] !== WEB_COMPLETE_VALUE ||
+      headers[WEB_COMPLETE] !== WEB_COMPLETE_VALUE
+    ) {
+      fail();
+      return;
+    }
+    complete = true;
+  });
+  return {
+    signal,
+    assertComplete(): void {
+      signal.throwIfAborted();
+      if (!complete || !stream.readableEnded || stream.aborted || stream.errored || stream.rstCode !== 0)
+        throw Error("工作台交付未完成");
+    }
+  };
+}
+
 // 保留网关自身的 502。业务失败与原站共用同一映射，拒绝重定向和未知成功码。
 const apiStatuses = new Set([
   200,
@@ -129,23 +176,22 @@ export async function forwardRead(
       ":authority": WEB_AUTHORITY,
       ":path": path,
       [WEB_CHANNEL]: link.channel,
+      [WEB_DELIVERY]: WEB_DELIVERY_VERSION,
       "x-trace-id": trace.success ? trace.data : createUuidV7()
     },
     { endStream: !write, signal }
   );
-  stream.on("error", () => stream.destroy());
-  stream.setTimeout(CLI_REQUEST_MS, () => stream.destroy());
-  if (write) stream.end(bytes);
-  const cancelled = new AbortController();
-  stream.once("close", () => {
-    cancelled.abort();
-  });
+  const delivery = trackDelivery(stream, signal);
   try {
-    const [h] = (await once(stream, "response", { signal: AbortSignal.any([signal, cancelled.signal]) })) as [
+    if (write) stream.end(bytes);
+    const [h] = (await once(stream, "response", { signal: delivery.signal })) as [
       IncomingHttpHeaders & IncomingHttpStatusHeader
     ];
+    delivery.signal.throwIfAborted();
     const status = h[":status"];
     if (
+      h[WEB_COMPLETE] !== undefined ||
+      h[WEB_DELIVERY] !== undefined ||
       !status ||
       (api ? !apiStatuses.has(status) : status !== 200) ||
       h["content-type"]?.split(";")[0] !==
@@ -153,28 +199,37 @@ export async function forwardRead(
       (media === "text/html" && !h["content-security-policy"])
     )
       throw Error();
-    if ((path === WEB_LOGIN || path === WEB_CSRF) && status === 200 && typeof h[WEB_REF] === "string")
-      res.setHeader(WEB_REF, h[WEB_REF]);
-    for (const name of [
-      "content-type",
-      "content-security-policy",
-      "x-request-id",
-      "x-trace-id",
-      "retry-after"
-    ]) {
-      const value = h[name];
-      if (typeof value === "string") res.setHeader(name, value);
+    // 非流式响应到首块才开始。空体缺回执时仍能返回通道错误，不能附上未确认的会话头。
+    const start = (): void => {
+      if (res.headersSent) return;
+      if ((path === WEB_LOGIN || path === WEB_CSRF) && status === 200 && typeof h[WEB_REF] === "string")
+        res.setHeader(WEB_REF, h[WEB_REF]);
+      for (const name of [
+        "content-type",
+        "content-security-policy",
+        "x-request-id",
+        "x-trace-id",
+        "retry-after"
+      ]) {
+        const value = h[name];
+        if (typeof value === "string") res.setHeader(name, value);
+      }
+      res.setHeader("X-Frame-Options", "DENY");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      res.writeHead(status);
+    };
+    if (status === 200 && writerStream(path)) {
+      start();
+      res.flushHeaders();
     }
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
-    res.writeHead(status);
-    if (writerStream(path)) res.flushHeaders();
     for await (const chunk of stream) {
-      signal.throwIfAborted();
+      delivery.signal.throwIfAborted();
       if (!Buffer.isBuffer(chunk)) throw Error();
-      if (!res.write(chunk)) await once(res, "drain", { signal });
+      start();
+      if (!res.write(chunk)) await once(res, "drain", { signal: delivery.signal });
     }
-    if (stream.rstCode) throw Error();
+    delivery.assertComplete();
+    start();
     res.end();
   } finally {
     stream.destroy();
