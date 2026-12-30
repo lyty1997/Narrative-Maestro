@@ -19,6 +19,7 @@ docs/
 ├── architecture.md                        系统总架构（系统级总览，瘦身后约 1100 行）
 ├── phase1-scope.md                        Phase 1 范围硬边界（做什么 / 不做 / 留 Phase 2）
 ├── implementation-plan.md                 Phase 1 实施路线图（M1 详细任务 + M2-M5 PoR + sprint 模板）
+├── refactoring-plan.md                    M1a 与 M1b 之间的全仓减熵与防回归专项（RF01–RF29）
 │
 ├── backend/                               后端
 │   ├── api/                               API 契约
@@ -85,6 +86,8 @@ docs/
 | M1 新书和旧书怎样验收，M2 长篇质量、容量如何分开签收 | [实施路线 §4.5、§5](implementation-plan.md) |
 | M1 新增命令、版本存储与失败证据 | [接口 §10.1–10.6](backend/api/m1-api-contract.md) · [数据 §8](backend/data/data-model.md) · [事件 §11.1](backend/data/eventstore-spec.md) |
 | #348 MCP 主入口与 M1 重划（主入口已确认，单次创作授权修订已确认） | [M1a、M1b、M1c 与子任务 DAG](implementation-plan.md#348-m1-增补验收) · [五种角色与完整流程](backend/services/agent-tools-spec.md#mcp-主入口与角色分工) · [工具契约](backend/api/m1-api-contract.md#外部写作工具契约) · [实机验收](cross-cutting/cli-acceptance.md#mcp-主入口验收) · [跨机自动化验收](cross-cutting/cross-machine-automation.md) |
+| #348 在 M1a 签收后如何保护现有行为并收敛重复业务规则 | [RF 专项范围与验收](refactoring-plan.md) · [RF01–RF29 直接前置](refactoring-plan.md#41-整体依赖) · [M1b 准入](implementation-plan.md#子任务-dag) |
+| #348 长期无人值守测试（已确认） | [范围与验收](cross-cutting/cross-machine-automation.md#长期无人值守方案) · [任务与依赖](implementation-plan.md#长期测试子任务已确认) · [授权边界](cross-cutting/security-boundary.md#长期实验授权已确认) · [运行与回退](cross-cutting/deployment-and-operations.md#专用来宾的长期调试已确认) |
 | #348 Windows 零终端、跨机创作与浏览器批准（体验已确认，自部署网关已确认） | [托盘](frontend/director-and-author.md#windows-托盘与作品授权管理348-已确认) · [工作台逐项验收](frontend/m1-frontend-contract.md#windows-跨机工作台验收) · [本地网关与 SSH 专用通道](cross-cutting/security-boundary.md#windows-浏览器专用-web-入口) · [浏览器批准](backend/api/m1-api-contract.md#windows-浏览器批准作品授权) |
 | #348 Linux 原站「设置 → 账号管理」签发设置码（已确认） | [原站首登和部署](cross-cutting/security-boundary.md#linux-原站生产首登599-已确认) · [首位管理员](cross-cutting/security-boundary.md#写作机本机签发设置码) · [管理页](frontend/m1-frontend-contract.md#写作机账号管理) · [接口](backend/api/m1-api-contract.md#写作机原站设置码接口) · [H05、H06 与 H01](implementation-plan.md#348-m1-增补验收) |
 | #348 [授权到期时 Writer 和 Reviewer 怎么处理](backend/services/agent-tools-spec.md#创作授权到期时的在途任务)，何时可以启动 Reviewer，如何处理断线、改稿和双宿主争用 | [独占审核](backend/agents/reviewer-spec.md#同书独占审核) · [作品互斥](backend/data/repository-and-transaction-contract.md#作品级审核互斥) · [逐操作恢复](backend/data/repository-and-transaction-contract.md#逐操作恢复) · [M05](cross-cutting/cli-acceptance.md#双宿主前置验收) · [反例](cross-cutting/cli-acceptance.md#独占审核与操作恢复反例) |
