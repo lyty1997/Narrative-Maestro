@@ -45,10 +45,14 @@ function close(...pages: MessageChannel[]) {
 function signIn(path: string, init: RequestInit) {
   if (path === WEB_CSRF)
     return Response.json(
-      { data: { csrf_token: "test" } },
+      { data: { csrf_token: "test" }, meta },
       { headers: new Headers(init.headers).has(WEB_REF) ? {} : { [WEB_REF]: "anon" } }
     );
-  if (path === WEB_LOGIN) return Response.json({ data: {} }, { headers: { [WEB_REF]: "active" } });
+  if (path === WEB_LOGIN)
+    return Response.json(
+      { data: { user_id: webAuthor.user.id }, meta },
+      { headers: { [WEB_REF]: "active" } }
+    );
   return undefined;
 }
 
@@ -94,6 +98,49 @@ it.each(["断网", "502", "超时", "失去原绑定", "刷新引用"] as const)
       expect(calls).toBe(mode === "失去原绑定" || mode === "刷新引用" ? 0 : 1);
     } finally {
       close(a, b);
+    }
+  }
+);
+
+it.each(["退出缺少元数据", "退出多余字段", "退出内容类型", "登录缺少用户", "防伪多余字段"] as const)(
+  "只采信页面能解析的认证结果 %s",
+  async (mode) => {
+    let calls = 0;
+    const epoch = createUuidV7();
+    const page = workbenchWorker((path, init) => {
+      if (path === WEB_LOGOUT) {
+        calls++;
+        if (calls === 1) {
+          if (mode === "退出缺少元数据") return Promise.resolve(Response.json({ data: { ok: true } }));
+          if (mode === "退出多余字段")
+            return Promise.resolve(Response.json({ data: { ok: true, extra: 1 }, meta }));
+          return Promise.resolve(new Response(JSON.stringify({ data: { ok: true }, meta })));
+        }
+        return Promise.resolve(Response.json({ data: { ok: true }, meta }));
+      }
+      if (path === WEB_LOGIN && mode === "登录缺少用户")
+        return Promise.resolve(Response.json({ data: {}, meta }, { headers: { [WEB_REF]: "active" } }));
+      if (path === WEB_CSRF && mode === "防伪多余字段")
+        return Promise.resolve(
+          Response.json({ data: { csrf_token: "x", extra: 1 }, meta }, { headers: { [WEB_REF]: "anon" } })
+        );
+      return Promise.resolve(signIn(path, init) ?? Response.json({}));
+    })();
+    try {
+      const login = await exchange(page, WEB_LOGIN, "POST").response;
+      if (mode.startsWith("退出")) {
+        expect(login?.status).toBe(200);
+        expect(await exchange(page, WEB_LOGOUT, "POST", epoch).response).toBeNull();
+        expect(await exchange(page, chapter + "/draft", "PATCH").response).toBeNull();
+        for (let i = 0; i < 2; i++)
+          expect((await exchange(page, WEB_LOGOUT, "POST", epoch).response)?.status).toBe(200);
+        expect(calls).toBe(2);
+      } else {
+        expect(login).toBeNull();
+        expect(await exchange(page, chapter + "/draft", "PATCH").response).toBeNull();
+      }
+    } finally {
+      close(page);
     }
   }
 );
@@ -335,8 +382,15 @@ it.each([
   const open = workbenchWorker(async (p, init) => {
     const ref = new Headers(init.headers).get(WEB_REF);
     if (p === WEB_CSRF)
-      return Response.json({ data: { csrf_token: "test" } }, { headers: ref ? {} : { [WEB_REF]: "anon" } });
-    if (p === WEB_LOGIN) return Response.json({ data: {} }, { headers: { [WEB_REF]: "active" } });
+      return Response.json(
+        { data: { csrf_token: "test" }, meta },
+        { headers: ref ? {} : { [WEB_REF]: "anon" } }
+      );
+    if (p === WEB_LOGIN)
+      return Response.json(
+        { data: { user_id: webAuthor.user.id }, meta },
+        { headers: { [WEB_REF]: "active" } }
+      );
     if (p === WEB_ME) {
       ready();
       await paused;

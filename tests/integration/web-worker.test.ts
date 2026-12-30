@@ -28,7 +28,7 @@ it("退出结果未知只允许原轮次继续，换页、重建 Worker 和再�
     if (path === WEB_LOGIN) {
       if (ref !== "anonymous" + String(anonymous) || anonymous <= attempts) throw Error();
       if (++attempts === 1) return answer({}, undefined, 429);
-      return answer({}, "active" + String(++logins));
+      return answer({ user_id: webAuthor.user.id }, "active" + String(++logins));
     }
     if (path === WEB_LOGOUT) {
       exits.push(ref ?? "");
@@ -111,9 +111,11 @@ it("同源页面复用 Worker 登录，窗口不接收会话引用，注销后�
         ? { csrf_token: ref ? "rotated" : "first" }
         : path === WEB_LOGOUT
           ? { ok: true }
-          : path === WEB_ME && ref
-            ? webAuthor
-            : {};
+          : path === WEB_LOGIN
+            ? { user_id: webAuthor.user.id }
+            : path === WEB_ME && ref
+              ? webAuthor
+              : {};
     return Promise.resolve(
       Response.json(
         { data, meta: { request_id: createUuidV7(), trace_id: createUuidV7() } },

@@ -4,6 +4,7 @@
  * 文件摘要：在 Auth epoch lease 内协调内存 CSRF token、共享加载、waiter 取消与迟到结果围栏。
  */
 
+import { isRequestTimeout } from "./request-timeout.ts";
 import { AuthEpochChangedError, type AuthEpochCoordinator, type AuthEpochLease } from "./auth-epoch.ts";
 import { getDefaultAuthEpochCoordinator } from "./browser-auth-epoch-platform.ts";
 
@@ -87,12 +88,16 @@ export function createCsrfTokenCache(epochCoordinator: AuthEpochCoordinator): Cs
 
   const unsubscribeInvalidated = epochCoordinator.subscribeInvalidated(clear);
 
-  const releaseTokenLoad = (load: PendingCsrfTokenLoad): void => {
+  const releaseTokenLoad = (load: PendingCsrfTokenLoad, waiter: AbortSignal): void => {
     load.lifecycle.waiterCount -= 1;
     if (load.lifecycle.waiterCount === 0 && !load.lifecycle.settled) {
       load.lifecycle.abandoned = true;
       if (pendingLoad === load) pendingLoad = undefined;
-      load.controller.abort(new DOMException("CSRF token load 已无等待者", "AbortError"));
+      load.controller.abort(
+        isRequestTimeout(waiter.reason)
+          ? waiter.reason
+          : new DOMException("CSRF token load 已无等待者", "AbortError")
+      );
     }
   };
 
@@ -142,7 +147,7 @@ export function createCsrfTokenCache(epochCoordinator: AuthEpochCoordinator): Cs
         epochCoordinator.assertCurrent(epoch);
         throw error;
       } finally {
-        releaseTokenLoad(load);
+        releaseTokenLoad(load, waitSignal);
       }
     },
 

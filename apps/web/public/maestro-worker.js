@@ -50,7 +50,7 @@ function record(value) {
 }
 const guid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/iu;
 /** @param {string} text */
-function identity(text) {
+function successData(text) {
   const envelope = record(JSON.parse(text));
   const meta = record(envelope["meta"]);
   if (
@@ -71,7 +71,11 @@ function identity(text) {
     )
       throw Error();
   }
-  const data = record(envelope["data"]);
+  return record(envelope["data"]);
+}
+/** @param {string} text */
+function identity(text) {
+  const data = successData(text);
   const user = record(data["user"]),
     tenant = record(data["tenant"]),
     flags = record(data["features"]);
@@ -198,6 +202,14 @@ async function perform({ path, method, headers, body }, signal) {
       if (expired) for (const page of pages) page.deref()?.postMessage("session_expired");
     } else if (path === login && !signedIn && !result.ok) clear();
     if (result.ok && (path === csrfPath || path === login)) {
+      if (
+        result.status !== 200 ||
+        typeof text !== "string" ||
+        result.headers.get("content-type")?.split(";")[0] !== "application/json"
+      )
+        throw Error();
+      const data = successData(text);
+      if (Object.keys(data).length !== 1) throw Error();
       const rotated = result.headers.get(header);
       // 已登录的防伪刷新只可能复用原引用，不能把新匿名上下文当作原登录继续提交。
       if (signedIn && rotated) throw Error();
@@ -205,11 +217,11 @@ async function perform({ path, method, headers, body }, signal) {
       if (!ref || (path === login && !rotated)) throw Error();
       csrf = "";
       if (path === csrfPath) {
-        if (typeof text !== "string") throw Error();
-        const token = record(record(JSON.parse(text))["data"])["csrf_token"];
-        if (typeof token !== "string" || !token) throw Error();
+        const token = data["csrf_token"];
+        if (typeof token !== "string" || !token || token.length > 256) throw Error();
         csrf = token;
       } else {
+        if (typeof data["user_id"] !== "string" || !guid.test(data["user_id"])) throw Error();
         retireStreams();
         signedIn = true;
       }
@@ -264,11 +276,10 @@ async function dispatch(job, signal) {
     throw Error();
   }
   if (response.status === 200 && typeof response.text === "string") {
-    /** @type {unknown} */
-    const envelope = JSON.parse(response.text);
-    if (!envelope || typeof envelope !== "object" || !("data" in envelope)) throw Error();
-    const data = envelope.data;
-    if (!data || typeof data !== "object" || !("ok" in data) || data.ok !== true) throw Error();
+    // 页面拒绝的回执不能成为同轮退出永远重放的唯一结果。
+    if (response.headers["content-type"]?.split(";")[0] !== "application/json") throw Error();
+    const data = successData(response.text);
+    if (Object.keys(data).length !== 1 || data["ok"] !== true) throw Error();
     clear();
     leaving = undefined;
     confirmed = { epoch, response };

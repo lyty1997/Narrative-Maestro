@@ -18,7 +18,7 @@ import {
 
 import { trackChapterProjectRead } from "./chapter-project.ts";
 import { isTemporaryApiReadFailure } from "./client.ts";
-import { queryReadTrace } from "./query-cache.ts";
+import { queryReadTrace, queryReadSignal } from "./query-cache.ts";
 import {
   canonicalizeRuleListFilters,
   qk,
@@ -472,7 +472,7 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
     initialPageParam: null as string | null,
     queryFn: (context) =>
       readCursorPage(context, () =>
-        fetchPage(projectListPageRequestFromContext(context), operationContext(context.signal))
+        fetchPage(projectListPageRequestFromContext(context), operationContext(queryReadSignal(context)))
       ),
     structuralSharing: commitCursorRead,
     getNextPageParam: (lastPage) => lastPage.next_cursor
@@ -490,7 +490,7 @@ export function createProjectDetailQueryOptions<TData>(
     // projectId 只从完整 query key 重建；禁止闭包 ID 与 cache identity 漂移。
     queryFn: (context) => {
       const request = projectDetailRequestFromQueryKey(context.queryKey);
-      const operation = operationContext(context.signal);
+      const operation = operationContext(queryReadSignal(context));
       return readProjectWithReconciliation(context.client, request.project_id, operation.signal, () =>
         fetchResource(request, operation)
       );
@@ -508,7 +508,10 @@ export function createOutlineTreeQueryOptions<TData>(
     queryKey: qk.outlineTree(canonicalProjectId),
     // 请求身份只从 query key 提取，不能使用可能与缓存身份不同的闭包值。
     queryFn: (context) =>
-      fetchResource(outlineTreeRequestFromQueryKey(context.queryKey), operationContext(context.signal))
+      fetchResource(
+        outlineTreeRequestFromQueryKey(context.queryKey),
+        operationContext(queryReadSignal(context))
+      )
   });
 }
 
@@ -531,7 +534,7 @@ export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
     // filters 只能来自 context.queryKey；fetcher 不会再收到一份可能漂移的闭包输入。
     queryFn: (context) =>
       readCursorPage(context, () =>
-        fetchPage(ruleListPageRequestFromContext(context), operationContext(context.signal))
+        fetchPage(ruleListPageRequestFromContext(context), operationContext(queryReadSignal(context)))
       ),
     structuralSharing: commitCursorRead,
     getNextPageParam: (lastPage) => lastPage.next_cursor
@@ -568,7 +571,7 @@ function chapterPages<Key extends QueryKey, Request, TPage extends CursorPage>(
       readCursorPage(context, () =>
         fetchPage(
           request(context),
-          operationContext(context.signal, queryReadTrace(context.client, context.queryKey))
+          operationContext(queryReadSignal(context), queryReadTrace(context.client, context.queryKey))
         )
       ),
     structuralSharing: commitCursorRead,
@@ -589,7 +592,7 @@ export function createChapterDetailQueryOptions<TData>(
     queryFn: (context) =>
       fetchResource(
         chapterDetailRequestFromQueryKey(context.queryKey),
-        operationContext(context.signal, queryReadTrace(context.client, context.queryKey))
+        operationContext(queryReadSignal(context), queryReadTrace(context.client, context.queryKey))
       )
   });
 }

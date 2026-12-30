@@ -16,7 +16,7 @@ import {
   type QueryClient,
   type UseQueryOptions
 } from "@tanstack/react-query";
-import { queryReadTrace } from "../../api/query-cache.ts";
+import { queryReadTrace, queryReadSignal } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import {
   createQueryOperationContextOwner,
@@ -166,7 +166,7 @@ export function versionContentOptions(
       const entry = client.getQueryCache().find({ queryKey, exact: true });
       const result = await fetchVersion(
         { chapter_id, sha },
-        context(signal, queryReadTrace(client, queryKey))
+        context(queryReadSignal({ client, queryKey, signal }), queryReadTrace(client, queryKey))
       );
       if (entry) versionReads.set(result, entry);
       return result;
@@ -184,7 +184,10 @@ export function versionDiffOptions(
       if (isRetiredSessionQueryClient(client)) throw new VersionIdentityError("章节会话已失效");
       assertKey(queryKey, "diff", 5);
       const [, , chapter_id, base, head] = queryKey;
-      return fetchVersionDiff({ chapter_id, base, head }, context(signal, queryReadTrace(client, queryKey)));
+      return fetchVersionDiff(
+        { chapter_id, base, head },
+        context(queryReadSignal({ client, queryKey, signal }), queryReadTrace(client, queryKey))
+      );
     }
   });
 }

@@ -137,8 +137,11 @@ const integration = {
     "连续取消释放流但不无限堆积登录查询，迟到失败后恢复容量"
   ),
   "integration/web-worker-delivery": suite(
-    31,
+    36,
     "静态 Worker 与作者契约逐字段一致且拒绝同轮换人换空间",
+    ...["退出缺少元数据", "退出多余字段", "退出内容类型", "登录缺少用户", "防伪多余字段"].map(
+      (mode) => "只采信页面能解析的认证结果 " + mode
+    ),
     ...["写超时", "读超时", "原生超时", "手动取消", "跨页到期"].map(
       (mode) => "工作台真实桥接与业务截止 " + mode
     ),
@@ -215,6 +218,18 @@ const cleanup = suite(
 );
 
 const unit = {
+  "web/csrf": suite(
+    8,
+    "共享防伪请求限时归属 末位超时",
+    "共享防伪请求限时归属 末位取消",
+    "共享防伪请求限时归属 仍有等待者"
+  ),
+  "web/query-policy": suite(
+    19,
+    "查询取消保留实际读取的截止原因 大纲",
+    "查询取消保留实际读取的截止原因 章节",
+    "查询取消保留实际读取的截止原因 新读取接管"
+  ),
   "web/writer-stream-reducer": suite(
     19,
     "reduceWriterStream identity、gap 与 fail-loud 用量编号按 UUID 去重，终态后缀接受大小写变化，原事件保留"
