@@ -82,28 +82,39 @@ it.each([
   expect(r.allow.mock.calls.length).toBeLessThan(2);
   expect(r.stopped).toHaveBeenCalledOnce();
 });
-it.runIf(process.platform === "win32")("用 Windows PowerShell 解析固定程序，拒绝非专用服务身份", () => {
-  const shell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-  const options = { encoding: "utf8" as const, timeout: 15000, windowsHide: true };
-  const args = ["-NoProfile", "-NonInteractive", "-Command"];
-  for (const program of [schedulerProgram, inboxProgram]) {
-    const check = spawnSync(
-      shell,
-      [
-        ...args,
-        "$ErrorActionPreference='Stop'; $null=[ScriptBlock]::Create([Console]::In.ReadToEnd()); 'OK'"
-      ],
-      { ...options, input: program }
-    );
-    expect(check.stdout.trim()).toBe("OK");
-    const result = spawnSync(shell, [...args, program], {
-      ...options,
-      env: { NODE_ENV: "test", SystemRoot: "C:\\Windows", NM_SLOT: "A", NM_MODE: "inspect" }
-    });
-    expect(result.status).toBe(31);
-    expect(result.stdout).toBe("");
-  }
-});
+const shellTimeout = 15_000;
+for (const [name, program] of [
+  ["任务调度", schedulerProgram],
+  ["双包收件", inboxProgram]
+] as const) {
+  it.runIf(process.platform === "win32")(
+    `用 Windows PowerShell 解析${name}程序，拒绝非专用服务身份`,
+    { timeout: 2 * shellTimeout + 5_000 },
+    () => {
+      const shell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+      const options = { encoding: "utf8" as const, timeout: shellTimeout, windowsHide: true };
+      const args = ["-NoProfile", "-NonInteractive", "-Command"];
+      const check = spawnSync(
+        shell,
+        [
+          ...args,
+          "$ErrorActionPreference='Stop'; $null=[ScriptBlock]::Create([Console]::In.ReadToEnd()); 'OK'"
+        ],
+        { ...options, input: program }
+      );
+      expect(check.error).toBeUndefined();
+      expect(check.status).toBe(0);
+      expect(check.stdout.trim()).toBe("OK");
+      const result = spawnSync(shell, [...args, program], {
+        ...options,
+        env: { NODE_ENV: "test", SystemRoot: "C:\\Windows", NM_SLOT: "A", NM_MODE: "inspect" }
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(31);
+      expect(result.stdout).toBe("");
+    }
+  );
+}
 it.runIf(process.platform === "win32")(
   "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止",
   { timeout: 30000 },

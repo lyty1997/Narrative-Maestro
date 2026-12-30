@@ -74,6 +74,8 @@ it("同名文件各有 30 条无关的成功冒烟也不能顶替真实 PG 组�
 
 it.each([
   ["windows", "managed-scheduler", "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止"],
+  ["windows", "managed-scheduler", "用 Windows PowerShell 解析任务调度程序，拒绝非专用服务身份"],
+  ["windows", "managed-scheduler", "用 Windows PowerShell 解析双包收件程序，拒绝非专用服务身份"],
   [
     "windows",
     "managed-service-entry-binding",

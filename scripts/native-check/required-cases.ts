@@ -685,8 +685,9 @@ export const matrices = {
     "scripts/managed-desktop": unit["scripts/managed-desktop"],
     "scripts/managed-service-entry-binding": unit["scripts/managed-service-entry-binding"],
     "scripts/managed-scheduler": suite(
-      22,
-      "用 Windows PowerShell 解析固定程序，拒绝非专用服务身份",
+      23,
+      "用 Windows PowerShell 解析任务调度程序，拒绝非专用服务身份",
+      "用 Windows PowerShell 解析双包收件程序，拒绝非专用服务身份",
       "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止",
       "调度器就绪后贴近实际派发再次核查，期间撤销就关闭管道",
       ...["提前发终态", "无实例", "上次退出", "交叉回读", "不同实例", "异常退出", "管道中止"].map(
