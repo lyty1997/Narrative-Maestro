@@ -51,6 +51,30 @@ const create = routes(
 );
 const edit = routes("(?:outlines|rules)/" + id, chapter + "/draft");
 const generation = routes(chapter + "/generate");
+const director = routes(project + "/director/messages");
+export const DIRECTOR_FINAL_REPLAY_HEADER = "X-Director-Idempotency-Status";
+export const DIRECTOR_FINAL_REPLAY_VALUE = "failed_final";
+const replayHeader = DIRECTOR_FINAL_REPLAY_HEADER.toLowerCase();
+
+// 三个中继只转发已声明的业务响应语义。会话引用、缓存和安全头仍由各边界分别处理。
+/** @param {string} method @param {string} path @param {number} status @param {(key:string)=>unknown} get */
+export function responseFields(method, path, status, get) {
+  /** @type {Record<string,string>} */
+  const fields = {};
+  for (const name of ["x-request-id", "x-trace-id", "retry-after"]) {
+    const value = get(name);
+    if (typeof value === "string" && value) fields[name] = value;
+  }
+  if (
+    method === "POST" &&
+    status >= 400 &&
+    status <= 599 &&
+    director.test(path) &&
+    get(replayHeader) === DIRECTOR_FINAL_REPLAY_VALUE
+  )
+    fields[replayHeader] = DIRECTOR_FINAL_REPLAY_VALUE;
+  return fields;
+}
 
 /** @param {string} path */
 export function writerStream(path) {

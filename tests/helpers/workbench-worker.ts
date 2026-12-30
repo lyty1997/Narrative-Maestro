@@ -9,6 +9,7 @@ import { runInNewContext } from "node:vm";
 import {
   workbenchApi as allowed,
   writerStream,
+  responseFields,
   createUuidV7,
   type AuthMeResponse
 } from "@narrative-maestro/shared";
@@ -25,7 +26,7 @@ export function workbenchWorker(fetch: (path: string, init: RequestInit) => Prom
     resolve(import.meta.dirname, "../../apps/web/public/maestro-worker.js"),
     "utf8"
   );
-  runInNewContext(source.replace(/^import .*workbench-policy\.mjs";$/mu, ""), {
+  runInNewContext(source.replace(/^import \{[^}]*\} from "[^"]*workbench-policy\.mjs";$/mu, ""), {
     self,
     Headers,
     ReadableStream,
@@ -33,6 +34,7 @@ export function workbenchWorker(fetch: (path: string, init: RequestInit) => Prom
     AbortSignal,
     fetch,
     allowed,
+    responseFields,
     writerStream
   });
   const connect = self.onconnect;

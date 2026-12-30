@@ -25,6 +25,7 @@ import {
   WEB_LOGIN,
   WEB_CSRF,
   workbenchApi,
+  responseFields,
   webLimit,
   writerStream,
   WEB_OPEN,
@@ -204,13 +205,9 @@ export async function forwardRead(
       if (res.headersSent) return;
       if ((path === WEB_LOGIN || path === WEB_CSRF) && status === 200 && typeof h[WEB_REF] === "string")
         res.setHeader(WEB_REF, h[WEB_REF]);
-      for (const name of [
-        "content-type",
-        "content-security-policy",
-        "x-request-id",
-        "x-trace-id",
-        "retry-after"
-      ]) {
+      for (const [name, value] of Object.entries(responseFields(method, path, status, (k) => h[k])))
+        res.setHeader(name, value);
+      for (const name of ["content-type", "content-security-policy"]) {
         const value = h[name];
         if (typeof value === "string") res.setHeader(name, value);
       }

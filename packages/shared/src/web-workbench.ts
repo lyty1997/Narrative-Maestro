@@ -6,7 +6,7 @@
 
 import { DRAFT_REQUEST_BYTES } from "./draft-ranges.ts";
 import { workbenchApi, workbenchQueries } from "./workbench-policy.mjs";
-export { workbenchApi, writerStream } from "./workbench-policy.mjs";
+export { workbenchApi, writerStream, responseFields } from "./workbench-policy.mjs";
 
 export const WEB_POLICY = "/packages/shared/src/workbench-policy.mjs";
 export function chapterWorkbenchPath(id: string, view: keyof typeof workbenchQueries): string {

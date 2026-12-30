@@ -4,7 +4,14 @@
  * 文件摘要：写作机内部保管登录与防伪 Cookie，只经当前连接将轮换后的引用交给同源 Worker。
  */
 
-import { WEB_CSRF, WEB_LOGIN, WEB_LOGOUT, WEB_REF, writerStream } from "@narrative-maestro/shared";
+import {
+  WEB_CSRF,
+  WEB_LOGIN,
+  WEB_LOGOUT,
+  WEB_REF,
+  writerStream,
+  responseFields
+} from "@narrative-maestro/shared";
 import type { AppConfig } from "../config/env.ts";
 import { AppError } from "../lib/app-error.ts";
 import type { WebBinding, WebRoute, WebChannel } from "./web-channel.ts";
@@ -138,10 +145,11 @@ export function authorRoute(
         await result.body?.cancel();
         throw Error();
       }
-      for (const k of ["x-request-id", "x-trace-id", "retry-after"]) {
-        const v = result.headers.get(k);
-        if (v) reply[k] = v;
-      }
+      const responseHeaders = result.headers;
+      Object.assign(
+        reply,
+        responseFields(method, path, result.status, (k) => responseHeaders.get(k))
+      );
       // 401 需要原样交给浏览器清理登录。注销和登录轮换独立于业务响应的交付。
       if (active && path.startsWith("/api/v1/") && result.status !== 401) {
         if (!exchange.protect) {

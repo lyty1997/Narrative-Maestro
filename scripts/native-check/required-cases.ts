@@ -56,7 +56,11 @@ const integration = {
     "#415 吞掉异常也不能把尝试调用或启动进程报成零"
   ),
   "integration/web-editor": suite(
-    4,
+    8,
+    "跨机 Director 同号失败只认专属回执 llm.gateway_circuit_tripped 503 failed_final",
+    "跨机 Director 同号失败只认专属回执 system.unknown 500 failed_final",
+    "跨机 Director 同号失败只认专属回执 system.unknown 500 failed_final, failed_final",
+    "跨机 Director 同号失败只认专属回执 llm.gateway_circuit_tripped 503 pending",
     "工作台从 BACKLOG 核实资格后打开手写，保存和采纳查询分别使用原契约",
     "工作台从 DRAFTING 核实资格后打开手写，保存和采纳查询分别使用原契约",
     "工作台生成争锁保留 423，章节页面说明正在生成且不重投",

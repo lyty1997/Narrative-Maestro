@@ -5,7 +5,11 @@
  */
 
 // 同源入口仅映射这个固定的浏览器模块，路径由浏览器相对于站点根目录解析。
-import { workbenchApi as allowed, writerStream } from "../../../packages/shared/src/workbench-policy.mjs";
+import {
+  workbenchApi as allowed,
+  writerStream,
+  responseFields
+} from "../../../packages/shared/src/workbench-policy.mjs";
 let session = new AbortController();
 const header = "X-Maestro-Web-Session";
 const csrfPath = "/api/auth/csrf";
@@ -210,9 +214,8 @@ async function perform({ path, method, headers, body }, signal) {
     if (!life.aborted && !signal.aborted) disconnect();
     throw error;
   }
-  /** @type {Record<string,string>} */
-  const fields = {};
-  for (const name of ["content-type", "x-request-id", "x-trace-id", "retry-after", "cache-control"]) {
+  const fields = responseFields(method, path, result.status, (k) => result.headers.get(k));
+  for (const name of ["content-type", "cache-control"]) {
     const value = result.headers.get(name);
     if (value) fields[name] = value;
   }

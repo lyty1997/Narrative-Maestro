@@ -12,8 +12,7 @@ import { GitRefSchema } from "./chapters.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
 /** 仅 Director 消息的持久失败重放返回该证明；错误 payload 仍保持首次快照。 */
-export const DIRECTOR_FINAL_REPLAY_HEADER = "X-Director-Idempotency-Status";
-export const DIRECTOR_FINAL_REPLAY_VALUE = "failed_final";
+export { DIRECTOR_FINAL_REPLAY_HEADER, DIRECTOR_FINAL_REPLAY_VALUE } from "../workbench-policy.mjs";
 
 const MessageSequenceSchema = z.number().int().positive().max(2_147_483_647);
 

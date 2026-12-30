@@ -12,6 +12,13 @@ import { WEB_CSRF, WEB_WORKER, WEB_LOGIN, WEB_ME } from "@narrative-maestro/shar
 import { authorRoute, browserBinding } from "../../apps/api/src/cli/web-adapter.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { workbenchFetch } from "../../apps/web/src/api/workbench.ts";
+import { parseIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
+import { sendDirectorMessage } from "../../apps/web/src/features/director/api.ts";
+import {
+  DIRECTOR_FINAL_REPLAY_HEADER,
+  DIRECTOR_FINAL_REPLAY_VALUE,
+  createUuidV7
+} from "@narrative-maestro/shared";
 import { readLatest } from "../../apps/web/src/features/editor/proposal-api.ts";
 import {
   editorAuth,
@@ -119,6 +126,36 @@ async function throughWorkbench(serve: Serve, run: (observed: string[]) => Promi
     }
   );
 }
+
+it.each([
+  ["llm.gateway_circuit_tripped", 503, "failed_final", true],
+  ["system.unknown", 500, "failed_final", true],
+  ["system.unknown", 500, "failed_final, failed_final", false],
+  ["llm.gateway_circuit_tripped", 503, "pending", false]
+] as const)("跨机 Director 同号失败只认专属回执 %s %i %s", async (code, status, proof, confirmed) => {
+  const path = "/api/v1/projects/" + PROJECT + "/director/messages";
+  const serve: Serve = (target, init) => {
+    const r = writerFailure(code, status);
+    expect(new Headers(init.headers).has(DIRECTOR_FINAL_REPLAY_HEADER)).toBe(false);
+    r.headers.set(DIRECTOR_FINAL_REPLAY_HEADER, proof);
+    if (target !== path) r.headers.set("x-private", "forbidden");
+    return r;
+  };
+  await throughWorkbench(serve, async (seen) => {
+    const traceId = createUuidV7();
+    const outcome = await sendDirectorMessage(
+      PROJECT,
+      { client_message_id: createUuidV7(), content: "虚构测试", response_mode: "sync" },
+      { traceId, idempotencyKey: parseIdempotencyKey(`director.message.create:${createUuidV7()}`) }
+    ).catch((e: unknown) => e);
+    expect(outcome).toMatchObject({ errorCode: code, directorFinalReplay: confirmed ? true : undefined });
+    expect(seen.filter((s) => s === "POST " + path)).toHaveLength(1);
+    const fields = { [DIRECTOR_FINAL_REPLAY_HEADER]: DIRECTOR_FINAL_REPLAY_VALUE };
+    const other = await workbenchFetch(base + "/draft", { method: "PATCH", headers: fields, body: "{}" });
+    expect(other.headers.get(DIRECTOR_FINAL_REPLAY_HEADER)).toBeNull();
+    expect(other.headers.get("x-private")).toBeNull();
+  });
+});
 
 it.each(["BACKLOG", "DRAFTING"] as const)(
   "工作台从 %s 核实资格后打开手写，保存和采纳查询分别使用原契约",
