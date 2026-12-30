@@ -22,9 +22,46 @@ import {
   DRAFT_REQUEST_BYTES
 } from "@narrative-maestro/shared";
 import type { WebRoute } from "../../apps/api/src/cli/web-channel.ts";
+import { listenWorkbench } from "../../scripts/native/web-listener.ts";
 import { withWorkbenchLink } from "../helpers/workbench-link.ts";
 
 describe("SSH Web", () => {
+  it("写入的来源须由浏览器准确提供，根地址不能替代 Origin", async () => {
+    let admitted = 0;
+    const site = await listenWorkbench((_req, res) => {
+      admitted++;
+      res.writeHead(204).end();
+      return Promise.resolve();
+    });
+    try {
+      for (const method of ["POST", "PATCH"]) {
+        for (const origin of [undefined, "null", "https://other.invalid", site.origin]) {
+          const before = admitted;
+          const req = request({
+            host: "127.0.0.1",
+            port: site.port,
+            path: method === "POST" ? "/api/auth/login" : "/api/v1/chapters/" + createUuidV7() + "/draft",
+            method,
+            headers: {
+              host: new URL(site.origin).host,
+              referer: site.origin + "/",
+              "sec-fetch-site": "same-origin",
+              ...(origin === undefined ? {} : { origin })
+            }
+          });
+          const reply = once(req, "response");
+          req.end();
+          const [res] = (await reply) as [IncomingMessage];
+          res.resume();
+          const valid = origin === site.origin;
+          expect(res.statusCode).toBe(valid ? 204 : 403);
+          expect(admitted - before).toBe(Number(valid));
+        }
+      }
+    } finally {
+      await site.close();
+    }
+  });
   it("rejects unlisted, encoded, absolute or ambiguous targets", () => {
     for (const path of [
       "/api/auth/dev-login",

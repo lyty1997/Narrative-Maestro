@@ -67,7 +67,8 @@ const integration = {
     "跨工作台完成前断流，页面先回读状态再凭原号查回唯一终态"
   ),
   "integration/web-stream": suite(
-    3,
+    4,
+    "SSH Web 写入的来源须由浏览器准确提供，根地址不能替代 Origin",
     "SSH Web rejects unlisted, encoded, absolute or ambiguous targets",
     "SSH Web only permits author operations with their exact verbs, ids and query forms",
     "SSH Web multiplexes streams, blocks header injection and revokes a live session"
@@ -192,7 +193,8 @@ const integration = {
     "登录事务已开始才取消时等待原事务收尾，不重投或交付新引用"
   ),
   "integration/web-worker-delivery": suite(
-    36,
+    37,
+    "工作台读请求保留默认策略，所有写入只允许同源根引用",
     "静态 Worker 与作者契约逐字段一致且拒绝同轮换人换空间",
     ...["退出缺少元数据", "退出多余字段", "退出内容类型", "登录缺少用户", "防伪多余字段"].map(
       (mode) => "只采信页面能解析的认证结果 " + mode

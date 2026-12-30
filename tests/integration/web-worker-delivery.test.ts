@@ -56,6 +56,46 @@ function signIn(path: string, init: RequestInit) {
   return undefined;
 }
 
+it("工作台读请求保留默认策略，所有写入只允许同源根引用", async () => {
+  const requests: [string, RequestInit][] = [];
+  const page = workbenchWorker((path, init) => {
+    requests.push([path, init]);
+    return Promise.resolve(signIn(path, init) ?? Response.json({ data: { ok: true }, meta }));
+  })();
+  const draft = chapter + "/draft";
+  try {
+    for (const [path, method] of [
+      [WEB_LOGIN, "POST"],
+      [draft, "GET"],
+      [draft, "PATCH"],
+      [WEB_LOGOUT, "POST"]
+    ] as const) {
+      const { response } = exchange(page, path, method, path === WEB_LOGOUT ? createUuidV7() : undefined);
+      expect((await response)?.status).toBe(200);
+    }
+    expect(requests.map(([path]) => path)).toEqual([WEB_CSRF, WEB_LOGIN, draft, WEB_CSRF, draft, WEB_LOGOUT]);
+    for (const [, init] of requests) {
+      expect(init).toMatchObject({
+        mode: "same-origin",
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store"
+      });
+      const headers = new Headers(init.headers);
+      expect(headers.has("origin") || headers.has("referer")).toBe(false);
+      if (init.method === "GET") {
+        expect(init.referrerPolicy).toBeUndefined();
+        expect(init.referrer).toBeUndefined();
+      } else {
+        expect(init.referrerPolicy).toBe("same-origin");
+        expect(init.referrer).toBe("/");
+      }
+    }
+  } finally {
+    close(page);
+  }
+});
+
 it.each(["断网", "502", "超时", "失去原绑定", "刷新引用"] as const)(
   "退出遇到真实失联不向旧地址续发 %s",
   async (mode) => {

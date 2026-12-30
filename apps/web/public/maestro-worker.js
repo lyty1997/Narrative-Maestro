@@ -165,6 +165,8 @@ async function perform({ path, method, headers, body }, signal) {
       headers: h,
       ...(body === undefined ? {} : { body }),
       mode: "same-origin",
+      // 继承 no-referrer 会让部分浏览器在写入时发送 Origin: null。仅允许同源根，绝不附带页面路径。
+      ...(method === "GET" ? {} : { referrerPolicy: "same-origin", referrer: "/" }),
       credentials: "omit",
       redirect: "error",
       cache: "no-store",
