@@ -338,6 +338,7 @@ const unit = {
     "仅豁免已列出的异平台对照，M06 双包或 Linux 双向验签未执行不能签收"
   ),
   "scripts/cross-machine-tls": tls,
+  "scripts/native-workbench-reopen": suite(1, "普通开页复用来源，托盘重开等待旧网关退出并重新核验设备"),
   "scripts/native-mcp-contract": { ...contract, separate: dualInstall },
   "shared/unique-json": suite(
     2,

@@ -123,6 +123,11 @@ export async function manageDesktop(initial: Registration) {
         await close();
         throw new DisplayError("登记已变化，请退出管理并重新打开已安装的程序。");
       }
+      // 普通开页共用网关。本人确认重开时先回收旧来源，即使后续核验失败也不返回旧地址。
+      if (op === "reopen") {
+        await close();
+        signal.throwIfAborted();
+      }
       const target = current.entry.target;
       const limit = AbortSignal.any([signal, AbortSignal.timeout(CLI_REQUEST_MS)]);
       if (op === "discover")
@@ -159,7 +164,7 @@ export async function manageDesktop(initial: Registration) {
         await close();
         throw new DisplayError("连接未核实。请检查网络、设备和写作机服务，再刷新。原配对已保留。");
       }
-      if (op === "open") {
+      if (op === "open" || op === "reopen") {
         if (!gateway) {
           const running = await launch(current, limit);
           gateway = running;

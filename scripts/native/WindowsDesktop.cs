@@ -226,6 +226,7 @@ internal sealed class Desktop : Form {
             Icon=SystemIcons.Application;
             menu.Items.Add("显示管理窗口",null,(s,e)=>Reveal());
             menu.Items.Add("打开工作台",null,async(s,e)=>{Reveal();if(!busy && !locked && !pairing)await OpenWeb();});
+            menu.Items.Add("重开工作台",null,async(s,e)=>{Reveal();await ReopenWeb();});
             menu.Items.Add("刷新",null,async(s,e)=>{Reveal();if(!pairing)await RefreshStatus();});
             menu.Items.Add("退出管理",null,(s,e)=>Quit());
             registered=Tray(0);
@@ -386,7 +387,8 @@ internal sealed class Desktop : Form {
         Title(online?"已连接  ·  "+r[1]:empty?"连接第一台写作机":legacy?"原连接需要核对":"暂时无法核实连接",
             online?"设备尾号 "+r[2]+"    ·    本次核验 "+DateTime.Now.ToString("HH:mm:ss"):
             empty?"请在写作机网页中打开「设置」，点击「连接新电脑」。":"已保留原设置。检查网络后刷新，切换写作机需重新配对。");
-        Line(page,"本设备获准的作品",24,94,530,32,11,true);
+        Line(page,"本设备获准的作品",24,94,352,32,11,true);
+        Action("重开工作台",418,88,146,false,async(s,e)=>await ReopenWeb()).Enabled=online;
         if(!online || r[0]=="unknown" || r.Length==3){
             Line(page,!online?"连接后可核验授权。":r[0]=="unknown"?"未能核实授权。请检查服务后刷新。":"当前没有核实到有效的单书授权。",24,137,538,53,10,false);
         } else {
@@ -476,9 +478,14 @@ internal sealed class Desktop : Form {
         else if(result.Length==2)box.SelectedIndex=0;
         Note(result.Length==1?"未发现写作机。可填写网页显示的地址，配对码过期请在网页重新获取。":"请核对地址并输入本次配对码。连接成功后仍需单独授权作品。");
     }
-    async Task OpenWeb() {
+    async Task ReopenWeb() {
+        if(busy || locked || pairing || suspend)return;
+        if(MessageBox.Show(this,"重开会断开所有旧工作台页面。请先保存或复制未提交的修改。新页面需要重新登录，已有作品授权不受影响。","重开工作台",MessageBoxButtons.OKCancel,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.OK)return;
+        if(!busy && !locked && !pairing && !suspend)await OpenWeb(true);
+    }
+    async Task OpenWeb(bool reopen=false) {
         Note("正在核实写作机并打开默认浏览器…");
-        var r=await Ask("open");
+        var r=await Ask(reopen?"reopen":"open");
         if(r==null)return;
         if(r[0]!="opened"){ Note("请先核实设备连接。",true);return; }
         try {
