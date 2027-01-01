@@ -5,6 +5,7 @@
  */
 
 import { estimateLlmMessagesTokens, ReviewerTextualOutputSchema } from "@narrative-maestro/core";
+import { parseUniqueJson } from "@narrative-maestro/shared";
 import type { LlmMessage } from "@narrative-maestro/llm";
 import {
   CHAPTER,
@@ -35,7 +36,7 @@ export function speechScope(fact: Fact) {
 
 type RangeMap = Readonly<Record<string, readonly (readonly [number, number])[]>>;
 export function parseReview(raw: string, ranges: RangeMap) {
-  const report = ReviewerTextualOutputSchema.parse(JSON.parse(raw));
+  const report = ReviewerTextualOutputSchema.parse(parseUniqueJson(raw));
   for (const issue of report.issues)
     for (const ref of issue.evidence_refs) {
       const [start, end] = ref.paragraph_range;
@@ -163,6 +164,8 @@ export async function assemble(
   for (const r of refs)
     ranges[r.source.chapterId] = [...(ranges[r.source.chapterId] ?? []), [r.paragraph, r.paragraph]];
   const instructions = [
+    "本次对照的 overall_recommendation 要与结论相符。通过填 continue，必须修改填 rewrite_chapter。",
+    "有冲突时，summary 必须写成“前文「前文原句」与本章「本章原句」矛盾。”。两处原句分别逐字引用各自证据段落全文，保留原标点。原因和修改建议另填，不得留空。",
     "这些值班日志使用反复的固定格式，页码、巡灯编号递增属正常记录。只报告有原文依据的跨章事实冲突。未提及不等于否认。人物说法可能是谎言，不得直接认定为客观事实。",
     "请检查本章关键事实与可见前文有无直接冲突，对同一事件的相反叙述必须列出。明确冲突的结论为 must_revise，每个冲突单列 consistency_textual、blocking、blocks_next_chapter=true，在该条 evidence_refs 中分别列出先前原文和当前原文的 chapter_id 及准确的单段范围。没有明确冲突返回 pass 和空 issues。",
     "以下索引逐字摘自可见正文。各章记录同一事件。逐项核实人物、地点和时间，重复相同事实不算冲突，明确日期须逐字比对。",

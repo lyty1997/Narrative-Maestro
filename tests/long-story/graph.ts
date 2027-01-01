@@ -6,6 +6,7 @@
 
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { parseUniqueJson } from "@narrative-maestro/shared";
 import { fogHarbor } from "../helpers/fog-harbor.ts";
 import { IDS } from "../llm/test-helpers.ts";
 import type { LlmMessage } from "@narrative-maestro/llm";
@@ -84,7 +85,7 @@ export type Extraction = ReturnType<typeof bind>;
 export function batch(sources: readonly Chapter[], output: string) {
   const { chapters } = z
     .strictObject({ chapters: z.array(chapter).length(sources.length) })
-    .parse(JSON.parse(output));
+    .parse(parseUniqueJson(output));
   return sources.map((source, i) => bind(source, chapters[i]));
 }
 export function validateBook(sources: readonly Chapter[], items: readonly unknown[]) {

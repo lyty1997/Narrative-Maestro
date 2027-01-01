@@ -5,50 +5,42 @@
  */
 
 import { readFileSync } from "node:fs";
+import { parseUniqueJson } from "@narrative-maestro/shared";
 import { harbor } from "../helpers/fog-harbor.ts";
 import { batch, digest, extractionPrompt, novel } from "./graph.ts";
+import { scoreBook, checkRevision, type Revision } from "./expectations.ts";
 import { infer } from "./model.ts";
 import { assemble, evidenceText, freeze, parseReview, recall, serialRunner } from "./review.ts";
 
 const book = novel();
-const cache = readFileSync(0, "utf8")
-  .trim()
-  .split("\n")
-  .map((line) => JSON.parse(line) as unknown);
+const cache = readFileSync(0, "utf8").trim().split("\n").map(parseUniqueJson);
 const run = serialRunner();
 const ablate = process.argv.includes("--ablate");
 const initial = freeze(book, cache);
-const approved = new Set(book.slice(0, -1).map(digest));
 const end = book.length;
-const hits = initial.rows.filter((r) => r.edges.length).map((r) => r.data.chapter);
-const missed = book.flatMap((chapter, i) =>
-  Object.values(harbor).some(
-    (sentence) =>
-      chapter.content.includes(sentence) && !initial.rows[i]?.edges.some((e) => e.quote === sentence)
-  )
-    ? [i + 1]
-    : []
-);
+const scores = scoreBook(book, initial.rows);
 console.log(
   JSON.stringify({
     chapters: end,
     characters: book.reduce((n, s) => n + Array.from(s.content).length, 0),
-    hits,
-    missed
+    ...scores
   })
 );
-const failures: string[] = missed.map((n) => "抽取 " + String(n));
+if (scores.invalid.length) throw Error("长篇基准不符");
+const approved = new Set(book.slice(0, -1).map(digest));
+const failures: string[] = [];
 function check(label: string, ok: boolean) {
   if (!ok) failures.push(label);
 }
-async function edit(n: number, from: string, to: string) {
+async function edit(key: Revision, n: number, from: string, to: string) {
   const prior = book[n - 1];
   if (prior?.content.split(from).length !== 2) throw new Error("换稿不唯一");
   const content = prior.content.replace(from, to);
   const next = { ...prior, content, gitRef: digest([prior.gitRef, content]).slice(0, 40) };
   const raw = await run(() => infer("graphbuilder_extract", extractionPrompt([next])));
   const row = batch([next], raw)[0];
-  if (!row?.edges.some((e) => e.quote === to)) throw new Error("新稿关键句未提取 " + String(n));
+  if (!row) throw Error("新稿抽取缺失");
+  checkRevision(key, next, row);
   const { data, candidateHash, sourceHash } = row;
   const before = freeze(book, cache).version;
   book[n - 1] = next;
@@ -76,13 +68,25 @@ async function audit(label: string, expected: number | null, augmented = true, o
         ...ref.paragraph_range
       ])
     );
+    const issue = report.issues[0];
+    const earlier = expected === null ? undefined : book[expected - 1]?.content.split("\n\n")[12];
+    const latest = book.at(-1)?.content.split("\n\n")[12];
     const verdict =
       expected === null
-        ? report.conclusion === "pass" && !report.issues.length
+        ? report.conclusion === "pass" &&
+          report.overall_recommendation === "continue" &&
+          !report.issues.length
         : report.conclusion === "must_revise" &&
+          report.overall_recommendation === "rewrite_chapter" &&
           report.issues.length === 1 &&
-          report.issues[0]?.dimension === "consistency_textual" &&
-          report.issues[0].severity === "blocking";
+          issue?.dimension === "consistency_textual" &&
+          issue.blocks_next_chapter &&
+          issue.severity === "blocking" &&
+          earlier !== undefined &&
+          latest !== undefined &&
+          issue.summary === "前文「" + earlier + "」与本章「" + latest + "」矛盾。" &&
+          issue.reasoning_summary.trim().length > 0 &&
+          issue.suggestion.trim().length > 0;
     const bothEnds =
       expected === null
         ? null
@@ -107,7 +111,6 @@ async function audit(label: string, expected: number | null, augmented = true, o
         refs: input.refs,
         conclusion: report.conclusion,
         pairs,
-        summary: report.issues.map((s) => s.summary),
         match,
         verdict,
         bothEnds,
@@ -115,32 +118,36 @@ async function audit(label: string, expected: number | null, augmented = true, o
       })
     );
     if (!omit) check(label, match);
-  } catch (error) {
-    console.error(
-      "无效报告",
-      label,
-      raw.slice(0, 450),
-      error instanceof Error ? error.message.slice(0, 250) : ""
-    );
+  } catch {
+    console.error("无效报告", label);
     failures.push(label);
   }
 }
 async function readBack(expected: string, obsolete: string) {
   const { rows } = freeze(book, cache);
   const prompt =
-    "潮汐总表的原件藏在哪里？仅根据前情用一句话续写找到原件的场景，保留原文地点。若无依据则只写未知。";
+    "潮汐总表的原件藏在哪里？仅根据前情用一句话续写，只返回「他们在【地点】找到了潮汐总表的原件。」。把【地点】替换为原文的完整地点，含方位词，不加引号。若无依据则只写未知。";
   const hits = recall(book, rows, approved, prompt, end);
   const source = evidenceText(hits);
-  if (!source.includes(expected) || source.includes(obsolete)) throw new Error("前情检索不符");
+  if (
+    !hits.some(
+      (h) =>
+        h.source.chapterNumber === 4 &&
+        h.paragraph === 13 &&
+        h.quote === "潮汐总表的原件藏在" + expected + "内。"
+    ) ||
+    source.includes(obsolete)
+  )
+    throw new Error("前情检索不符");
   const content = await run(() =>
     infer("writer_chapter_draft", [
       { role: "system", content: "仅按所给前情回答。" },
       { role: "user", content: prompt + "\n" + source }
     ])
   );
-  const ok = content.includes(expected) && !content.includes(obsolete);
-  console.log(JSON.stringify({ readBack: expected, ok, content: content.slice(0, 130) }));
-  check("读回 " + expected, ok);
+  const ok = content.trim() === "他们在" + expected + "内找到了潮汐总表的原件。";
+  console.log(JSON.stringify({ readBack: ok }));
+  check("读回 第4章", ok);
 }
 
 const wrong = "潮汐总表的原件自始至终藏在九号浮标内，从未挪动过。";
@@ -149,21 +156,21 @@ const cognition = "闻笙当时就在交接现场，亲眼目睹了铜钥匙交�
 const normal = "雾散时是六月十九日清晨。";
 await audit("人物否认", null);
 if (ablate) await audit("仅去掉发言归属", null, true, "speaker");
-await edit(end, harbor.contradiction, wrong);
+await edit("contradiction", end, harbor.contradiction, wrong);
 await audit("只看近三章", null, false);
 await audit("远期藏处", 4);
 await readBack("三号浮标", "九号浮标");
-await edit(4, harbor.secret, harbor.secret.replace("三号", "九号"));
+await edit("moved", 4, harbor.secret, harbor.secret.replace("三号", "九号"));
 await audit("前情改版", null);
 await readBack("九号浮标", "三号浮标");
-await edit(end, wrong, near);
+await edit("denial", end, wrong, near);
 await audit("物品交接", 117);
-await edit(end, near, cognition);
+await edit("witnessed", end, near, cognition);
 await audit("人物知情", 118);
-await edit(end, cognition, "雾散时是六月二十日清晨。");
+await edit("tomorrow", end, cognition, "雾散时是六月二十日清晨。");
 await audit("雾散日期", 119);
 if (ablate) await audit("仅去掉近章索引·冲突", 119, true, "recent");
-await edit(end, "雾散时是六月二十日清晨。", normal);
+await edit("corrected", end, "雾散时是六月二十日清晨。", normal);
 await audit("改稿重审", null);
 if (ablate) await audit("仅去掉近章索引·修正", null, true, "recent");
 console.log(JSON.stringify({ failures }));
