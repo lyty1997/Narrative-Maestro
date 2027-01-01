@@ -34,6 +34,8 @@ import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-servic
 import { writerDrivers } from "../../scripts/cross-machine/managed-service-round.ts";
 import {
   controllerAnswer,
+  type WritePhase,
+  writeQuestion,
   decodeWire,
   encodeWire,
   header,
@@ -373,7 +375,7 @@ function emptyPair() {
 function coldController(fault: string) {
   const f = emptyPair();
   const { writer, ledger, host, command, monitor, control, base, slot, effects } = f;
-  const other = ["stop-old", "stop-diverged"].includes(fault) ? emptyPair().writer : undefined;
+  const other = fault === "stop-diverged" ? emptyPair().writer : undefined;
   const parent = new AbortController();
   const { signal } = parent;
   let signalAccepted!: () => void;
@@ -414,12 +416,7 @@ function coldController(fault: string) {
       if (!frame.subarray(0, header.length).equals(header)) {
         const { action } = verifyLabOperation(local, frame);
         log.push(action);
-        if (action === "stop" && fault === "stop-unreachable") throw Error("offline");
-        // 同一代次、同一指令，另一份账本已停止。仅验签无法证明当前账本的状态。
-        if (action === "stop" && other) {
-          if (fault === "stop-diverged") await dispatchEntry(frame, writer, policy, abort);
-          return dispatchEntry(frame, other, policy, abort);
-        }
+        if (["stop", "open", "reserve"].includes(action)) throw Error("旧写入口");
         const result = await dispatchEntry(frame, writer, policy, abort);
         if (fault === "capacity-warning" && action === "check")
           return Buffer.from(
@@ -429,14 +426,22 @@ function coldController(fault: string) {
             })
           );
         if (fault === "cancel-" + action) reopen().stop();
-        if (action === "stop" && fault === "stop-lost") throw Error("lost");
-        if (fault === "lost-reserve" && action === "reserve") throw Error("lost");
-        if (fault === "lost-save" && action === "reserve")
-          writeFileSync(receiptPath("reserve"), "incomplete");
         return result;
       }
       const packet = decodeWire(frame, wireRequest);
       const raw = Buffer.from(JSON.stringify(packet.raw));
+      const before = (phase: WritePhase) =>
+        writer.beforeWrite(
+          raw,
+          phase,
+          (nonce, writer) => {
+            if (!answer) throw Error("missing confirm");
+            return Promise.resolve(
+              decodeWire(answer(encodeWire({ phase, nonce, writer })), controllerAnswer)
+            );
+          },
+          abort
+        );
       if (packet.op === "check" && verifyLabOperation(local, raw).action !== "check") {
         log.push("challenge");
         const nonce = fault === "other-nonce" ? digest("previous") : packet.nonce;
@@ -445,7 +450,6 @@ function coldController(fault: string) {
       log.push(packet.op === "check" ? "snapshot" : packet.op);
       switch (packet.op) {
         case "check": {
-          if (fault === "stop-closed" && log.includes("stop")) throw Error("closed");
           const current = encodeWire(snapshot(raw, packet.nonce));
           if (fault === "replay" && old) return old;
           old = current;
@@ -453,7 +457,28 @@ function coldController(fault: string) {
         }
         case "supply": {
           if (fault === "lost-supply") throw Error("lost");
+          (await before("receive"))();
+          (await before("publish"))();
           return encodeWire({ fresh: true, candidate: candidateId(verifyLabOperation(local, raw).claim) });
+        }
+        case "stop": {
+          if (fault === "stop-unreachable") throw Error("offline");
+          // 旧回执只替换一次性挑战，原号、账本、轮次和签名身份全部保持不变。
+          const reply = writer.stopReceipt(raw, fault === "stop-old" ? digest("previous") : packet.nonce);
+          if (other) return encodeWire(other.stopReceipt(raw, packet.nonce));
+          if (fault === "stop-lost") throw Error("lost");
+          if (fault === "stop-closed") return Buffer.alloc(0);
+          return encodeWire(reply);
+        }
+        case "open":
+        case "reserve": {
+          const check = await before(packet.op);
+          const result = writer.reserve(raw, check);
+          if (fault === "cancel-" + packet.op) reopen().stop();
+          if (fault === "lost-reserve" && packet.op === "reserve") throw Error("lost");
+          if (fault === "lost-save" && packet.op === "reserve")
+            writeFileSync(receiptPath("reserve"), "incomplete");
+          return encodeWire(result);
         }
         case "stage":
         case "start": {
@@ -685,7 +710,7 @@ it.each(["supply", "check", "desktop", "open", "reserve", "stage"])(
           return preflight(signal);
         };
       }
-      await expect(runControllerRound(site)).rejects.toThrow();
+      await expect(runControllerRound(site)).rejects.not.toThrow("停机未核实");
       expect(observed).toBe(true);
       expect(interrupted).toBe(true);
       expect(f.log).not.toContain(point === "desktop" ? "windows-check" : point);
@@ -702,6 +727,75 @@ it.each(["supply", "check", "desktop", "open", "reserve", "stage"])(
     } finally {
       vi.useRealTimers();
     }
+  }
+);
+
+it.each(["supply", "open", "reserve"])(
+  "停机消息丢失时，迟到首次交付 %s 不得生效或复用已结束的应答",
+  { timeout: 30000 },
+  async (point) => {
+    const f = coldController("stop-unreachable");
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    const exchange = site.writer.exchange.bind(site.writer);
+    let deliver: (() => Promise<Buffer>) | undefined;
+    site.writer.exchange = async (frame, signal, answer) => {
+      if (frame.subarray(0, header.length).equals(header) && decodeWire(frame, wireRequest).op === point) {
+        // 保留原始请求及其应答回调。独立连接仍然可读写，不能借用旧进程的取消信号让测试通过。
+        deliver = () => exchange(frame, new AbortController().signal, answer);
+        f.reopen().stop();
+        throw Error("首次交付未明");
+      }
+      return exchange(frame, signal, answer);
+    };
+    await expect(runControllerRound(site)).rejects.toThrow("停机未核实");
+    expect(f.log.filter((event) => event === "stop")).toHaveLength(1);
+    const frozen = f.ledger.status();
+    expect(frozen).toMatchObject({ batches: Number(point === "reserve"), rounds: 0, stopped: null });
+    if (!deliver) throw Error("应有一次未交付的原请求");
+    for (let i = 0; i < 2; i++) await expect(deliver()).rejects.toThrow();
+    expect(f.ledger.status().checkpoint).toBe(frozen.checkpoint);
+    expect(f.trace).toEqual([]);
+    expect(f.reopen().inspect()).toMatchObject({ stop: "manual", completed: 0, pending: { run } });
+    expect(await runControllerRound(f.dispatch(f.reopen()))).toBe(false);
+  }
+);
+
+it.each(["receive", "publish", "open", "reserve"])(
+  "收到 %s 当次挑战时独立进程刚停用，不等待轮询也不能交付",
+  { timeout: 30000 },
+  async (phase) => {
+    const f = coldController("complete");
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    const exchange = site.writer.exchange.bind(site.writer);
+    let signed = 0,
+      seen = 0;
+    site.writer.exchange = async (frame, signal, answer) =>
+      exchange(
+        frame,
+        signal,
+        answer &&
+          ((line) => {
+            const q = decodeWire(line, writeQuestion);
+            if (q.phase !== phase) return answer(line);
+            seen++;
+            f.reopen().stop();
+            const result = answer(line);
+            signed++;
+            return result;
+          })
+      );
+    await expect(runControllerRound(site)).rejects.not.toThrow("停机未核实");
+    expect({ seen, signed }).toEqual({ seen: 1, signed: 0 });
+    expect(f.ledger.status()).toMatchObject({
+      batches: Number(phase === "reserve"),
+      rounds: 0,
+      stopped: "manual",
+      activeBatch: null
+    });
+    expect(f.trace).toEqual(["stop"]);
+    expect(f.reopen().inspect()).toMatchObject({ stop: "manual", completed: 0, pending: { run } });
   }
 );
 
@@ -724,7 +818,7 @@ it.each(["open-lost", "cancel-open", "snapshot-lost", "abort-open"])(
         throw Error("snapshot-lost");
       return result;
     };
-    await expect(runControllerRound(site)).rejects.toThrow();
+    await expect(runControllerRound(site)).rejects.not.toThrow("停机未核实");
     expect(f.ledger.status()).toMatchObject({
       batches: 1,
       rounds: 0,
@@ -741,12 +835,13 @@ it.each(["open-lost", "cancel-open", "snapshot-lost", "abort-open"])(
   }
 );
 
-it("真实驱动停用拒绝后续快照，保留未核实停机及原号", { timeout: 30000 }, async () => {
+it("真实驱动停用后以本次回执核实停止，不再请求普通快照", { timeout: 30000 }, async () => {
   const f = coldController("halted-stage");
   await f.init();
-  await expect(runControllerRound(f.dispatch(f.reopen()))).rejects.toThrow("停机未核实");
+  await expect(runControllerRound(f.dispatch(f.reopen()))).rejects.not.toThrow("停机未核实");
   expect(f.trace).toEqual(["stop"]);
-  expect(f.log.slice(-2)).toEqual(["stop", "snapshot"]);
+  expect(f.log.at(-1)).toBe("stop");
+  await expect(controllerWriter(f.link, f.policy, f.signal).status(f.command("check"))).rejects.toThrow();
   expect(f.log.filter((step) => step === "stop")).toHaveLength(1);
   expect(f.ledger.status()).toMatchObject({ stopped: "manual", pendingRun: run, rounds: 1 });
   expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
@@ -788,11 +883,10 @@ it.each([
   if (scenario.startsWith("stop-")) await expect(failure).rejects.toThrow("停机未核实");
   else await expect(failure).rejects.not.toThrow("停机未核实");
   expect(f.log.filter((name) => name === "stop")).toHaveLength(1);
-  const delivered = !["stop-unreachable", "stop-old"].includes(scenario);
-  const ack = !["stop-unreachable", "stop-lost"].includes(scenario);
-  // 监听者结束和状态回读并行。分别断言次数，不要求两端按固定顺序完成。
+  const delivered = scenario !== "stop-unreachable";
+  // 停机后的普通查询不可用，原连接外不接受任何补签。
   const followup = f.log.slice(f.log.indexOf("stop") + 1).filter((event) => event !== "desktop-exit");
-  expect(followup).toEqual(ack ? ["snapshot"] : []);
+  expect(followup).toEqual([]);
   if (["queue-stop", "lost-start", "cancelled"].includes(scenario))
     expect(f.log.filter((event) => event === "desktop-exit")).toHaveLength(1);
   expect(f.trace).toEqual(delivered ? ["prepare", "launch", "stop"] : ["prepare", "launch"]);
@@ -906,12 +1000,12 @@ it.each([
     expect(before).not.toContain("windows-stage");
   const interrupted = !["unready", "lost-supply", "wrong-clean", "lost-finish"].includes(scenario);
   if (interrupted) {
-    expect(before.slice(-2)).toEqual(["stop", "snapshot"]);
+    expect(before.at(-1)).toBe("stop");
     expect(f.trace).toEqual(["stop"]);
     expect(f.ledger.status()).toMatchObject({ stopped: "manual", pendingRun: run });
     expect(f.reopen().inspect().status).toBe("stopped");
   }
-  const last = before.at(interrupted ? -3 : -1);
+  const last = before.at(interrupted ? -2 : -1);
   expect(last).toBe(
     {
       unready: "windows-check",
@@ -922,12 +1016,12 @@ it.each([
       "other-nonce": "challenge",
       reuse: "challenge",
       "no-confirm": "windows-stage",
-      "wrong-clean": "snapshot",
+      "wrong-clean": "stop",
       "lost-finish": "finish"
     }[scenario]
   );
   if (scenario === "wrong-clean") {
-    expect(before.slice(-3)).toEqual(["windows-clean", "stop", "snapshot"]);
+    expect(before.slice(-2)).toEqual(["windows-clean", "stop"]);
     expect(f.ledger.status().stopped).toBe("manual");
   }
   if (scenario === "lost-finish") {

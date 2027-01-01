@@ -15,6 +15,7 @@ import {
 import type { SoakQueue } from "./lab-controller.ts";
 import { verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
 import { controllerWriter, type WriterLink, type DesktopChallenge } from "./controller-writer.ts";
+import type { WritePermit } from "./managed-service-wire-precommit.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
 import type { stageDesktop } from "./managed-desktop.ts";
 import type { collectManagedTasks, startManagedTasks } from "./managed-dispatch.ts";
@@ -117,6 +118,24 @@ export async function runControllerRound(site: Dispatch) {
     // 只有首次取得准备权的进程负责本轮。复用批次从一开始就有远端状态，
     // 新批次则从交给传输层起就可能已开批，不能等到收到开批回执才接管。
     let batchPossible = before.activeBatch !== null;
+    const progress = {
+      before,
+      openPermitted: false,
+      opened: false,
+      reservePermitted: false,
+      reserved: false
+    };
+    let expected = before;
+    function permit(input: Uint8Array): WritePermit {
+      return (phase, nonce, challenge) => {
+        pending(false);
+        const approval = queue.confirmWrite(input, phase, nonce, challenge, key, expected);
+        pending(false);
+        if (phase === "open") progress.openPermitted = true;
+        if (phase === "reserve") progress.reservePermitted = true;
+        return approval;
+      };
+    }
     const intent = { committed: false };
     let dispatched = false;
     // 从首次交付到清理凭证落盘，所有异步等待共用同一取消信号。
@@ -151,7 +170,7 @@ export async function runControllerRound(site: Dispatch) {
       }
       watch = setInterval(poll, 1000);
       pending(false);
-      await writer.supply(stage);
+      await writer.supply(stage, permit(stage));
       pending(false);
       const { warnings, sizes } = await writer.preflight(command("check"));
       // 仅输出经过封闭字段和阈值复算的计数，避免把来宾原始响应写入日志。
@@ -162,7 +181,9 @@ export async function runControllerRound(site: Dispatch) {
       if (before.activeBatch === null) {
         pending(false);
         batchPossible = true;
-        const opening = await writer.reserve(command("open"));
+        const open = command("open");
+        const opening = await writer.reserve(open, permit(open));
+        progress.opened = true;
         pending(false);
         const current = await writer.status(command("check"));
         const op = verifyLabOperation(pending(false), reserve);
@@ -174,9 +195,11 @@ export async function runControllerRound(site: Dispatch) {
             current.rounds === before.rounds &&
             current.checkpoint === opening.proof.evidence
         );
+        expected = current;
       }
       pending(false);
-      const { signed: reserved } = await writer.reserve(reserve);
+      const { signed: reserved } = await writer.reserve(reserve, permit(reserve));
+      progress.reserved = true;
       const receipts = queue.receipts(pending(false), reserve, command("collect"));
       const checkpoint = receipts.reserve(reserved);
       const charged = await writer.status(command("check"));
@@ -244,7 +267,7 @@ export async function runControllerRound(site: Dispatch) {
       const deadline = AbortSignal.timeout(30000);
       const halted = await Promise.allSettled([
         Promise.resolve().then(() =>
-          controllerWriter(site.writer, site.policy, deadline).stop(stop, command("check"))
+          controllerWriter(site.writer, site.policy, deadline).stop(stop, progress)
         ),
         Promise.resolve().then(() => queue.stop("unknown")),
         whileActive(deadline, desktopExit)

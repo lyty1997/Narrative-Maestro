@@ -9,6 +9,7 @@ import { guard } from "./lab.ts";
 import {
   ledgerStatus,
   type LabLedger,
+  type LedgerFence,
   type LedgerOutcome,
   type LedgerRun,
   type LedgerStatus
@@ -148,7 +149,8 @@ export function reserveSignedRun(
   local: LabPolicy,
   raw: Uint8Array,
   ledger: LabLedger,
-  key: KeyObject
+  key: KeyObject,
+  validate?: LedgerFence
 ): {
   readonly fresh: boolean;
   readonly proof: SignedLabRecord;
@@ -183,7 +185,7 @@ export function reserveSignedRun(
   }
   guard(!before.stopped);
   if (op.action === "open") {
-    const opened = ledger.openBatch(claim);
+    const opened = ledger.openBatch(claim, validate);
     const current = ledger.status();
     guard(!current.stopped && !opened.closed && current.activeBatch === claim.batch);
     return {
@@ -192,7 +194,7 @@ export function reserveSignedRun(
     };
   }
   guard(op.action === "reserve");
-  const row = ledger.reserve(claim);
+  const row = ledger.reserve(claim, validate);
   const current = ledger.status();
   const fresh =
     row.fresh &&

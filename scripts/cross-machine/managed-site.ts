@@ -140,7 +140,10 @@ export async function withManagedSite<T>(
         inspectWriter(current, key, raw);
         return result;
       },
-      reserve: (raw) => writer.reserve(raw),
+      beforeWrite: (raw, phase, confirm, signal) =>
+        track(writer.beforeWrite(raw, phase, confirmation(confirm), limit(signal))),
+      stopReceipt: (raw, nonce) => writer.stopReceipt(raw, nonce),
+      reserve: (raw, validate) => writer.reserve(raw, validate),
       check: (raw, nonce) => writer.check(raw, nonce),
       stage: (raw, confirm, link) => track(writer.stage(raw, confirmation(confirm), link)),
       start: (raw, stage, desktop, confirm, link) =>

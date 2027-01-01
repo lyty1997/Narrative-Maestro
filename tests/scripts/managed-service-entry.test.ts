@@ -26,13 +26,22 @@ import {
 import { initializeLabLedger, LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { reserveSignedRun } from "../../scripts/cross-machine/lab-reservation.ts";
 import { cleanupHash } from "../../scripts/cross-machine/lab-soak.ts";
-import { readEntry, submitEntry } from "../../scripts/cross-machine/managed-service-entry-channel.ts";
+import { exchangeWriterBytes } from "../../scripts/cross-machine/controller-channel.ts";
+import { controllerWriter } from "../../scripts/cross-machine/controller-writer.ts";
+import {
+  connectEntry,
+  readEntry,
+  submitEntry
+} from "../../scripts/cross-machine/managed-service-entry-channel.ts";
+import { writerPrecommit, writeWindow } from "../../scripts/cross-machine/managed-service-wire-precommit.ts";
+import type { ManagedWriter } from "../../scripts/cross-machine/managed-writer.ts";
 import {
   dispatchEntry,
   entryOutput,
   type EntryRoutes
 } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
 import { serveEntry } from "../../scripts/cross-machine/managed-service-entry-listener.ts";
+import { whileActive } from "../../scripts/cross-machine/managed-service-pipe-io.ts";
 import type * as Pins from "../../scripts/cross-machine/managed-service-entry-policy.ts";
 import { checkWriterLimits } from "../../scripts/cross-machine/managed-writer-capacity.ts";
 
@@ -209,21 +218,34 @@ function proof(action: LabAction, evidence = hash(40)) {
   );
 }
 const sizes = { registry: 34, keys: 0, archive: 0, rows: 0 };
+function ledger() {
+  return new LabLedger(ctl.base, 1, () => ({ bootId: writerInstance, uptimeMs: 100 }));
+}
 function handlers() {
   const preflight = vi.fn<EntryRoutes["preflight"]>(() => checkWriterLimits(sizes));
-  const reserve = vi.fn<EntryRoutes["reserve"]>((raw) =>
-    reserveSignedRun(
-      local,
-      raw,
-      new LabLedger(ctl.base, 1, () => ({ bootId: writerInstance, uptimeMs: 100 })),
-      roles.writer.privateKey
-    )
+  const reserve = vi.fn<EntryRoutes["reserve"]>((raw, validate) =>
+    reserveSignedRun(local, raw, ledger(), roles.writer.privateKey, validate)
   );
+  const beforeWrite = vi.fn<ManagedWriter["beforeWrite"]>(async (raw, phase, confirm, signal) => {
+    const op = verifyLabOperation(local, raw);
+    const check = await writeWindow(
+      local,
+      op,
+      phase,
+      ledger().status(),
+      roles.writer.privateKey,
+      confirm,
+      signal
+    );
+    return (current) => {
+      check(current ?? ledger().status());
+    };
+  });
   const retire = vi.fn<EntryRoutes["retire"]>().mockResolvedValue(proof("retire"));
   const collect = vi
     .fn<EntryRoutes["collect"]>()
     .mockResolvedValue({ report, receipt: proof("collect", cleanupHash("writer", report)) });
-  return { preflight, reserve, retire, collect };
+  return { preflight, reserve, retire, collect, beforeWrite };
 }
 function labSignal() {
   return AbortSignal.timeout(4500);
@@ -243,7 +265,7 @@ async function fixture(
   try {
     initializeLabLedger(ctl.base, binding.generation);
     writeFileSync(join(ctl.base, "policy.json"), pack(local), { mode: 0o400, flag: "wx" });
-    // 此组只测旧单清单传输。回读与本轮相同的已收件标识，不允许由这里补发原件。
+    // 两种传输均经过本机监听器。只回读已收件标识，不允许由这里补发原件。
     service = serveEntry(routes, stop.signal, ready, {
       snapshot() {
         throw Error("单清单不能读取账本状态");
@@ -283,13 +305,66 @@ async function send(action: LabAction) {
   return entryOutput(await submitEntry(command(action), labSignal()));
 }
 
+async function commit(action: "open" | "reserve") {
+  const client = controllerWriter(
+    {
+      bytes: 1,
+      exchange(frame, signal, answer) {
+        return connectEntry(signal, (socket, active) =>
+          exchangeWriterBytes(
+            {
+              input: socket,
+              output: socket,
+              payload() {
+                throw Error("本次没有原件");
+              }
+            },
+            frame,
+            active,
+            answer
+          )
+        );
+      }
+    },
+    () => local,
+    labSignal()
+  );
+  const raw = command(action);
+  return client.reserve(raw, (phase, nonce, writer) =>
+    writerPrecommit(local, raw, phase, nonce, writer, roles.controller.privateKey)
+  );
+}
+
 describe.runIf(process.platform === "linux")("本机受管传送", () => {
   test("真实内核 UID 校验、半关闭、预扣和原号查回，重入不重扣", async () => {
     await fixture(async ({ routes }) => {
       expect(await send("check")).toEqual({ sizes, warnings: [] });
-      expect(await send("open")).toMatchObject({ fresh: true });
-      const samples = await Promise.all([send("reserve"), send("reserve")]);
-      expect(samples.filter((r) => "fresh" in r && r.fresh)).toHaveLength(1);
+      await expect(send("open")).rejects.toThrow();
+      expect(ledger().status()).toMatchObject({ batches: 0, rounds: 0 });
+      expect((await commit("open")).proof.result).toBe("accepted");
+      await expect(send("reserve")).rejects.toThrow();
+      expect(ledger().status()).toMatchObject({ batches: 1, rounds: 0 });
+      // 两条独立连接均取得同一检查点的许可，再同时竞争写锁。后者须在写入前读到变化。
+      const original = routes.beforeWrite.getMockImplementation();
+      if (!original) throw Error("缺少写入复核");
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let authorized = 0;
+      routes.beforeWrite.mockImplementation(async (...args) => {
+        const check = await original(...args);
+        if (++authorized === 2) release();
+        await whileActive(args[3], ready);
+        return check;
+      });
+      const samples = await Promise.allSettled([commit("reserve"), commit("reserve")]);
+      expect(authorized).toBe(2);
+      expect(
+        samples.filter((r) => r.status === "fulfilled" && r.value.proof.result === "accepted")
+      ).toHaveLength(1);
+      expect(samples.filter((r) => r.status === "rejected")).toHaveLength(1);
+      expect(ledger().status()).toMatchObject({ batches: 1, rounds: 1, pendingRun: slot.slot });
       const query = await send("query");
       if (!("proof" in query)) throw Error("no proof");
       expect(
@@ -298,9 +373,10 @@ describe.runIf(process.platform === "linux")("本机受管传送", () => {
       expect(await send("retire")).toEqual(proof("retire"));
       expect(await send("collect")).toMatchObject({ report });
       expect(await send("stop")).toMatchObject({ fresh: false });
-      await expect(send("reserve")).rejects.toThrow();
-      expect(routes.reserve).toHaveBeenCalledTimes(6);
-      expect(ctl.kernel).toHaveLength(18);
+      await expect(commit("reserve")).rejects.toThrow();
+      expect(ledger().status()).toMatchObject({ batches: 1, rounds: 1, stopped: "manual" });
+      expect(routes.reserve).toHaveBeenCalledTimes(4);
+      expect(ctl.kernel).toHaveLength(22);
       expect(new Set(ctl.kernel)).toEqual(new Set([process.getuid?.()]));
     });
   });
@@ -384,7 +460,7 @@ describe.runIf(process.platform === "linux")("本机受管传送", () => {
 
 test("控制端原清单没附阶段确认、换签、代次变化或撤销均不能触发任务", async () => {
   const routes = handlers();
-  for (const action of ["start", "stage"] as const)
+  for (const action of ["open", "reserve", "start", "stage"] as const)
     await expect(dispatchEntry(command(action), routes, () => local, labSignal())).rejects.toThrow();
   const raw = command("check");
   await expect(

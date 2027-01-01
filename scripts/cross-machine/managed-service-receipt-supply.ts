@@ -36,16 +36,20 @@ import { workbenchLimit } from "./managed-service-wire-format.ts";
 
 // 只能由已持有生命周期锁的固定本机组件提供。声明长度仅用于核验，限额、截止和检查由本机决定。
 // 授权给定原件的本机收取与 stage 的选版签收是两个步骤，不能相互替代。
-interface LocalSupply {
+interface SupplySource {
   readonly command: string;
   readonly bytes: number;
   readonly limit: number;
   readonly signal: AbortSignal;
-  readonly receiving?: true;
-  readonly cached?: boolean;
   check(): void;
   open(): Readable;
 }
+
+type LocalSupply = SupplySource &
+  (
+    | { readonly receiving?: never }
+    | { readonly receiving: true; readonly cached: boolean; confirmPublication(): Promise<() => void> }
+  );
 
 function flush(path: string) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -144,12 +148,21 @@ export async function sealWorkbench(input: Uint8Array, local: LocalSupply) {
     return entries.sort();
   }
   const previous = inventory();
-  if (local.receiving) guard(local.cached === present(target));
+  // 受管路径不能因装配缺项而退回本机模式。即使调用方遗漏了复核，也不得先落盘再报错。
+  const receiving = local.receiving;
+  if (receiving) guard(local.cached === present(target) && typeof local.confirmPublication === "function");
   if (present(target)) {
     // 本机重查没有新流。传送入口即使命中缓存，也必须把本次完整输入核对到正常 EOF。
-    if (local.receiving) guard((await materialize(undefined, local.open(), bytes, signal)) === op.workbench);
+    if (receiving) guard((await materialize(undefined, local.open(), bytes, signal)) === op.workbench);
     guard(isDeepStrictEqual(inventory(), previous));
-    return result(false);
+    const cached = result(false);
+    if (receiving) {
+      const permit = await local.confirmPublication();
+      check();
+      permit();
+      return result(false);
+    }
+    return cached;
   }
   guard(previous.length < 3);
   mkdirSync(temporary, { mode: 0o700 });
@@ -187,6 +200,12 @@ export async function sealWorkbench(input: Uint8Array, local: LocalSupply) {
     });
   flush(bundle);
   guard(verifyWriterRelease(policy, raw, readSiteRelease(temporary, policy, candidate)) === candidate);
+  let permit: (() => void) | undefined;
+  if (receiving) {
+    permit = await local.confirmPublication();
+    guard(typeof permit === "function");
+    guard(verifyWriterRelease(policy, raw, readSiteRelease(temporary, policy, candidate)) === candidate);
+  }
   check();
   const ready = privateDirectory(bundle);
   guard(
@@ -197,6 +216,7 @@ export async function sealWorkbench(input: Uint8Array, local: LocalSupply) {
       !present(target) &&
       isDeepStrictEqual(readdirSync(store).sort(), [".incoming", ...previous])
   );
+  permit?.();
   renameSync(bundle, target);
   flush(staging);
   flush(store);

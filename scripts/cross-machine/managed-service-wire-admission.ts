@@ -162,11 +162,11 @@ export function writerAdmission(policy: LabPolicy, local: Local) {
             });
           guard(isDeepStrictEqual(ready(raw), original));
         },
-        complete() {
-          active();
+        complete(approved: () => void) {
+          approved();
           if (reuse) {
             guard(isDeepStrictEqual(ready(raw), original));
-            active();
+            approved();
           }
           preserve(() => {
             if (reuse) store.append(id);

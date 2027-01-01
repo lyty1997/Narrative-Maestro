@@ -28,6 +28,8 @@ import { SoakQueue, initializeSoakQueue } from "../../scripts/cross-machine/lab-
 import { runControllerRound } from "../../scripts/cross-machine/controller-round.ts";
 import { dispatchEntry } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
 import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-service-wire-status.ts";
+import { verifyStopped } from "../../scripts/cross-machine/managed-service-wire-stop.ts";
+import { writerPrecommit } from "../../scripts/cross-machine/managed-service-wire-precommit.ts";
 import {
   decodeWire,
   encodeWire,
@@ -511,6 +513,132 @@ function lab() {
 }
 
 describe("164 受管写作机", () => {
+  it.each(["open", "reserve"] as const)("已取得 %s 答复但在账本写锁内过期，禁止写入", async (action) => {
+    const f = lab();
+    if (action === "reserve") f.service.reserve(f.raw("open"));
+    const before = f.ledger.status();
+    const raw = f.raw(action);
+    const guard = await f.service.beforeWrite(
+      raw,
+      action,
+      (nonce, writer) =>
+        Promise.resolve(writerPrecommit(policy, raw, action, nonce, writer, identity.controller.privateKey)),
+      new AbortController().signal
+    );
+    guard();
+    let locked = false;
+    const now = vi.spyOn(performance, "now");
+    try {
+      expect(() =>
+        f.service.reserve(raw, (state) => {
+          locked = true;
+          now.mockReturnValue(performance.now() + 30001);
+          guard(state);
+        })
+      ).toThrow();
+    } finally {
+      now.mockRestore();
+    }
+    expect(locked).toBe(true);
+    expect(f.ledger.status()).toEqual(before);
+    expect(f.trace).toEqual([]);
+  });
+
+  it("答复仅适用本次随机量和原阶段，停用后不得沿用已取得许可", async () => {
+    const f = lab();
+    const signal = new AbortController().signal;
+    const raw = f.raw("stage");
+    let reply!: ReturnType<typeof writerPrecommit>;
+    const guard = await f.service.beforeWrite(
+      raw,
+      "receive",
+      (nonce, writer) => {
+        expect(() =>
+          writerPrecommit(policy, raw, "publish", nonce, writer, identity.controller.privateKey)
+        ).toThrow();
+        reply = writerPrecommit(policy, raw, "receive", nonce, writer, identity.controller.privateKey);
+        return Promise.resolve(reply);
+      },
+      signal
+    );
+    guard();
+    for (const phase of ["receive", "publish"] as const) {
+      let challenged = false;
+      await expect(
+        f.service.beforeWrite(
+          raw,
+          phase,
+          () => {
+            challenged = true;
+            return Promise.resolve(reply);
+          },
+          signal
+        )
+      ).rejects.toThrow();
+      expect(challenged).toBe(true);
+    }
+    f.service.stopReceipt(f.raw("stop"), digest("stop"));
+    expect(guard).toThrow();
+    expect(f.ledger.status()).toMatchObject({ rounds: 0, batches: 0, stopped: "manual" });
+    expect(f.trace).toEqual(["contain"]);
+  });
+
+  it.each(["unopened", "opened", "charged"])(
+    "停后 %s 必须绑定准备时的历史，旧挑战及已核实扣次不得降级",
+    (ownership) => {
+      const f = lab();
+      const raw = f.raw("stop"),
+        nonce = digest("this request");
+      const before = f.ledger.status();
+      if (ownership !== "unopened") f.service.reserve(f.raw("open"));
+      if (ownership === "charged") f.service.reserve(f.raw("reserve"));
+      const reply = f.service.stopReceipt(raw, nonce);
+      const op = verifyLabOperation(policy, raw);
+      const progress = {
+        before,
+        openPermitted: true,
+        opened: ownership !== "unopened",
+        reservePermitted: ownership !== "unopened",
+        reserved: ownership === "charged"
+      };
+      expect(reply.ownership).toBe(ownership);
+      verifyStopped(policy, op, nonce, reply, progress);
+      expect(() => {
+        verifyStopped(policy, op, digest("old"), reply, progress);
+      }).toThrow();
+      expect(() => {
+        verifyStopped(policy, op, nonce, reply, {
+          ...progress,
+          before: { ...before, checkpoint: digest("different history") }
+        });
+      }).toThrow();
+      if (ownership !== "charged")
+        expect(() => {
+          verifyStopped(policy, op, nonce, reply, { ...progress, reserved: true });
+        }).toThrow();
+      else
+        expect(() => {
+          verifyStopped(policy, op, nonce, reply, { ...progress, reservePermitted: false });
+        }).toThrow();
+      expect(f.service.stopReceipt(raw, nonce)).toEqual(reply);
+      expect(f.trace).toEqual(["contain"]);
+      expect(f.ledger.status()).toEqual(reply.status);
+    }
+  );
+
+  it("驱动中止未确认，账本停止仍然生效但同号重试不得签收", () => {
+    const f = lab();
+    const contain = vi.fn(() => {
+      throw Error("contain unavailable");
+    });
+    f.host.contain = contain;
+    const stop = () => f.service.stopReceipt(f.raw("stop"), digest("stop"));
+    expect(stop).toThrow("contain unavailable");
+    expect(stop).toThrow();
+    expect(contain).toHaveBeenCalledTimes(1);
+    expect(f.ledger.status()).toMatchObject({ stopped: "manual", activeBatch: null, rounds: 0 });
+  });
+
   it.each(["manual", "health", "other-owner", "prior-stop"])(
     "复用批次准备事务 %s，仅本次提交原号的进程负责停机",
     { timeout: 30000 },
@@ -555,6 +683,8 @@ describe("164 受管写作机", () => {
             if (frame.subarray(0, header.length).equals(header)) {
               const msg = decodeWire(frame, wireRequest);
               calls.push(msg.op);
+              if (msg.op === "stop")
+                return encodeWire(f.service.stopReceipt(Buffer.from(JSON.stringify(msg.raw)), msg.nonce));
               if (msg.op !== "check") return forbidden();
               return encodeWire(snapshot(f.raw("check"), msg.nonce));
             }
@@ -570,7 +700,7 @@ describe("164 受管写作机", () => {
         expect(f.ledger.status()).toEqual(before);
         return;
       }
-      await expect(attempt).rejects.toThrow();
+      await expect(attempt).rejects.not.toThrow("停机未核实");
       expect(committed).toBe(true);
       expect(calls.filter((x) => x !== "check")).toEqual(["stop"]);
       expect(f.queue.inspect()).toMatchObject({

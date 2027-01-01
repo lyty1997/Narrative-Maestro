@@ -226,6 +226,24 @@ function directory() {
 }
 const linux = process.platform === "linux";
 describe.runIf(linux)("164 本机封存", () => {
+  it.each(["fresh", "cached"] as const)("受管收件 %s 缺少发布复核或未取得许可均不得签收", async (mode) => {
+    const { source, target } = directory();
+    const cached = mode === "cached";
+    if (cached) await sealWorkbench(stage, source);
+    // 模拟未跟新协议一起升级的调用方。故意遗漏钩子，或者仅返回空值。
+    const confirmPublication = vi.fn<() => Promise<() => void>>();
+    const received = { ...source, receiving: true as const, cached, confirmPublication };
+    const missing = { ...received };
+    Reflect.deleteProperty(missing, "confirmPublication");
+    source.open.mockClear();
+    await expect(sealWorkbench(stage, missing)).rejects.toThrow();
+    expect(source.open).not.toHaveBeenCalled();
+    await expect(sealWorkbench(stage, received)).rejects.toThrow();
+    expect(confirmPublication).toHaveBeenCalledTimes(1);
+    expect(existsSync(target)).toBe(cached);
+    if (cached) expect(readFileSync(join(target, "workbench"))).toEqual(payload);
+  });
+
   it("同一制品只读回原件，未选版、未预扣、未向对端签发", async () => {
     const { base, source, target } = directory();
     expect(await sealWorkbench(stage, source)).toEqual({ candidate, fresh: true });

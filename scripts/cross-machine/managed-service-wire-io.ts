@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：限制每帧字节、读写时间和方向。转送原件前留住最后一字节，防止异常断开被当成完整输入。
+ * 文件摘要：约束每帧方向、阶段和长度。区分原件文件结束与仍需双向复核的传送连接。
  */
 
 import { uptime } from "node:os";
@@ -10,7 +10,52 @@ import { setImmediate } from "node:timers/promises";
 import { guard } from "./lab.ts";
 import { entryInput } from "./managed-service-entry-envelope.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
-import { controlLimit, decodeWire, header, wireRequest } from "./managed-service-wire-format.ts";
+import {
+  controlLimit,
+  decodeWire,
+  header,
+  isWireQuestion,
+  wireInteractive,
+  wireReply,
+  wireRequest,
+  workbenchLimit,
+  type WireRequest,
+  type WritePhase
+} from "./managed-service-wire-format.ts";
+
+// 每条连接独立计步，三处传送都只接受本阶段的下一帧。签名和账本状态仍由两端核实。
+export function wireSequence(op: WireRequest["op"]) {
+  let expected: WritePhase | "ready" | "question" | "final" =
+    op === "supply"
+      ? "receive"
+      : op === "open" || op === "reserve"
+        ? op
+        : wireInteractive(op)
+          ? "question"
+          : "final";
+  let receiptNonce: string | undefined;
+  return (line: Buffer): "answer" | "body" | "final" => {
+    const frame = wireReply(op, line);
+    if (isWireQuestion(frame)) {
+      if ("phase" in frame) {
+        guard(frame.phase === expected && frame.nonce !== receiptNonce);
+        if (frame.phase === "receive") receiptNonce = frame.nonce;
+        expected = frame.phase === "receive" ? "ready" : "final";
+      } else {
+        guard(op === "stage" || op === "start");
+        expected = "final";
+      }
+      return "answer";
+    }
+    if ("ready" in frame) {
+      guard(expected === "ready");
+      expected = "publish";
+      return "body";
+    }
+    guard(expected === "final");
+    return "final";
+  };
+}
 
 // 读首帧也占用接收预算。单调时钟约束事件循环停顿，uptime 另计休眠。
 export function wireBudget(parent: AbortSignal) {
@@ -32,6 +77,7 @@ export function wireBudget(parent: AbortSignal) {
 export function wireReader(input: Readable) {
   const source = input.iterator({ destroyOnReturn: false });
   let tail: Buffer | undefined;
+  let early: Promise<Buffer> | undefined;
   async function chunk(signal: AbortSignal) {
     signal.throwIfAborted();
     if (tail) {
@@ -53,7 +99,9 @@ export function wireReader(input: Readable) {
     guard((await chunk(signal)) === null);
   }
   function clear() {
-    guard(!tail && !input.readableLength && !input.readableEnded && !input.destroyed && !input.errored);
+    guard(
+      !early && !tail && !input.readableLength && !input.readableEnded && !input.destroyed && !input.errored
+    );
   }
   async function confirmOpen(signal: AbortSignal) {
     // end(最后一个答复) 会先交出完整字节，再在下一轮发出 end。
@@ -64,9 +112,11 @@ export function wireReader(input: Readable) {
     clear();
   }
   // 交互阶段可能长时间不读下一帧。暂停的迭代器不会主动耗尽读端，半关闭也不会关闭写端。
-  // 不取走任何协议字节，只促使已到达的 EOF 发出 end。送出末帧后才允许对端结束输入。
-  function watch(parent: AbortSignal) {
+  // 只有明确进入交互应答阶段，才能由原迭代器提前接收一行。普通清单和原件继续由原读者处理。
+  function watch(parent: AbortSignal, quiet = false) {
     clear();
+    let silent = quiet;
+    let reply: AbortSignal | undefined;
     const lost = new AbortController();
     const signal = AbortSignal.any([parent, lost.signal]);
     const cancel = () => {
@@ -74,6 +124,12 @@ export function wireReader(input: Readable) {
     };
     const observe = () => {
       if (!input.readableLength) input.read(0);
+      if (silent && input.readableLength) cancel();
+      // 残帧尚在缓冲区时 Node 不会上报 end。沿用原有读帧上限，不并行读取第二帧。
+      if (reply && input.readableLength && !early) {
+        early = readLine(reply);
+        void early.catch(cancel);
+      }
     };
     function detach() {
       input.off("readable", observe);
@@ -82,9 +138,34 @@ export function wireReader(input: Readable) {
     input.on("readable", observe);
     for (const event of ["end", "error", "close"]) input.once(event, cancel);
     observe();
-    return { signal, detach };
+    function allowReply(active: AbortSignal) {
+      silent = false;
+      reply = active;
+    }
+    return { signal, allowReply, detach };
+  }
+  // 写端可能因背压迟迟不回调。在等待对端下一帧之前，先确保写入也能被读端断开打断。
+  async function beforeReply(
+    parent: AbortSignal,
+    write: (active: AbortSignal) => Promise<void>,
+    reply?: AbortSignal
+  ) {
+    const peer = watch(parent);
+    try {
+      if (reply) peer.allowReply(reply);
+      await write(peer.signal);
+    } finally {
+      peer.detach();
+    }
   }
   async function line(signal: AbortSignal, first = false) {
+    if (!early) return readLine(signal, first);
+    guard(!first);
+    const pending = early;
+    early = undefined;
+    return whileActive(signal, pending);
+  }
+  async function readLine(signal: AbortSignal, first = false) {
     const buffer = Buffer.allocUnsafe(controlLimit);
     let count = 0,
       legacy = false;
@@ -114,23 +195,54 @@ export function wireReader(input: Readable) {
       return { bytes, request: null };
     }
     const request = decodeWire(bytes, wireRequest);
-    if (request.op === "stage" || request.op === "start") await confirmOpen(signal);
-    if (request.op === "finish" || request.op === "check") await end(signal);
+    if (wireInteractive(request.op)) await confirmOpen(signal);
+    else await end(signal);
     return { bytes, request };
   }
-  async function* body(bytes: number, signal: AbortSignal) {
+  async function* body(bytes: number, signal: AbortSignal, waitForEof = true) {
+    guard(Number.isSafeInteger(bytes) && bytes > 0 && bytes <= workbenchLimit);
     let left = bytes;
     while (left > 0) {
       const data = await chunk(signal);
       guard(data && data.length <= left);
       left -= data.length;
-      if (!left) await end(signal);
+      if (!left) {
+        // 文件须正常读尽才能发出尾块。线上读够后还要回答发布挑战，半关闭必须拒绝。
+        if (waitForEof) await end(signal);
+        else await confirmOpen(signal);
+      }
       yield data;
     }
   }
-  return { first, line, clear, confirmOpen, end, body, watch };
+  return { first, line, clear, confirmOpen, end, body, watch, beforeReply };
 }
 export type WireReader = ReturnType<typeof wireReader>;
+
+// 读取原件阻塞期间，接收方关闭连接或抢发发布挑战都应取消本次传送。
+// 尾块交给写端后，合法的下一帧可能比写回调先到，只解除静默检查，保留断开监听。
+export async function transmitBody(
+  source: WireReader,
+  peer: WireReader,
+  output: Writable,
+  bytes: number,
+  signal: AbortSignal,
+  file: boolean,
+  check: () => void
+) {
+  const quiet = peer.watch(signal, true);
+  let left = bytes;
+  try {
+    for await (const data of source.body(bytes, quiet.signal, file)) {
+      check();
+      peer.clear();
+      left -= data.length;
+      if (!left) quiet.allowReply(signal);
+      await writeWire(output, data, quiet.signal);
+    }
+  } finally {
+    quiet.detach();
+  }
+}
 
 export async function writeWire(to: Writable, data: Buffer, signal: AbortSignal) {
   signal.throwIfAborted();

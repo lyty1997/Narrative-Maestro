@@ -13,8 +13,14 @@ import { guard } from "./lab.ts";
 import { entryInput, entryOutput } from "./managed-service-entry-envelope.ts";
 import { entrySocket } from "./managed-service-entry-policy.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
-import { wireBudget, wireReader, writeWire, type WireReader } from "./managed-service-wire-io.ts";
-import { controlLimit, wireReply, type WireRequest } from "./managed-service-wire-format.ts";
+import {
+  wireBudget,
+  wireReader,
+  wireSequence,
+  writeWire,
+  type WireReader
+} from "./managed-service-wire-io.ts";
+import { controlLimit, wireInteractive, type WireRequest } from "./managed-service-wire-format.ts";
 
 const limit = controlLimit;
 
@@ -101,13 +107,16 @@ export function receiveEntry(
     }
     guard(framed);
     const window = request.op === "supply" ? supply : normal;
-    const peer = request.op === "stage" || request.op === "start" ? reader.watch(window.signal) : undefined;
+    const next = wireSequence(request.op);
+    const peer = wireInteractive(request.op) ? reader.watch(window.signal) : undefined;
+    let receiving = false;
     const delivery = peer
       ? {
           signal: peer.signal,
           check() {
             peer.signal.throwIfAborted();
-            reader.clear();
+            // ready 到发布挑战之间，合法原件可以积压在读缓冲区。长度和尾随字节由 body 核实。
+            if (!receiving) reader.clear();
             window.check();
           }
         }
@@ -115,13 +124,19 @@ export function receiveEntry(
     const result = await framed(
       request,
       reader,
-      (frame) => writeWire(socket, frame, delivery.signal),
+      async (frame) => {
+        const turn = next(frame);
+        guard(peer && turn !== "final");
+        await reader.confirmOpen(delivery.signal);
+        window.check();
+        receiving = turn === "body";
+        await writeWire(socket, frame, delivery.signal);
+      },
       delivery
     ).finally(() => peer?.detach());
     delivery.check();
-    const reply = wireReply(request.op, result);
-    guard(!("nonce" in reply));
-    if (request.op === "stage" || request.op === "start") {
+    guard(next(result) === "final");
+    if (peer) {
       reader.clear();
       await writeWire(socket, result, window.signal);
       await reader.end(window.signal);

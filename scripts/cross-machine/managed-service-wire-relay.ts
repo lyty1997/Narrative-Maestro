@@ -6,8 +6,8 @@
 
 import type { Readable, Writable } from "node:stream";
 import { connectEntry, endEntry, submitEntry } from "./managed-service-entry-channel.ts";
-import { controllerAnswer, decodeWire, wireReply } from "./managed-service-wire-format.ts";
-import { wireBudget, wireReader, writeWire } from "./managed-service-wire-io.ts";
+import { controllerAnswer, decodeWire, wireInteractive } from "./managed-service-wire-format.ts";
+import { transmitBody, wireBudget, wireReader, wireSequence, writeWire } from "./managed-service-wire-io.ts";
 
 export async function relayEntry(input: Readable, output: Writable, link: AbortSignal, recheck: () => void) {
   const windows = wireBudget(link);
@@ -23,26 +23,28 @@ export async function relayEntry(input: Readable, output: Writable, link: AbortS
     return;
   }
   const window = request.op === "supply" ? windows.supply : windows.normal;
-  const conversation = request.op === "stage" || request.op === "start";
+  const conversation = wireInteractive(request.op);
+  const next = wireSequence(request.op);
   const peer = conversation ? remote.watch(window.signal) : undefined;
   await connectEntry(peer?.signal ?? window.signal, async (socket, signal) => {
     const local = wireReader(socket);
     window.check();
-    await writeWire(socket, bytes, signal);
-    if (request.op === "supply") {
-      for await (const chunk of remote.body(request.bytes, signal)) {
-        window.check();
-        await writeWire(socket, chunk, signal);
-      }
-    }
-    if (!conversation) {
-      recheck();
-      window.check();
-      await endEntry(socket, undefined, signal);
-    }
+    await local.beforeReply(
+      signal,
+      async (active) => {
+        await writeWire(socket, bytes, active);
+        if (!conversation) {
+          recheck();
+          window.check();
+          await endEntry(socket, undefined, active);
+        }
+      },
+      conversation ? signal : undefined
+    );
     for (;;) {
       const line = await local.line(signal);
-      const frame = wireReply(request.op, line);
+      const turn = next(line);
+      const challenge = turn === "answer" ? wireBudget(signal).normal : undefined;
       recheck();
       window.check();
       if (!conversation) {
@@ -51,24 +53,43 @@ export async function relayEntry(input: Readable, output: Writable, link: AbortS
         await writeWire(output, line, signal);
         return;
       }
-      remote.clear();
-      local.clear();
-      if (!("nonce" in frame)) peer?.detach();
-      await writeWire(output, line, signal);
-      if (!("nonce" in frame)) {
+      await remote.confirmOpen(challenge?.signal ?? signal);
+      await local.confirmOpen(challenge?.signal ?? signal);
+      window.check();
+      if (turn === "final") {
+        peer?.detach();
+        await writeWire(output, line, signal);
         await remote.end(signal);
         await endEntry(socket, undefined, signal);
         await local.end(signal);
         window.check();
         return;
       }
-      const answer = await remote.line(signal);
-      decodeWire(answer, controllerAnswer);
-      await remote.confirmOpen(signal);
-      local.clear();
-      recheck();
-      window.check();
-      await writeWire(socket, answer, signal);
+      if (turn === "body") {
+        if (request.op !== "supply") throw Error("收件阶段不符");
+        await local.beforeReply(signal, (active) => writeWire(output, line, active));
+        await transmitBody(remote, local, socket, request.bytes, signal, false, window.check);
+        continue;
+      }
+      // 服务在等答复时必须保持连接，收件的五分钟总预算不能放宽单次核对时限。
+      if (!challenge) throw Error("缺少本次问答");
+      challenge.check();
+      const silent = local.watch(challenge.signal, true);
+      try {
+        await writeWire(output, line, silent.signal);
+        const answer = await remote.line(silent.signal);
+        decodeWire(answer, controllerAnswer);
+        await remote.confirmOpen(silent.signal);
+        local.clear();
+        recheck();
+        window.check();
+        challenge.check();
+        silent.allowReply(signal);
+        await writeWire(socket, answer, silent.signal);
+        challenge.check();
+      } finally {
+        silent.detach();
+      }
     }
   }).finally(() => peer?.detach());
 }

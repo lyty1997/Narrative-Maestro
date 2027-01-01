@@ -24,6 +24,8 @@ import { whileActive } from "./managed-service-pipe-io.ts";
 import { encodeWire, wireReply, wireRequest, type WireRequest } from "./managed-service-wire-format.ts";
 import { wireBudget } from "./managed-service-wire-io.ts";
 import { verifyLedgerSnapshot } from "./managed-service-wire-status.ts";
+import type { WritePermit } from "./managed-service-wire-precommit.ts";
+import { verifyStopped, type StopProgress } from "./managed-service-wire-stop.ts";
 
 export interface WriterLink {
   // 每次使用独立通道。供稿时只续写本轮已固定的原件，其他命令不能带附件。
@@ -87,6 +89,32 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
     check();
     budget.check();
     return { op, result };
+  }
+  async function write(
+    request: Extract<WireRequest, { op: "supply" | "open" | "reserve" }>,
+    permit: WritePermit
+  ) {
+    const expected = request.op === "supply" ? ["receive", "publish"] : [request.op];
+    const seen = new Set<string>();
+    const state = { invalid: false };
+    const result = await send(request, (line) => {
+      try {
+        const question = wireReply(request.op, line);
+        guard(
+          !state.invalid &&
+            "phase" in question &&
+            question.phase === expected[seen.size] &&
+            !seen.has(question.nonce)
+        );
+        seen.add(question.nonce);
+        return encodeWire(permit(question.phase, question.nonce, question.writer));
+      } catch (error) {
+        state.invalid = true;
+        throw error;
+      }
+    });
+    guard(!state.invalid && seen.size === expected.length);
+    return result;
   }
   async function status(input: Uint8Array) {
     const budget = wireBudget(parent).normal;
@@ -176,10 +204,10 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
       }
     },
     status,
-    async supply(raw: Uint8Array) {
+    async supply(raw: Uint8Array, permit: WritePermit) {
       const op = verifyLabOperation(check(), raw);
       guard(op.action === "stage");
-      const result = await send({ op: "supply", raw: body(raw), bytes: link.bytes });
+      const result = await write({ op: "supply", raw: body(raw), bytes: link.bytes }, permit);
       guard("candidate" in result && result.candidate === candidateId(op.claim));
     },
     async preflight(raw: Uint8Array) {
@@ -187,9 +215,18 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
       guard(op.action === "check" && "warnings" in result);
       return result;
     },
-    async reserve(raw: Uint8Array) {
-      const { op, result } = await legacy(raw, ["open", "reserve", "query"]);
-      guard("proof" in result);
+    async reserve(raw: Uint8Array, permit?: WritePermit) {
+      const op = verifyLabOperation(check(), raw);
+      const { action } = op;
+      guard(action === "query" || action === "open" || action === "reserve");
+      const result =
+        action === "query"
+          ? (await legacy(raw, ["query"])).result
+          : await write({ op: action, raw: body(raw) }, (phase, nonce, writer) => {
+              guard(permit);
+              return permit(phase, nonce, writer);
+            });
+      guard("proof" in result && "fresh" in result);
       const proof = verifyLabReceipt(check(), "writer", result.proof, op);
       if (op.action === "query") guard(!result.fresh);
       else
@@ -198,20 +235,13 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
         );
       return { signed: result.proof, proof };
     },
-    async stop(raw: Uint8Array, read: Uint8Array) {
+    async stop(raw: Uint8Array, progress: StopProgress) {
       const budget = wireBudget(parent).normal;
-      const { op, result } = await legacy(raw, ["stop"]);
-      guard("proof" in result && !result.fresh);
-      const receipt = verifyLabReceipt(check(), "writer", result.proof, op);
-      guard(receipt.result === "stopped");
-      // 同号的旧签名只证明曾经停止。用新挑战核对当前账本，服务已退场时保留待核状态。
-      const request = Buffer.from(read);
-      guard(verifyLabOperation(check(), request).requestHash === op.requestHash);
-      budget.check();
-      const current = await status(request);
-      guard(
-        current.stopped && current.pendingRun === op.claim.run && current.checkpoint === receipt.evidence
-      );
+      const op = verifyLabOperation(check(), raw);
+      guard(op.action === "stop");
+      const nonce = randomBytes(32).toString("hex");
+      const result = await send({ op: "stop", raw: body(raw), nonce });
+      verifyStopped(check(), op, nonce, result, progress);
       budget.check();
     },
     async retire(raw: Uint8Array) {

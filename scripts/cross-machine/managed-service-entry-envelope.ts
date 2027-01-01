@@ -55,8 +55,7 @@ export function entryOutput(raw: Uint8Array) {
   return parsed;
 }
 
-// 这里只提供单清单已有动作。stage/start 需控制端当次核对，finish 需双端回收证据。
-// 这三类均不能由清单代为完成。check 只读预检也不能充当核对或领取回执。
+// 单清单没有本次挑战，不能开批、预扣、选版或启动。保留紧急停止，但不代签本次停机证明。
 export async function dispatchEntry(
   input: Uint8Array,
   routes: EntryRoutes,
@@ -74,8 +73,6 @@ export async function dispatchEntry(
     case "check":
       result = capacity.parse(routes.preflight(raw));
       break;
-    case "open":
-    case "reserve":
     case "query":
     case "stop":
       result = reserved.parse(routes.reserve(raw));
@@ -86,6 +83,8 @@ export async function dispatchEntry(
     case "collect":
       result = collected.parse(await routes.collect(raw));
       break;
+    case "open":
+    case "reserve":
     case "stage":
     case "start":
       throw Error("ENTRY_INCOMPLETE");
@@ -101,7 +100,7 @@ export async function dispatchEntry(
     guard(r.result === "done" && r.evidence === cleanupHash("writer", parsed.report));
   } else if ("proof" in parsed) {
     const r = verifyLabReceipt(policy, "writer", parsed.proof, op);
-    guard(!parsed.fresh || (r.result === "accepted" && (op.action === "open" || op.action === "reserve")));
+    guard(!parsed.fresh);
     guard((op.action === "stop") === (r.result === "stopped"));
   } else if ("signature" in parsed) {
     const r = verifyLabReceipt(policy, "writer", parsed, op);

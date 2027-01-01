@@ -22,7 +22,16 @@ import {
   verifyLedgerSnapshot
 } from "../../scripts/cross-machine/managed-service-wire-status.ts";
 import { wireBudget, wireReader } from "../../scripts/cross-machine/managed-service-wire-io.ts";
-import { encodeWire, wireReply } from "../../scripts/cross-machine/managed-service-wire-format.ts";
+import {
+  encodeWire,
+  isWireQuestion,
+  wireReply
+} from "../../scripts/cross-machine/managed-service-wire-format.ts";
+import {
+  writerPrecommit,
+  type WritePermit
+} from "../../scripts/cross-machine/managed-service-wire-precommit.ts";
+import { verifyStopped, type StopProgress } from "../../scripts/cross-machine/managed-service-wire-stop.ts";
 import { relayEntry } from "../../scripts/cross-machine/managed-service-wire-relay.ts";
 import { guard } from "../../scripts/cross-machine/lab.ts";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
@@ -227,6 +236,62 @@ vi.mock("../../apps/api/src/cli/peer.ts", () => ({
 }));
 const raw = (action: LabAction) => JSON.parse(command(action).toString()) as unknown;
 const supply = encodeWire({ op: "supply", raw: raw("stage"), bytes: payload.length });
+
+function permit(input: Uint8Array, owner?: { queue: SoakQueue; expected: LedgerStatus }): WritePermit {
+  const key = roles.controller.privateKey;
+  return (phase, nonce, writer) =>
+    owner
+      ? owner.queue.confirmWrite(input, phase, nonce, writer, key, owner.expected)
+      : writerPrecommit(local, input, phase, nonce, writer, key);
+}
+
+function intent(action: "open" | "reserve" | "stop", input = command(action)) {
+  const raw: unknown = JSON.parse(input.toString());
+  return encodeWire({
+    op: action,
+    raw,
+    ...(action === "stop" ? { nonce: randomBytes(32).toString("hex") } : {})
+  });
+}
+
+// 直接驱动受管入口做文件故障注入。只在收到 ready 后写原件，开批、预扣同样逐次应答。
+async function writeAtSite(
+  routes: ReturnType<typeof wireDispatch>,
+  frame: Buffer,
+  active: AbortSignal,
+  data?: Buffer | PassThrough
+) {
+  const source = data instanceof PassThrough ? data : new PassThrough();
+  const reader = wireReader(source);
+  source.write(frame);
+  try {
+    const { request } = await reader.first(active);
+    guard(request);
+    const answer = permit(pack(request.raw));
+    const send = (line: Buffer) => {
+      const message = wireReply(request.op, line);
+      if ("ready" in message) {
+        guard(request.op === "supply" && data);
+        if (Buffer.isBuffer(data)) {
+          if (data.length < request.bytes) source.end(data);
+          else source.write(data);
+        }
+      } else {
+        guard(isWireQuestion(message) && "phase" in message);
+        source.write(encodeWire(answer(message.phase, message.nonce, message.writer)));
+      }
+      return Promise.resolve();
+    };
+    const budget = wireBudget(active);
+    return wireReply(
+      request.op,
+      await routes.framed(request, reader, send, request.op === "supply" ? budget.supply : budget.normal)
+    );
+  } finally {
+    source.destroy();
+  }
+}
+
 function noUse(): never {
   throw Error("不得提前运行收尾");
 }
@@ -319,16 +384,11 @@ function rig() {
   gate.recover();
   const routes = wireDispatch(writer, () => policy, gate);
   const target = join(store, candidate);
-  const admission = async (input: Readable, active = link.signal) => {
-    const reader = wireReader(input);
-    const { request } = await reader.first(active);
-    if (!request) throw Error("missing");
-    return wireReply(request.op, await routes.framed(request, reader, noUse, wireBudget(active).supply));
-  };
-  const upload = (data = payload) => admission(Readable.from([supply, data]));
-  const reserve = () => {
-    expect(writer.reserve(command("open")).fresh).toBe(true);
-    expect(writer.reserve(command("reserve")).fresh).toBe(true);
+  const admission = (input: PassThrough) => writeAtSite(routes, supply, link.signal, input);
+  const upload = (data: Buffer = payload, frame = supply) => writeAtSite(routes, frame, link.signal, data);
+  const reserve = async () => {
+    for (const action of ["open", "reserve"] as const)
+      expect(await writeAtSite(routes, intent(action), link.signal)).toHaveProperty("fresh", true);
   };
   // 此处只模拟写作机完成退役后的本地原件。控制队列不持有本机对象，
   // 双端收据、查回、结算与新状态须通过与冷启动相同的实际帧往返。
@@ -448,13 +508,30 @@ async function channel(site: Rig) {
     await once(server, "close");
     await Promise.all(tasks);
   });
-  async function exchange(input: Buffer, body?: Buffer) {
+  async function exchange(input: Buffer) {
     const output = new PassThrough();
-    const data = body ? [input.subarray(0, 3), input.subarray(3), body] : [input];
-    await relayEntry(Readable.from(data), output, site.link.signal, () => {
-      site.link.signal.throwIfAborted();
-    });
+    await relayEntry(
+      Readable.from([input.subarray(0, 3), input.subarray(3)]),
+      output,
+      site.link.signal,
+      () => {
+        site.link.signal.throwIfAborted();
+      }
+    );
     return output.read() as Buffer;
+  }
+  async function write(op: "supply" | "open" | "reserve", owner?: Parameters<typeof permit>[1]) {
+    const answer = permit(op === "supply" ? stage : command(op), owner);
+    const output = await controllerLink(site).exchange(
+      op === "supply" ? supply : intent(op),
+      site.link.signal,
+      (line) => {
+        const q = wireReply(op, line);
+        guard(isWireQuestion(q) && "phase" in q);
+        return encodeWire(answer(q.phase, q.nonce, q.writer));
+      }
+    );
+    return wireReply(op, output);
   }
   async function dispatch(
     op: "stage" | "start",
@@ -541,26 +618,26 @@ async function channel(site: Rig) {
     }
   }
   const opened = vi.fn();
-  return { errors, exchange, dispatch, opened };
+  return { errors, exchange, write, dispatch, opened };
 }
 
 const linux = process.platform === "linux";
 describe.runIf(linux)("写作机收件和当轮复核", () => {
   it("冷启动按阶段收存、预检、开批、预扣、双方核对与启动，查回不能代替完整回收", async () => {
     const site = rig();
-    const { exchange, dispatch } = await channel(site);
+    const { exchange, write, dispatch } = await channel(site);
     const before = site.ledger.status();
     await expect(exchange(command("check"))).rejects.toThrow();
     expect(readdirSync(site.store)).toEqual([]);
-    expect(wireReply("supply", await exchange(supply, payload))).toEqual({ candidate, fresh: true });
-    expect(wireReply("supply", await exchange(supply, payload))).toEqual({ candidate, fresh: false });
+    expect(await write("supply")).toEqual({ candidate, fresh: true });
+    expect(await write("supply")).toEqual({ candidate, fresh: false });
     expect(site.ledger.status()).toEqual(before);
     expect(site.journal.inventory().count).toBe(0);
     expect(site.prepare).not.toHaveBeenCalled();
     expect(site.launch).not.toHaveBeenCalled();
     await exchange(command("check"));
-    await exchange(command("open"));
-    await exchange(command("reserve"));
+    await write("open");
+    await write("reserve");
     const dst = wireReply(
       "check",
       await exchange(encodeWire({ op: "check", raw: raw("stage"), nonce: hash(35) }))
@@ -586,7 +663,7 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
   it.each(["eof-prepare", "eof-launch"] as const)("合法应答同批结束 %s 不得继续交付", async (fault) => {
     const site = rig();
     await site.upload();
-    site.reserve();
+    await site.reserve();
     const { dispatch } = await channel(site);
     await dispatch("stage");
     await expect(dispatch("start", fault)).rejects.toThrow();
@@ -603,7 +680,7 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
     async (fault) => {
       const site = rig();
       await site.upload();
-      site.reserve();
+      await site.reserve();
       const { dispatch, opened } = await channel(site);
       await dispatch("stage");
       const launched = dispatch("start", undefined, confirm, (remote, local) => {
@@ -627,7 +704,7 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
     async (fault) => {
       const site = rig();
       await site.upload();
-      site.reserve();
+      await site.reserve();
       const { dispatch } = await channel(site);
       await expect(dispatch("stage", fault)).rejects.toThrow();
       expect(site.journal.inventory().count).toBe(0);
@@ -643,19 +720,17 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
       const input = new PassThrough();
       const task = site.admission(input);
       const denied = expect(task).rejects.toThrow();
-      input.write(supply);
       await vi.waitFor(() => {
         expect(existsSync(join(site.store, ".incoming"))).toBe(true);
       });
       if (fault === "aborted") input.destroy(Error("lost"));
       else if (fault === "timeout") site.link.abort();
+      else if (fault === "short") input.end(payload.subarray(1));
       else
-        input.end(
-          fault === "short"
-            ? payload.subarray(1)
-            : fault === "digest"
-              ? Buffer.alloc(payload.length)
-              : Buffer.concat([payload, fault === "extra" ? supply : Buffer.of(0)])
+        input.write(
+          fault === "digest"
+            ? Buffer.alloc(payload.length)
+            : Buffer.concat([payload, fault === "extra" ? supply : Buffer.of(0)])
         );
       await denied;
       input.destroy();
@@ -688,14 +763,13 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
     const site = rig();
     const source = new PassThrough();
     const unsealed = site.admission(source);
-    source.write(supply);
     await vi.waitFor(() => {
       expect(existsSync(join(site.store, ".incoming"))).toBe(true);
     });
     await expect(site.upload()).rejects.toThrow();
-    await expect(site.routes.legacy(command("open"), site.link.signal)).rejects.toThrow();
+    await expect(writeAtSite(site.routes, intent("open"), site.link.signal)).rejects.toThrow();
     site.ledger.stop();
-    source.end(payload);
+    source.write(payload);
     await expect(unsealed).rejects.toThrow();
     expect(site.ledger.status()).toMatchObject({ rounds: 0, batches: 0 });
     expect(existsSync(site.target)).toBe(false);
@@ -713,24 +787,22 @@ describe.runIf(linux)("收件记录先于预扣", () => {
     expect(verifyLabOperation(local, wrong).claim.batch).not.toBe(requestFields.batch);
     const stream = new PassThrough();
     const result = site.admission(stream);
-    stream.write(supply);
     try {
-      if (phase === "receiving") {
-        await vi.waitFor(() => {
-          expect(existsSync(join(site.store, ".incoming"))).toBe(true);
-        });
-      } else {
-        stream.end(payload);
+      await vi.waitFor(() => {
+        expect(existsSync(join(site.store, ".incoming"))).toBe(true);
+      });
+      if (phase !== "receiving") {
+        stream.write(payload);
         await result;
       }
       const routes = phase === "restart" ? site.restart() : site.routes;
       await expect(routes.legacy(wrong, site.link.signal)).rejects.toThrow();
       expect(site.ledger.status()).toMatchObject({ stopped: null, batches: 0, rounds: 0 });
       if (phase === "receiving") {
-        stream.end(payload);
+        stream.write(payload);
         await result;
       }
-      await routes.legacy(command("open"), site.link.signal);
+      await writeAtSite(routes, intent("open"), site.link.signal);
       await routes.legacy(command("stop"), site.link.signal);
       expect(site.ledger.status()).toMatchObject({ stopped: "manual", batches: 1, rounds: 0 });
     } finally {
@@ -752,9 +824,10 @@ describe.runIf(linux)("收件记录先于预扣", () => {
       candidate
     });
     const reboot = site.restart();
-    await reboot.legacy(command("open"), site.link.signal);
-    await reboot.legacy(command("reserve"), site.link.signal);
-    await reboot.legacy(command("reserve"), site.link.signal);
+    await writeAtSite(reboot, intent("open"), site.link.signal);
+    await writeAtSite(reboot, intent("reserve"), site.link.signal);
+    await expect(writeAtSite(reboot, intent("reserve"), site.link.signal)).rejects.toThrow();
+    expect(site.writer.reserve(command("query")).fresh).toBe(false);
     expect(site.ledger.status()).toMatchObject({ batches: 1, rounds: 1, pendingRun: slot.slot });
     expect(readFileSync(file)).toEqual(before);
     expect(site.journal.inventory().count).toBe(0);
@@ -839,28 +912,12 @@ describe.runIf(linux)("收件记录先于预扣", () => {
       const changed = command("stage", proposal, run, second);
       const op = verifyLabOperation(local, changed);
       expect(op.requestHash).not.toBe(staged.requestHash);
-      const input = wireReader(Readable.from([payload]));
-      await expect(
-        reboot.framed(
-          {
-            op: "supply",
-            bytes: payload.length,
-            raw: {
-              native,
-              cross: second,
-              controller: proposal,
-              command: signLabRecord(
-                "command",
-                { ...binding, run, action: "stage", request: op.requestHash },
-                roles.controller.privateKey
-              )
-            }
-          },
-          input,
-          noUse,
-          wireBudget(site.link.signal).supply
-        )
-      ).rejects.toThrow();
+      const frame = encodeWire({
+        op: "supply",
+        bytes: payload.length,
+        raw: JSON.parse(changed.toString()) as unknown
+      });
+      await expect(writeAtSite(reboot, frame, site.link.signal, payload)).rejects.toThrow();
       expect(site.hold).toHaveBeenCalledOnce();
       expect(site.ledger.status()).toMatchObject({ stopped: "manual", batches: 0, rounds: 0 });
       expect(readdirSync(site.store)).toEqual([candidate]);
@@ -870,10 +927,10 @@ describe.runIf(linux)("收件记录先于预扣", () => {
   it.each(["open", "reserve"] as const)("%s 不得在收件记录缺失时反向补造", async (action) => {
     const site = rig();
     await site.upload();
-    if (action === "reserve") await site.routes.legacy(command("open"), site.link.signal);
+    if (action === "reserve") await writeAtSite(site.routes, intent("open"), site.link.signal);
     const fs = await import("node:fs");
     fs.unlinkSync(join(site.root, "01.json"));
-    await expect(site.routes.legacy(command(action), site.link.signal)).rejects.toThrow();
+    await expect(writeAtSite(site.routes, intent(action), site.link.signal)).rejects.toThrow();
     expect(site.hold).toHaveBeenCalledOnce();
     expect(readdirSync(site.root)).toEqual([]);
     expect(site.ledger.status()).toMatchObject({ batches: Number(action === "reserve"), rounds: 0 });
@@ -953,10 +1010,10 @@ describe.runIf(linux)("换轮复用与封存容量", () => {
     priorRound(site, stage);
     const next = nextAttempt(21);
     expect(candidateId(next.op.claim)).toBe(candidate);
-    await expect(site.admission(Readable.from([next.frame, payload.subarray(1)]))).rejects.toThrow();
+    await expect(site.upload(payload.subarray(1), next.frame)).rejects.toThrow();
     expect(readdirSync(site.root)).toEqual(["01.json"]);
     expect(site.ledger.status()).toMatchObject({ rounds: 1, batches: 1 });
-    expect(await site.admission(Readable.from([next.frame, payload]))).toEqual({ candidate, fresh: false });
+    expect(await site.upload(payload, next.frame)).toEqual({ candidate, fresh: false });
     expect(readdirSync(site.root)).toEqual(["01.json", "02.json"]);
     expect(readFileSync(join(site.target, "workbench")).equals(payload)).toBe(true);
   });
@@ -974,7 +1031,7 @@ describe.runIf(linux)("换轮复用与封存容量", () => {
           offset < 2 ? "windows" : "linux"
         );
         const expected = candidateId(next.op.claim);
-        const give = () => site.admission(Readable.from([next.frame, payload]));
+        const give = () => site.upload(payload, next.frame);
         expect(await give()).toEqual({ candidate: expected, fresh: offset === 0 });
         if (offset === 0) expect(await give()).toEqual({ candidate: expected, fresh: false });
         priorRound(site, next.raw);
@@ -983,7 +1040,7 @@ describe.runIf(linux)("换轮复用与封存容量", () => {
     const before = readdirSync(site.store);
     expect(before).toHaveLength(3);
     const extra = nextAttempt(45, 44, 67);
-    await expect(site.admission(Readable.from([extra.frame, payload]))).rejects.toThrow();
+    await expect(site.upload(payload, extra.frame)).rejects.toThrow();
     expect(readdirSync(site.store)).toEqual(before);
     expect(readdirSync(site.root)).toHaveLength(9);
     expect(site.ledger.status()).toMatchObject({ rounds: 9, batches: 3 });
@@ -995,13 +1052,13 @@ describe.runIf(linux)("已收原件复核", () => {
     async (action) => {
       const site = rig();
       await site.upload();
-      if (action === "reserve") await site.routes.legacy(command("open"), site.link.signal);
+      if (action === "reserve") await writeAtSite(site.routes, intent("open"), site.link.signal);
       const fs = await import("node:fs");
       const file = join(site.target, "workbench");
       fs.unlinkSync(file);
       writeFileSync(file, Buffer.alloc(payload.length), { mode: 0o400 });
       if (action === "duplicate") await expect(site.upload()).rejects.toThrow();
-      else await expect(site.routes.legacy(command(action), site.link.signal)).rejects.toThrow();
+      else await expect(writeAtSite(site.routes, intent(action), site.link.signal)).rejects.toThrow();
       expect(site.ledger.status().rounds).toBe(0);
       expect(site.hold).toHaveBeenCalledOnce();
       expect(site.ledger.status().stopped).toBe("manual");
@@ -1014,13 +1071,12 @@ describe.runIf(linux)("已收原件复核", () => {
     const body = new PassThrough();
     const job = site.admission(body);
     const denied = expect(job).rejects.toThrow();
-    body.write(supply);
     await vi.waitFor(() => {
       expect(existsSync(join(site.store, ".incoming"))).toBe(true);
     });
     await site.routes.legacy(command("stop"), site.link.signal);
     expect(site.ledger.status()).toMatchObject({ batches: 0, rounds: 0, stopped: "manual" });
-    body.end(payload);
+    body.write(payload);
     await denied;
     expect(readdirSync(site.root)).toEqual(["01.json"]);
     expect(readdirSync(site.store)).toEqual([".incoming"]);
@@ -1032,7 +1088,7 @@ it.runIf(linux)("复用同一制品时收件记录单独丢失，不把再次传
   await site.upload();
   priorRound(site, stage);
   const next = nextAttempt(88);
-  const give = () => site.admission(Readable.from([next.frame, payload]));
+  const give = () => site.upload(payload, next.frame);
   await give();
   const fs = await import("node:fs");
   const record = join(site.root, "02.json");
@@ -1046,7 +1102,7 @@ describe.runIf(linux)("当轮动作结算", () => {
   it("已准备时控制端断联，保留已扣轮次，不能启动或再次准备", async () => {
     const site = rig();
     await site.upload();
-    site.reserve();
+    await site.reserve();
     const { dispatch } = await channel(site);
     expect((await dispatch("stage")).result).toBe("done");
     await expect(dispatch("start", "after-preparation")).rejects.toThrow();
@@ -1116,16 +1172,20 @@ describe.runIf(linux)("控制端读取写作机账本", () => {
   });
 });
 // 仅替换 SSH 的两条字节流，使用实际转送、Unix socket、写作机和控制端编解码与持久队列。
-function controllerLink(site: Rig): WriterLink {
+function controllerLink(
+  site: Rig,
+  source = (): Readable => Readable.from([payload.subarray(0, 11), payload.subarray(11)]),
+  onRecheck?: () => void
+): WriterLink {
   return {
     bytes: payload.length,
     async exchange(frame, signal, answer) {
       const output = new PassThrough();
       const input = new PassThrough();
       const active = AbortSignal.any([site.link.signal, signal, AbortSignal.timeout(10000)]);
-      const source = () => Readable.from([payload.subarray(0, 11), payload.subarray(11)]);
       const relay = relayEntry(output, input, active, () => {
         active.throwIfAborted();
+        onRecheck?.();
       }).then(() => {
         input.end();
       });
@@ -1141,6 +1201,249 @@ function controllerLink(site: Rig): WriterLink {
     }
   };
 }
+
+describe.runIf(linux)("受管入口逐次核对写入", () => {
+  it.each(["receive", "publish"] as const)("转送端复核停顿三十秒不转发过期的 %s 挑战", async (target) => {
+    const site = rig();
+    await channel(site);
+    const issue = site.writer.beforeWrite.bind(site.writer);
+    let armed = false;
+    vi.spyOn(site.writer, "beforeWrite").mockImplementation((raw, phase, confirm, signal) =>
+      issue(
+        raw,
+        phase,
+        (nonce, proof, limit) => {
+          armed = phase === target;
+          return confirm(nonce, proof, limit);
+        },
+        signal
+      )
+    );
+    const now = performance.now.bind(performance);
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+    const link = controllerLink(site, undefined, () => {
+      if (!armed) return;
+      armed = false;
+      elapsed += 30000;
+    });
+    const client = controllerWriter(link, () => local, site.link.signal);
+    const respond = permit(stage);
+    const observed: string[] = [];
+    try {
+      await expect(
+        client.supply(stage, (phase, nonce, proof) => {
+          observed.push(phase);
+          return respond(phase, nonce, proof);
+        })
+      ).rejects.toThrow();
+    } finally {
+      clock.mockRestore();
+    }
+    expect(elapsed).toBe(30000);
+    expect(observed).toEqual(target === "receive" ? [] : ["receive"]);
+    if (target === "publish")
+      await vi.waitFor(() => {
+        expect(site.hold).toHaveBeenCalledOnce();
+      });
+    expect(site.ledger.status()).toMatchObject({
+      rounds: 0,
+      batches: 0,
+      stopped: target === "publish" ? "manual" : null
+    });
+    expect(readdirSync(site.store)).toEqual(target === "receive" ? [] : [".incoming"]);
+  });
+  it.each(["open", "reserve"] as const)("已收件仍拒绝旧单清单 %s，当前许可可继续", async (op) => {
+    const site = rig();
+    const { write, exchange } = await channel(site);
+    await write("supply");
+    if (op === "reserve") await write("open");
+    const before = site.ledger.status();
+    await expect(exchange(command(op))).rejects.toThrow();
+    expect(site.ledger.status()).toEqual(before);
+    expect(await write(op)).toHaveProperty("fresh", true);
+    expect(site.ledger.status()).toMatchObject({ batches: 1, rounds: Number(op === "reserve") });
+  });
+
+  it.each(["receive", "publish", "open", "reserve"] as const)(
+    "控制队列在 %s 挑战发出后停用，不靠另送停机阻止落盘",
+    async (target) => {
+      const site = rig();
+      const { write } = await channel(site);
+      const control = realpathSync.native(mkdtempSync(join(tmpdir(), "tx-")));
+      onTestFinished(() => {
+        rmSync(control, { force: true, recursive: true });
+      });
+      const clock = { clock: slot.slot, elapsedMs: 1, healthy: true, humanActions: 0 };
+      const queue = () =>
+        new SoakQueue(
+          control,
+          () => local,
+          () => clock
+        );
+      const opened = vi.fn(() => Readable.from([payload]));
+      const client = controllerWriter(controllerLink(site, opened), () => local, site.link.signal);
+      const before = await client.status(command("check"));
+      initializeSoakQueue(control, local, before, clock);
+      const owner = { queue: queue(), expected: before };
+      expect(owner.queue.prepare(command("reserve"), before)).toBe(true);
+      const intake = target === "receive" || target === "publish";
+      if (!intake) await write("supply", owner);
+      if (target === "reserve") {
+        await write("open", owner);
+        owner.expected = await client.status(command("check"));
+      }
+      const input = intake ? stage : command(target);
+      const sign = permit(input, owner);
+      const observed: string[] = [];
+      const respond: WritePermit = (phase, nonce, proof) => {
+        observed.push(phase);
+        if (phase === target) queue().stop();
+        return sign(phase, nonce, proof);
+      };
+      await expect(intake ? client.supply(input, respond) : client.reserve(input, respond)).rejects.toThrow();
+      expect(observed).toEqual(target === "publish" ? ["receive", "publish"] : [target]);
+      expect(opened).toHaveBeenCalledTimes(Number(target === "publish"));
+      expect(queue().inspect().status).toBe("stopped");
+      if (target === "publish")
+        await vi.waitFor(() => {
+          expect(site.hold).toHaveBeenCalledOnce();
+        });
+      expect(site.ledger.status()).toMatchObject({
+        batches: Number(target === "reserve"),
+        rounds: 0,
+        stopped: target === "publish" ? "manual" : null
+      });
+      expect(readdirSync(site.root)).toEqual(target === "receive" ? [] : ["01.json"]);
+      expect(readdirSync(site.store)).toEqual(
+        intake ? (target === "receive" ? [] : [".incoming"]) : [candidate]
+      );
+      expect(site.prepare).not.toHaveBeenCalled();
+      expect(site.launch).not.toHaveBeenCalled();
+    }
+  );
+
+  it("收件中另连停机，只签发原号当次决定，不发布残卷", async () => {
+    const site = rig();
+    const { exchange } = await channel(site);
+    const before = site.ledger.status();
+    const stream = new PassThrough();
+    const actor = controllerWriter(
+      controllerLink(site, () => stream),
+      () => local,
+      site.link.signal
+    );
+    const upload = expect(actor.supply(stage, permit(stage))).rejects.toThrow();
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(join(site.store, ".incoming"))).toBe(true);
+      });
+      const wrong = signLabRecord(
+        "controller",
+        { ...requestFields, batch: id(53) },
+        roles.controller.privateKey
+      );
+      await expect(exchange(intent("stop", command("stop", wrong)))).rejects.toThrow();
+      expect(site.ledger.status()).toEqual(before);
+      await actor.stop(command("stop"), {
+        before,
+        openPermitted: false,
+        opened: false,
+        reservePermitted: false,
+        reserved: false
+      });
+      // 本地文件正常读尽，传送连接仍须双向打开。拒绝来自停机，不靠截断数据。
+      stream.end(payload);
+      await upload;
+      expect(site.ledger.status()).toMatchObject({ stopped: "manual", rounds: 0, batches: 0 });
+      expect(readdirSync(site.store)).toEqual([".incoming"]);
+      expect(site.contain).toHaveBeenCalledOnce();
+    } finally {
+      stream.destroy();
+      await upload;
+    }
+  });
+
+  it.each(["unopened", "opened", "reused", "charged"] as const)(
+    "%s 停机回执只证本次、原检查点与实际扣次",
+    async (ownership) => {
+      const site = rig();
+      const { write, exchange } = await channel(site);
+      let stop = command("stop");
+      if (ownership === "reused") {
+        await write("supply");
+        priorRound(site, stage);
+        const prior = nextAttempt(21);
+        await site.upload(payload, prior.frame);
+        priorRound(site, prior.raw);
+        const active = nextAttempt(22, 11, 123, 2);
+        await site.upload(payload, active.frame);
+        const evidence = JSON.parse(active.raw.toString()) as {
+          controller: typeof controller;
+          cross: typeof cross;
+        };
+        stop = command("stop", evidence.controller, active.run, evidence.cross);
+      }
+      const before = site.ledger.status();
+      const opened = ownership === "opened" || ownership === "charged";
+      const charged = ownership === "charged";
+      const progress: StopProgress = {
+        before,
+        openPermitted: opened,
+        opened,
+        reservePermitted: charged,
+        reserved: charged
+      };
+      if (opened) {
+        await write("supply");
+        await write("open");
+      }
+      if (charged) await write("reserve");
+      const expected = site.ledger.status();
+      const op = verifyLabOperation(local, stop);
+      const nonce = randomBytes(32).toString("hex");
+      const response = wireReply(
+        "stop",
+        await exchange(encodeWire({ op: "stop", raw: JSON.parse(stop.toString()) as unknown, nonce }))
+      );
+      guard("ownership" in response);
+      verifyStopped(local, op, nonce, response, progress);
+      expect(response.ownership).toBe(ownership);
+      expect(response.status).toEqual(site.ledger.status());
+      expect(response.status).toMatchObject({
+        batches: expected.batches,
+        rounds: expected.rounds,
+        pendingRun: expected.pendingRun,
+        activeBatch: null,
+        stopped: "manual"
+      });
+      expect(() => {
+        verifyStopped(local, op, hash(50), response, progress);
+      }).toThrow();
+      expect(() => {
+        verifyStopped(local, op, nonce, response, {
+          ...progress,
+          before: { ...before, checkpoint: hash(51) }
+        });
+      }).toThrow();
+      expect(() => {
+        verifyStopped(local, op, nonce, { ...response, ownership: charged ? "opened" : "charged" }, progress);
+      }).toThrow();
+      expect(() => {
+        verifyStopped(
+          local,
+          op,
+          nonce,
+          { ...response, status: { ...response.status, rounds: expected.rounds + 1 } },
+          progress
+        );
+      }).toThrow();
+      expect(site.contain).toHaveBeenCalledOnce();
+      expect(site.journal.inventory().count).toBe(before.rounds);
+      expect(site.launch).not.toHaveBeenCalled();
+    }
+  );
+});
 
 it.runIf(linux)(
   "控制端经逐帧转送与本机套接字结算，末次回执丢失后只读原号和新状态",
@@ -1162,11 +1465,16 @@ it.runIf(linux)(
       reserve = command("reserve");
     initializeSoakQueue(control, local, await client.status(check), monitor);
     const queue = reopen();
-    expect(queue.prepare(reserve, await client.status(check))).toBe(true);
-    await client.supply(stage);
+    const expected = await client.status(check);
+    expect(queue.prepare(reserve, expected)).toBe(true);
+    await client.supply(stage, permit(stage, { queue, expected }));
     await client.preflight(check);
-    await client.reserve(command("open"));
-    const debit = await client.reserve(reserve);
+    const open = command("open");
+    await client.reserve(open, permit(open, { queue, expected }));
+    const debit = await client.reserve(
+      reserve,
+      permit(reserve, { queue, expected: await client.status(check) })
+    );
     const receipts = queue.receipts(local, reserve, collect);
     const checkpoint = receipts.reserve(debit.signed);
     expect(queue.dispatch(reserve, debit.signed, await client.status(check))).toBe(true);
@@ -1206,7 +1514,7 @@ it.runIf(linux)(
 
 it.runIf(linux)("两端独立目录仅经固定入口完成首轮准备与结算，查回和双端回执均不能替代新状态", async () => {
   const site = rig();
-  const { exchange, dispatch } = await channel(site);
+  const { exchange, write, dispatch } = await channel(site);
   const control = realpathSync.native(mkdtempSync(join(tmpdir(), "ctl-")));
   onTestFinished(() => {
     rmSync(control, { recursive: true, force: true });
@@ -1230,12 +1538,12 @@ it.runIf(linux)("两端独立目录仅经固定入口完成首轮准备与结算
   const queue = reopen();
   expect(queue.prepare(reserve, await snapshot())).toBe(true);
   expect(reopen().prepare(reserve, await snapshot())).toBe(false);
-  expect(wireReply("supply", await exchange(supply, payload))).toEqual({ candidate, fresh: true });
+  expect(await write("supply", { queue, expected: first })).toEqual({ candidate, fresh: true });
   expect(await snapshot()).toEqual(first);
   expect(entryOutput(await exchange(command("check")))).toHaveProperty("warnings");
-  await exchange(command("open"));
-  const debit = entryOutput(await exchange(reserve));
-  guard("proof" in debit && debit.fresh);
+  await write("open", { queue, expected: first });
+  const debit = await write("reserve", { queue, expected: await snapshot() });
+  guard("proof" in debit && "fresh" in debit && debit.fresh);
   const pending = await snapshot();
   expect(queue.dispatch(reserve, debit.proof, pending)).toBe(true);
   const confirmWithQueue =

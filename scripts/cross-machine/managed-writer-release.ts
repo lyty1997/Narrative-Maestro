@@ -129,7 +129,7 @@ export function writerReceipt(
   local: LabPolicy,
   op: VerifiedLabOperation,
   key: KeyObject,
-  result: "done" | "hold" | "accepted",
+  result: "done" | "hold" | "accepted" | "stopped",
   evidence: string
 ) {
   const receipt = signLabRecord(

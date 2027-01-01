@@ -7,7 +7,16 @@ import type { KeyObject } from "node:crypto";
 import { digest } from "../native/package.ts";
 import { guard } from "./lab.ts";
 import { candidateId, type SignedLabRecord, type VerifiedLabOperation } from "./lab-admission.ts";
-import { LabLedger, StopMismatch, type LedgerClock } from "./lab-ledger.ts";
+import {
+  LabLedger,
+  StopMismatch,
+  type LedgerClock,
+  type LedgerFence,
+  type LedgerStatus
+} from "./lab-ledger.ts";
+import { writeWindow } from "./managed-service-wire-precommit.ts";
+import { stoppedReceipt } from "./managed-service-wire-stop.ts";
+import type { WritePhase } from "./managed-service-wire-format.ts";
 import { checkWriterAction, reservationFor, reserveSignedRun } from "./lab-reservation.ts";
 import { cleanupHash, verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
 import type { writerCapacity } from "./managed-writer-capacity.ts";
@@ -97,6 +106,7 @@ export class ManagedWriter {
   private readonly host: WriterHost;
   private readonly key: KeyObject;
   private readonly cancellation = new AbortController();
+  private contained = false;
 
   constructor(base: string, host: WriterHost, key: KeyObject, clock?: () => LedgerClock) {
     const policy = host.site().local;
@@ -154,6 +164,7 @@ export class ManagedWriter {
     if (!this.cancellation.signal.aborted) {
       this.cancellation.abort();
       this.host.contain();
+      this.contained = true;
     }
   }
 
@@ -224,7 +235,33 @@ export class ManagedWriter {
     return this.empty(raw).capacity;
   }
 
-  reserve(input: Uint8Array) {
+  async beforeWrite(input: Uint8Array, phase: WritePhase, confirm: ConfirmDispatch, signal: AbortSignal) {
+    const raw = Buffer.from(input);
+    const { op, policy } = this.inspect(raw);
+    const active = AbortSignal.any([signal, this.cancellation.signal]);
+    active.throwIfAborted();
+    const validate = await writeWindow(policy, op, phase, this.ledger.status(), this.key, confirm, active);
+    const check = (status?: LedgerStatus) => {
+      this.inspect(raw);
+      validate(status ?? this.ledger.status());
+    };
+    check();
+    return check;
+  }
+
+  stopReceipt(input: Uint8Array, nonce: string) {
+    const raw = Buffer.from(input);
+    const { op } = this.inspect(raw);
+    guard(op.action === "stop");
+    // 先提交并中止，即使原连接在签回前断开也不撤销停止。
+    this.reserve(raw);
+    guard(this.contained);
+    const { policy } = this.inspect(raw);
+    const stopped = this.ledger.confirmedStop(reservationFor(op));
+    return stoppedReceipt(policy, op, nonce, stopped, this.key);
+  }
+
+  reserve(input: Uint8Array, validate?: LedgerFence) {
     const raw = Buffer.from(input);
     const { op } = this.inspect(raw);
     if (op.action === "open" || op.action === "reserve") {
@@ -233,7 +270,7 @@ export class ManagedWriter {
     const { policy } = this.inspect(raw);
     let contain = op.action === "stop";
     try {
-      return reserveSignedRun(policy, raw, this.ledger, this.key);
+      return reserveSignedRun(policy, raw, this.ledger, this.key, validate);
     } catch (error) {
       if (error instanceof StopMismatch) contain = false;
       throw error;

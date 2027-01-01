@@ -20,11 +20,11 @@ import {
   controllerAnswer,
   decodeWire,
   header,
-  wireReply,
+  wireInteractive,
   wireRequest,
   workbenchLimit
 } from "./managed-service-wire-format.ts";
-import { wireReader, writeWire } from "./managed-service-wire-io.ts";
+import { transmitBody, wireBudget, wireReader, wireSequence, writeWire } from "./managed-service-wire-io.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
 
 interface Channel {
@@ -33,54 +33,68 @@ interface Channel {
   payload(): Readable;
 }
 
-// 非交互请求须先结束写入。选版和启动要等对端返回最后一帧，才可以关闭本端的写方向。
+// 非交互请求须先结束写入。写入许可与选版、启动都要保留双向连接到末帧。
 export async function exchangeWriterBytes(channel: Channel, ...args: Parameters<WriterLink["exchange"]>) {
   const [frame, signal, answer] = args;
   const { input, output } = channel;
   const parsed = frame.subarray(0, header.length).equals(header) ? decodeWire(frame, wireRequest) : null;
   if (!parsed) entryInput(frame);
-  const interactive = parsed?.op === "start" || parsed?.op === "stage";
+  const interactive = !!parsed && wireInteractive(parsed.op);
   guard(interactive === (typeof answer === "function"));
   const source = wireReader(input);
-  async function close() {
-    const closed = finished(output, { readable: false, cleanup: true, signal });
+  async function close(active: AbortSignal) {
+    const closed = finished(output, { readable: false, cleanup: true, signal: active });
     output.end();
     await closed;
     guard(output.writableFinished);
   }
-  await writeWire(output, frame, signal);
-  if (parsed?.op === "supply") {
-    const payload = channel.payload();
-    try {
-      // 两端同时核实声明长度。最后一块要等原件读至正常 EOF 才能发走。
-      for await (const data of wireReader(payload).body(parsed.bytes, signal)) {
-        await writeWire(output, data, signal);
-      }
-    } finally {
-      payload.destroy();
-    }
-  }
-  if (!interactive) await close();
+  await source.beforeReply(
+    signal,
+    async (active) => {
+      await writeWire(output, frame, active);
+      if (!interactive) await close(active);
+    },
+    interactive ? signal : undefined
+  );
   if (!parsed) {
     const result = await source.line(signal, true);
     await source.end(signal);
     entryOutput(result);
     return result;
   }
+  const next = wireSequence(parsed.op);
   for (;;) {
     const line = await source.line(signal);
-    const response = wireReply(parsed.op, line);
-    if (!("nonce" in response)) {
-      if (interactive) await close();
+    const turn = next(line);
+    if (turn === "final") {
+      if (interactive) await close(signal);
       await source.end(signal);
       return line;
     }
+    if (turn === "body") {
+      guard(parsed.op === "supply");
+      await source.confirmOpen(signal);
+      // 接收许可后还要等服务明确允许收件。拒绝或失联时不提前打开本地文件。
+      const payload = channel.payload();
+      try {
+        await transmitBody(wireReader(payload), source, output, parsed.bytes, signal, true, () => {
+          signal.throwIfAborted();
+        });
+      } finally {
+        payload.destroy();
+      }
+      continue;
+    }
     guard(answer);
-    source.clear();
+    // 接收与发布各用本次挑战的窗口。签名和同步查询可能阻塞事件循环，不能只依赖定时器。
+    const challenge = wireBudget(signal).normal;
+    await source.confirmOpen(challenge.signal);
+    challenge.check();
     const value = answer(line);
     decodeWire(value, controllerAnswer);
-    source.clear();
-    await writeWire(output, value, signal);
+    challenge.check();
+    await source.beforeReply(challenge.signal, (active) => writeWire(output, value, active), signal);
+    challenge.check();
   }
 }
 

@@ -32,6 +32,8 @@ import {
 } from "./lab-soak.ts";
 import { createLabStore, openLabStore } from "./lab-storage.ts";
 import { controllerReceipts } from "./controller-receipts.ts";
+import { writerPrecommit } from "./managed-service-wire-precommit.ts";
+import type { WritePhase } from "./managed-service-wire-format.ts";
 
 const id = owner.shape.run;
 const hash = z.hash("sha256");
@@ -289,6 +291,45 @@ export class SoakQueue {
       return true;
     };
     return this.permit(claim, committed);
+  }
+
+  // 取得准备权的进程仅在本次请求还活跃时转交挑战，签出前后都重新核实持久意图。
+  confirmWrite(
+    raw: Uint8Array,
+    phase: WritePhase,
+    nonce: string,
+    writer: WriterCheck,
+    key: KeyObject,
+    expected: LedgerStatus
+  ) {
+    const proof = this.permit((s, p) => {
+      const task = s.pending;
+      if (s.stop || task?.started !== null) return null;
+      const op = verifyLabOperation(p, raw);
+      const status = ledgerStatus.parse(writer.status);
+      const next = soakStep(s.completed.length, s.continueAfterAcceptance);
+      guard(
+        task.request === op.requestHash &&
+          status.checkpoint === expected.checkpoint &&
+          status.rounds === s.completed.length &&
+          status.batches === expected.batches &&
+          status.activeBatch === expected.activeBatch &&
+          status.failures === 0
+      );
+      if (phase === "reserve") guard(status.activeBatch === task.batch && status.batches === next.batch);
+      else
+        guard(
+          s.checkpoint === status.checkpoint && status.batches === next.batch - Number(!status.activeBatch)
+        );
+      const previous = s.completed.at(-1);
+      const remaining = Math.min(
+        windowMs - (s.lastMs - task.batchOpenedMs),
+        previous ? windowMs - (s.lastMs - previous.cleanMs) : windowMs
+      );
+      return writerPrecommit(p, raw, phase, nonce, writer, key, remaining);
+    });
+    guard(proof);
+    return proof;
   }
 
   dispatch(raw: Uint8Array, receipt: SignedLabRecord, writer: LedgerStatus): boolean {

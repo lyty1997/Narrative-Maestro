@@ -71,6 +71,8 @@ export const ledgerStatus = z
       v.exhausted === (v.rounds === maxRounds || (v.batches === maxBatches && v.activeBatch === null))
   );
 export type LedgerStatus = Readonly<z.infer<typeof ledgerStatus>>;
+export type LedgerFence = (current: LedgerStatus) => void;
+export type StopOwnership = "unopened" | "opened" | "reused" | "charged";
 
 function localTime(): LedgerClock {
   const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "ascii").trim();
@@ -212,6 +214,24 @@ function stopMatches(s: State, input: LedgerRun): boolean {
   return !batch;
 }
 
+// 反推本轮首次准备时控制端见过的检查点。只操作内存副本，不回写额度。
+// 这样另一份同代、同号、计数相同但历史不同的账本也不能签收。
+function stopOrigin(s: State, input: LedgerRun) {
+  const before = structuredClone(s);
+  const last = before.batches.at(-1);
+  const charged = pending(last);
+  let ownership: StopOwnership = "unopened";
+  if (last?.batch === input.batch) {
+    if (charged) last.rounds.pop();
+    if (!last.rounds.length) {
+      before.batches.pop();
+      ownership = "opened";
+    } else ownership = "reused";
+    if (charged) ownership = "charged";
+  }
+  return { ownership, origin: summary(before).checkpoint };
+}
+
 // 仅供固定服务本地调用。目录、代次、时钟来自本机，签名和原请求摘要由调用者核实。
 export class LabLedger {
   private readonly transaction: ReturnType<typeof openLabStore>;
@@ -219,7 +239,7 @@ export class LabLedger {
   private readonly clock: () => LedgerClock;
   // 复用已开批次时，未预扣的下一轮不在 rounds 内。仅在本次持有期间
   // 记下已成功停止的请求及终态，重启后不从空在途号推断归属。
-  private lastStop?: { request: LedgerRun; checkpoint: string };
+  private lastStop?: { request: LedgerRun; checkpoint: string; ownership: StopOwnership; origin: string };
 
   constructor(base: string, authorizedGeneration: number, clock: () => LedgerClock = localTime) {
     this.generation = generation.parse(authorizedGeneration);
@@ -263,7 +283,10 @@ export class LabLedger {
     });
   }
 
-  openBatch(input: LedgerRun): Readonly<LedgerBatch & { fresh: boolean; closed: boolean }> {
+  openBatch(
+    input: LedgerRun,
+    validate?: LedgerFence
+  ): Readonly<LedgerBatch & { fresh: boolean; closed: boolean }> {
     const first = claim.parse(input);
     const key = { batch: first.batch, candidate: first.candidate };
     return this.change((s) => {
@@ -278,6 +301,7 @@ export class LabLedger {
       if (s.batches.at(-1)?.closed === false) throw new Refused("原批次未结束");
       if (find(s, first.run) || s.batches.some((b) => b.first.run === first.run))
         throw new Refused("原运行号已使用");
+      validate?.(summary(s));
       s.batches.push({ ...key, first, started, closed: false, rounds: [] });
       return { ...key, fresh: true, closed: false };
     });
@@ -295,7 +319,7 @@ export class LabLedger {
   }
 
   // 仅 fresh 为真的预扣可交给上层首次派发。丢回执、跨进程重试均只读回原收据。
-  reserve(input: LedgerRun): Receipt & { readonly fresh: boolean } {
+  reserve(input: LedgerRun, validate?: LedgerFence): Receipt & { readonly fresh: boolean } {
     const key = claim.parse(input);
     return this.change((s) => {
       const prior = find(s, key.run);
@@ -314,6 +338,7 @@ export class LabLedger {
       const count = summary(s).rounds;
       if (count >= maxRounds || b.rounds.length >= batchRounds) throw new Refused("授权预算已耗尽");
       const row = { ...key, sequence: count + 1, outcome: null };
+      validate?.(summary(s));
       b.rounds.push(row);
       return { generation: s.generation, ...row, fresh: true };
     });
@@ -352,7 +377,7 @@ export class LabLedger {
 
   stop(input?: LedgerRun): LedgerStatus {
     const request = input === undefined ? undefined : claim.parse(input);
-    const status = this.change((s) => {
+    const { status, source } = this.change((s) => {
       // 本机停止不依赖运行号。远端归属判断和停用必须共用这一次持锁读写。
       if (request) {
         if (this.lastStop) {
@@ -363,14 +388,30 @@ export class LabLedger {
             !sameRun(this.lastStop.request, request)
           )
             throw new StopMismatch("停机原号或检查点不符");
-          return current;
+          return { status: current, source: this.lastStop };
         }
         if (!stopMatches(s, request)) throw new StopMismatch("停机指令与当前任务不符");
       }
+      const source = request && !s.stopped ? stopOrigin(s, request) : undefined;
       halt(s, "manual");
-      return summary(s);
+      return { status: summary(s), source };
     });
-    if (request) this.lastStop = { request, checkpoint: status.checkpoint };
+    if (request && source) this.lastStop = { ...source, request, checkpoint: status.checkpoint };
     return status;
+  }
+
+  // 仅同一服务实例刚完成的、已核对归属的停止可以向原连接签回。
+  confirmedStop(input: LedgerRun) {
+    const last = this.lastStop;
+    const status = this.status();
+    if (
+      !last ||
+      !sameRun(last.request, input) ||
+      status.stopped !== "manual" ||
+      status.activeBatch !== null ||
+      status.checkpoint !== last.checkpoint
+    )
+      throw new StopMismatch("停机记录无法核对");
+    return { status, ownership: last.ownership, origin: last.origin };
   }
 }
