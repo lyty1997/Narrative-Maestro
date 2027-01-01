@@ -7,7 +7,7 @@ import type { KeyObject } from "node:crypto";
 import { digest } from "../native/package.ts";
 import { guard } from "./lab.ts";
 import { candidateId, type SignedLabRecord, type VerifiedLabOperation } from "./lab-admission.ts";
-import { LabLedger, type LedgerClock } from "./lab-ledger.ts";
+import { LabLedger, StopMismatch, type LedgerClock } from "./lab-ledger.ts";
 import { checkWriterAction, reservationFor, reserveSignedRun } from "./lab-reservation.ts";
 import { cleanupHash, verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
 import type { writerCapacity } from "./managed-writer-capacity.ts";
@@ -231,10 +231,14 @@ export class ManagedWriter {
       if (!this.ledger.lookup(op.claim.run)) this.empty(raw);
     }
     const { policy } = this.inspect(raw);
+    let contain = op.action === "stop";
     try {
       return reserveSignedRun(policy, raw, this.ledger, this.key);
+    } catch (error) {
+      if (error instanceof StopMismatch) contain = false;
+      throw error;
     } finally {
-      if (op.action === "stop") this.contain();
+      if (contain) this.contain();
     }
   }
 

@@ -652,6 +652,95 @@ it("开批前显示已核验的容量预警，保留原批准流程", { timeout:
   }
 });
 
+it.each(["supply", "check", "desktop", "open", "reserve", "stage"])(
+  "另一进程停机时取消 %s 的等待，尚未送达的请求不生效",
+  { timeout: 30000 },
+  async (point) => {
+    const f = coldController("complete");
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    const exchange = site.writer.exchange.bind(site.writer);
+    let observed = false;
+    let interrupted = false;
+    // 仅推进轮询定时器。控制账本、写作端以及通道取消都走真实路径。
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const pause = (signal: AbortSignal) => {
+      observed = true;
+      f.reopen().stop();
+      vi.advanceTimersByTime(1500);
+      interrupted = signal.aborted;
+      signal.throwIfAborted();
+    };
+    try {
+      site.writer.exchange = async (frame, signal, answer) => {
+        const framed = frame.subarray(0, header.length).equals(header);
+        const action = framed ? decodeWire(frame, wireRequest).op : verifyLabOperation(local, frame).action;
+        if (!observed && point === action && !(framed && action === "check")) pause(signal);
+        return exchange(frame, signal, answer);
+      };
+      if (point === "desktop") {
+        const preflight = site.desktop.preflight.bind(site.desktop);
+        site.desktop.preflight = async (signal) => {
+          pause(signal);
+          return preflight(signal);
+        };
+      }
+      await expect(runControllerRound(site)).rejects.toThrow();
+      expect(observed).toBe(true);
+      expect(interrupted).toBe(true);
+      expect(f.log).not.toContain(point === "desktop" ? "windows-check" : point);
+      expect(f.log.filter((value) => value === "stop")).toHaveLength(1);
+      expect(f.ledger.status()).toMatchObject({
+        batches: ["reserve", "stage"].includes(point) ? 1 : 0,
+        rounds: point === "stage" ? 1 : 0,
+        activeBatch: null,
+        stopped: "manual"
+      });
+      expect(f.reopen().inspect()).toMatchObject({ stop: "manual", completed: 0 });
+      expect(f.trace).toEqual(["stop"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+);
+
+it.each(["open-lost", "cancel-open", "snapshot-lost", "abort-open"])(
+  "开批生效后 %s，未预扣也停止该批，重开不重投",
+  { timeout: 30000 },
+  async (fault) => {
+    const f = coldController(fault);
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    const parent = new AbortController();
+    site.signal = parent.signal;
+    const exchange = site.writer.exchange.bind(site.writer);
+    site.writer.exchange = async (frame, signal, answer) => {
+      const result = await exchange(frame, signal, answer);
+      const latest = f.log.at(-1);
+      if (latest === "open" && fault === "abort-open") parent.abort();
+      if (latest === "open" && fault === "open-lost") throw Error("open-lost");
+      if (latest === "snapshot" && fault === "snapshot-lost" && f.log.at(-2) === "open")
+        throw Error("snapshot-lost");
+      return result;
+    };
+    await expect(runControllerRound(site)).rejects.toThrow();
+    expect(f.ledger.status()).toMatchObject({
+      batches: 1,
+      rounds: 0,
+      activeBatch: null,
+      pendingRun: null,
+      stopped: "manual"
+    });
+    expect(f.log.filter((value) => value === "stop")).toHaveLength(1);
+    expect(f.trace).toEqual(["stop"]);
+    expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0, pending: { run } });
+    const mark = f.log.length;
+    expect(await runControllerRound(f.dispatch(f.reopen()))).toBe(false);
+    expect(f.log.slice(mark)).toEqual(["snapshot"]);
+  }
+);
+
 it("真实驱动停用拒绝后续快照，保留未核实停机及原号", { timeout: 30000 }, async () => {
   const f = coldController("halted-stage");
   await f.init();

@@ -30,7 +30,7 @@ export function wireDispatch(routes: Routes, current: () => LabPolicy, gate: Wri
     active.throwIfAborted();
     const op = verifyLabOperation(current(), raw);
     if (receiving) guard(op.action === "stop" || op.action === "query");
-    if (op.action === "open" || op.action === "reserve") gate.require(op);
+    if (op.action === "open" || op.action === "reserve" || op.action === "stop") gate.require(op);
     active.throwIfAborted();
     return dispatchEntry(raw, routes, current, active);
   }

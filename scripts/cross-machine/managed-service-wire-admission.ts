@@ -31,6 +31,9 @@ interface Local {
 
 export function writerAdmission(policy: LabPolicy, local: Local) {
   const store = intakeRecords(servicePaths.base, policy, local.ledger);
+  // 预扣之前只有收件方知道原请求。跨轮复用的原件在收完前没有新文件，
+  // 由当前唯一的收件进程保存这段时间的归属，重启只从已核实的记录恢复。
+  let intake: ReturnType<typeof intakeId> | undefined;
   let held = false;
   function hold() {
     if (!held) {
@@ -102,10 +105,19 @@ export function writerAdmission(policy: LabPolicy, local: Local) {
     },
     recover() {
       preserve(() => {
-        store.recover();
+        intake = store.recover();
       });
     },
     require(op: VerifiedLabOperation) {
+      if (op.action === "stop") {
+        // 已预扣后由账本持锁核对。不能把明确的非本轮命令当成本机存储故障，
+        // 否则拒绝一次旧停机反而会触发整机停用。停止不能等待原件传完。
+        if (intake && intake.request !== op.requestHash) {
+          const status = preserve(() => local.ledger.status());
+          guard(intake.sequence <= status.rounds);
+        }
+        return;
+      }
       preserve(() => {
         const { records, status } = store.scan();
         const prior = local.ledger.lookup(op.claim.run);
@@ -139,6 +151,7 @@ export function writerAdmission(policy: LabPolicy, local: Local) {
         preserve(() => {
           store.append(id);
         });
+      intake = id;
       return {
         cached,
         command: original.command,

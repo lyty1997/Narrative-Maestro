@@ -25,6 +25,15 @@ import {
 } from "../../scripts/cross-machine/lab-admission.ts";
 import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { SoakQueue, initializeSoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
+import { runControllerRound } from "../../scripts/cross-machine/controller-round.ts";
+import { dispatchEntry } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
+import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-service-wire-status.ts";
+import {
+  decodeWire,
+  encodeWire,
+  header,
+  wireRequest
+} from "../../scripts/cross-machine/managed-service-wire-format.ts";
 import { cleanupHash, soakStep } from "../../scripts/cross-machine/lab-soak.ts";
 import {
   initializeManagedWriter,
@@ -89,7 +98,7 @@ const policy = labPolicy.parse({
   writerUid: 1001
 });
 const client = "35d23f71-14f3-4621-a6ff-ec6451273084";
-function task(index = 0, version = 1) {
+function task(index = 0, version = 1, otherBatch = false) {
   const step = soakStep(index);
   const source = {
     repository: "lyty1997/Narrative-Maestro",
@@ -128,7 +137,7 @@ function task(index = 0, version = 1) {
     ...proofs,
     slot,
     run,
-    batch: id(10 + step.batch),
+    batch: id((otherBatch ? 100 : 10) + step.batch),
     scenario: "workbench",
     build: step.build,
     round: step.round
@@ -478,6 +487,7 @@ function lab() {
     ledger,
     journal,
     queue,
+    monitor,
     time,
     trace,
     state,
@@ -501,6 +511,136 @@ function lab() {
 }
 
 describe("164 受管写作机", () => {
+  it.each(["manual", "health", "other-owner", "prior-stop"])(
+    "复用批次准备事务 %s，仅本次提交原号的进程负责停机",
+    { timeout: 30000 },
+    async (fault) => {
+      const f = lab();
+      for (const i of [1, 2]) {
+        await f.begin();
+        await f.finish();
+        f.advance(task(i, 2));
+      }
+      const before = f.ledger.status();
+      expect(before).toMatchObject({ batches: 2, rounds: 2, activeBatch: task(2, 2).claim.batch });
+      if (fault === "other-owner") expect(f.queue.prepare(f.raw("reserve"), before)).toBe(true);
+      if (fault === "prior-stop") f.queue.stop();
+      let reads = 0;
+      let committed = false;
+      const local = () => policy;
+      const queue = new SoakQueue(f.base, local, () => {
+        if (++reads === 2) {
+          // 第一笔事务已提交，尚未核发交付许可。另一个连接此时能看到本轮意图。
+          const pending = f.queue.inspect().pending;
+          committed = pending?.run === task(2, 2).run && pending.started === null;
+          if (fault === "manual") f.queue.stop();
+          if (fault === "health") return { ...f.monitor, healthy: false };
+        }
+        return f.monitor;
+      });
+      const snapshot = ledgerSnapshotReader(() => f.host.site(), f.ledger, identity.writer.privateKey);
+      const calls: string[] = [];
+      const forbidden = () => {
+        throw Error("尚未取得交付许可");
+      };
+      const attempt = runControllerRound({
+        queue,
+        command: f.raw,
+        key: identity.controller.privateKey,
+        policy: local,
+        signal: new AbortController().signal,
+        writer: {
+          bytes: 1,
+          async exchange(frame, signal) {
+            if (frame.subarray(0, header.length).equals(header)) {
+              const msg = decodeWire(frame, wireRequest);
+              calls.push(msg.op);
+              if (msg.op !== "check") return forbidden();
+              return encodeWire(snapshot(f.raw("check"), msg.nonce));
+            }
+            calls.push(verifyLabOperation(policy, frame).action);
+            return dispatchEntry(frame, f.service, local, signal);
+          }
+        },
+        desktop: { preflight: forbidden, stage: forbidden, start: forbidden, collect: forbidden }
+      });
+      if (fault === "other-owner" || fault === "prior-stop") {
+        expect(await attempt).toBe(false);
+        expect(calls).toEqual(["check"]);
+        expect(f.ledger.status()).toEqual(before);
+        return;
+      }
+      await expect(attempt).rejects.toThrow();
+      expect(committed).toBe(true);
+      expect(calls.filter((x) => x !== "check")).toEqual(["stop"]);
+      expect(f.queue.inspect()).toMatchObject({
+        stop: fault,
+        pending: { run: task(2, 2).run, started: null }
+      });
+      expect(f.ledger.status()).toMatchObject({
+        stopped: "manual",
+        batches: 2,
+        rounds: 2,
+        activeBatch: null
+      });
+      expect(f.trace.filter((x) => x === "contain")).toHaveLength(1);
+    }
+  );
+
+  it.each(["open", "reserve"] as const)("原号异批的停机不能中止 %s 后的原任务", (phase) => {
+    const f = lab();
+    if (phase === "open") f.service.reserve(f.raw("open"));
+    else f.dispatch();
+    const other = task(0, 1, true);
+    const before = f.ledger.status();
+    expect(other.run).toBe(task().run);
+    expect(other.claim.batch).not.toBe(before.activeBatch);
+    expect(() => f.service.reserve(other.raw("stop"))).toThrow();
+    expect(f.ledger.status()).toEqual(before);
+    expect(f.trace).toEqual([]);
+    f.service.reserve(f.raw("stop"));
+    expect(f.trace).toEqual(["contain"]);
+    expect(f.ledger.status()).toMatchObject({ stopped: "manual", activeBatch: null });
+  });
+
+  it("已结算的旧轮停机迟到，不能中止后续已预扣的轮次", { timeout: 30000 }, async () => {
+    const f = lab();
+    const old = f.raw("stop");
+    await f.begin();
+    await f.finish();
+    f.advance(task(1, 2));
+    f.dispatch();
+    const before = f.ledger.status();
+    const calls = [...f.trace];
+    expect(() => f.service.reserve(old)).toThrow();
+    expect(f.trace).toEqual(calls);
+    expect(f.ledger.status()).toEqual(before);
+    f.service.reserve(f.raw("stop"));
+    expect(f.trace).toEqual([...calls, "contain"]);
+  });
+
+  it("同批第二轮未预扣时停止，重复原号不重停也不接受其他请求", { timeout: 30000 }, async () => {
+    const f = lab();
+    await f.begin();
+    await f.finish();
+    f.advance(task(1, 2));
+    await f.begin();
+    await f.finish();
+    f.advance(task(2, 2));
+    const original = f.raw("stop");
+    const prior = f.ledger.status();
+    expect(prior).toMatchObject({ batches: 2, rounds: 2, activeBatch: task(2, 2).claim.batch });
+    expect(() => f.service.reserve(task(1, 2).raw("stop"))).toThrow();
+    expect(f.ledger.status()).toEqual(prior);
+    const first = f.service.reserve(original);
+    const stopped = f.ledger.status();
+    expect(stopped).toMatchObject({ stopped: "manual", batches: 2, rounds: 2, pendingRun: null });
+    expect(f.service.reserve(original)).toEqual(first);
+    expect(() => f.service.reserve(task(2, 2, true).raw("stop"))).toThrow();
+    expect(f.trace.filter((x) => x === "contain")).toHaveLength(1);
+    expect(f.ledger.status()).toEqual(stopped);
+  });
+
   it("执行器已启动不再出具选版许可，开始退役后启动许可也关闭", async () => {
     const f = lab();
     f.dispatch();

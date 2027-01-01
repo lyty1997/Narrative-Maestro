@@ -164,7 +164,7 @@ export function reserveSignedRun(
       createPublicKey(key).export({ type: "spki", format: "der" }).toString("base64url") === local.keys.writer
   );
   if (op.action === "stop") {
-    const status = ledger.stop();
+    const status = ledger.stop(claim);
     return { fresh: false, proof: writerProof(local, op, key, status.checkpoint, "stopped") };
   }
   if (op.action === "query") {

@@ -702,6 +702,43 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
   });
 });
 describe.runIf(linux)("收件记录先于预扣", () => {
+  it.each(["receiving", "sealed", "restart"])("%s 时同号换批的停机不能中断已受理的原请求", async (phase) => {
+    const site = rig();
+    const other = signLabRecord(
+      "controller",
+      { ...requestFields, batch: id(53) },
+      roles.controller.privateKey
+    );
+    const wrong = command("stop", other);
+    expect(verifyLabOperation(local, wrong).claim.batch).not.toBe(requestFields.batch);
+    const stream = new PassThrough();
+    const result = site.admission(stream);
+    stream.write(supply);
+    try {
+      if (phase === "receiving") {
+        await vi.waitFor(() => {
+          expect(existsSync(join(site.store, ".incoming"))).toBe(true);
+        });
+      } else {
+        stream.end(payload);
+        await result;
+      }
+      const routes = phase === "restart" ? site.restart() : site.routes;
+      await expect(routes.legacy(wrong, site.link.signal)).rejects.toThrow();
+      expect(site.ledger.status()).toMatchObject({ stopped: null, batches: 0, rounds: 0 });
+      if (phase === "receiving") {
+        stream.end(payload);
+        await result;
+      }
+      await routes.legacy(command("open"), site.link.signal);
+      await routes.legacy(command("stop"), site.link.signal);
+      expect(site.ledger.status()).toMatchObject({ stopped: "manual", batches: 1, rounds: 0 });
+    } finally {
+      stream.destroy();
+      await Promise.allSettled([result]);
+    }
+  });
+
   it("收件后重启复核同一原件，开批预扣只读原记录且同号不重扣", async () => {
     const site = rig();
     expect(await site.upload()).toEqual({ candidate, fresh: true });

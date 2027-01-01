@@ -112,44 +112,23 @@ export async function runControllerRound(site: Dispatch) {
   }
   try {
     const before = await writer.status(command("check"));
-    if (!queue.prepare(reserve, before)) return false;
-    pending(false);
-    await writer.supply(stage);
-    pending(false);
-    const { warnings, sizes } = await writer.preflight(command("check"));
-    // 仅输出经过封闭字段和阈值复算的计数，避免把来宾原始响应写入日志。
-    if (warnings.length)
-      console.warn("WRITER_CAPACITY_80 " + warnings.map((k) => k + "=" + String(sizes[k])).join(" "));
-    pending(false);
-    guard(Object.is(await whileActive(signal, site.desktop.preflight(signal)), true));
-    if (before.activeBatch === null) {
-      pending(false);
-      const opening = await writer.reserve(command("open"));
-      const current = await writer.status(command("check"));
-      const op = verifyLabOperation(pending(false), reserve);
-      guard(
-        !current.stopped &&
-          current.activeBatch === op.claim.batch &&
-          !current.pendingRun &&
-          current.batches === before.batches + 1 &&
-          current.rounds === before.rounds &&
-          current.checkpoint === opening.proof.evidence
-      );
-    }
-    pending(false);
     const retire = command("retire"),
       collect = command("collect");
-    // 预扣一旦发出就可能已扣次。把选版、等待桌面和在途收尾纳入同一次停机。
+    // 只有首次取得准备权的进程负责本轮。复用批次从一开始就有远端状态，
+    // 新批次则从交给传输层起就可能已开批，不能等到收到开批回执才接管。
+    let batchPossible = before.activeBatch !== null;
+    const intent = { committed: false };
     let dispatched = false;
-    // 写作机可在桌面前应答。此时原通道已经关闭，仅取消本地等待不能停止远端业务。
-    // 即使桌面一直没回包，也要看到另一个控制进程写入的停机决定。
-    const watch = setInterval(() => {
+    // 从首次交付到清理凭证落盘，所有异步等待共用同一取消信号。
+    // 即使某个通道没有回包，也要读取另一个进程独立提交的停止决定。
+    let watch: ReturnType<typeof setInterval> | undefined;
+    function poll() {
       try {
         pending(dispatched);
       } catch {
         cancel.abort();
       }
-    }, 1000);
+    }
     let desktopExit: Promise<unknown> = Promise.resolve();
     function trackDesktop<T>(task: Promise<T>) {
       // 取消只会中止外层等待。留住实际监听者的终态，退出本身不代表完成了回收。
@@ -158,6 +137,45 @@ export async function runControllerRound(site: Dispatch) {
     }
     let settlement: CleanupEvidence;
     try {
+      const permitted = queue.prepare(reserve, before, () => {
+        intent.committed = true;
+      });
+      if (!permitted) {
+        // 事务已提交但交付复核被停用时，本进程仍须通知复用中的批次。
+        // 原号已被其他进程领取或前移时，不取得代停权。
+        if (!intent.committed) return false;
+        const state = queue.inspect();
+        if (!state.stop || state.pending?.request !== request || state.pending.started !== null) return false;
+        cancel.abort();
+        signal.throwIfAborted();
+      }
+      watch = setInterval(poll, 1000);
+      pending(false);
+      await writer.supply(stage);
+      pending(false);
+      const { warnings, sizes } = await writer.preflight(command("check"));
+      // 仅输出经过封闭字段和阈值复算的计数，避免把来宾原始响应写入日志。
+      if (warnings.length)
+        console.warn("WRITER_CAPACITY_80 " + warnings.map((k) => k + "=" + String(sizes[k])).join(" "));
+      pending(false);
+      guard(Object.is(await whileActive(signal, trackDesktop(site.desktop.preflight(signal))), true));
+      if (before.activeBatch === null) {
+        pending(false);
+        batchPossible = true;
+        const opening = await writer.reserve(command("open"));
+        pending(false);
+        const current = await writer.status(command("check"));
+        const op = verifyLabOperation(pending(false), reserve);
+        guard(
+          !current.stopped &&
+            current.activeBatch === op.claim.batch &&
+            !current.pendingRun &&
+            current.batches === before.batches + 1 &&
+            current.rounds === before.rounds &&
+            current.checkpoint === opening.proof.evidence
+        );
+      }
+      pending(false);
       const { signed: reserved } = await writer.reserve(reserve);
       const receipts = queue.receipts(pending(false), reserve, command("collect"));
       const checkpoint = receipts.reserve(reserved);
@@ -210,6 +228,17 @@ export async function runControllerRound(site: Dispatch) {
       pending(true);
     } catch (error) {
       clearInterval(watch);
+      if (!intent.committed) throw error;
+      // 未开批的普通预检拒绝或收件失联保留原号。显式停用、父取消和无法
+      // 核实许可则必须传达停机，即使本次没有扣轮。不能由丢包推断开批失败。
+      if (!batchPossible) {
+        try {
+          pending(false);
+        } catch {
+          cancel.abort();
+        }
+        if (!signal.aborted) throw error;
+      }
       cancel.abort();
       // 只用开工前固定的同轮停机命令。父信号可能已取消，独立限时核实，不重发、不代签回收。
       const deadline = AbortSignal.timeout(30000);

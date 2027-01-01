@@ -170,6 +170,10 @@ function summary(s: State): LedgerStatus {
 
 class Refused extends Error {}
 
+// 只有账本事务已明确判定不属于本轮时，驱动才可忽略这条远端请求。
+// 账本不可读、写入失败等异常仍须中止执行。
+export class StopMismatch extends Refused {}
+
 function running(s: State): LedgerClock {
   if (s.stopped || !s.last) throw new Refused("实验已停止");
   return s.last;
@@ -179,15 +183,33 @@ function find(s: State, run: string): Entry | undefined {
   return s.batches.flatMap((b) => b.rounds).find((r) => r.run === run);
 }
 
+function sameRun(row: LedgerRun, input: LedgerRun): boolean {
+  return (
+    row.run === input.run &&
+    row.batch === input.batch &&
+    row.candidate === input.candidate &&
+    row.scenario === input.scenario &&
+    row.request === input.request
+  );
+}
+
 function match(row: LedgerRun, input: LedgerRun): void {
-  if (
-    row.run !== input.run ||
-    row.batch !== input.batch ||
-    row.candidate !== input.candidate ||
-    row.scenario !== input.scenario ||
-    row.request !== input.request
-  )
-    throw new Refused("同号输入不符");
+  if (!sameRun(row, input)) throw new Refused("同号输入不符");
+}
+
+// 开批后第一轮尚未预扣也有 first。后续轮复用该批时按在途原件核对，
+// 不能拿已结束的 first、旧批次或仅运行号相同的请求中止目前的驱动。
+function stopMatches(s: State, input: LedgerRun): boolean {
+  const last = s.batches.at(-1);
+  const active = pending(last);
+  if (active) return sameRun(active, input);
+  if (find(s, input.run)) return false;
+  if (last && !last.closed && !last.rounds.length) return sameRun(last.first, input);
+  const batch = s.batches.find((b) => b.batch === input.batch);
+  if (batch && !batch.rounds.length) return batch === last && sameRun(batch.first, input);
+  if (s.batches.some((b) => b.first.run === input.run)) return false;
+  if (last && !last.closed) return batch === last && last.candidate === input.candidate;
+  return !batch;
 }
 
 // 仅供固定服务本地调用。目录、代次、时钟来自本机，签名和原请求摘要由调用者核实。
@@ -195,6 +217,9 @@ export class LabLedger {
   private readonly transaction: ReturnType<typeof openLabStore>;
   private readonly generation: number;
   private readonly clock: () => LedgerClock;
+  // 复用已开批次时，未预扣的下一轮不在 rounds 内。仅在本次持有期间
+  // 记下已成功停止的请求及终态，重启后不从空在途号推断归属。
+  private lastStop?: { request: LedgerRun; checkpoint: string };
 
   constructor(base: string, authorizedGeneration: number, clock: () => LedgerClock = localTime) {
     this.generation = generation.parse(authorizedGeneration);
@@ -325,10 +350,27 @@ export class LabLedger {
     });
   }
 
-  stop(): LedgerStatus {
-    return this.change((s) => {
+  stop(input?: LedgerRun): LedgerStatus {
+    const request = input === undefined ? undefined : claim.parse(input);
+    const status = this.change((s) => {
+      // 本机停止不依赖运行号。远端归属判断和停用必须共用这一次持锁读写。
+      if (request) {
+        if (this.lastStop) {
+          const current = summary(s);
+          if (
+            !current.stopped ||
+            current.checkpoint !== this.lastStop.checkpoint ||
+            !sameRun(this.lastStop.request, request)
+          )
+            throw new StopMismatch("停机原号或检查点不符");
+          return current;
+        }
+        if (!stopMatches(s, request)) throw new StopMismatch("停机指令与当前任务不符");
+      }
       halt(s, "manual");
       return summary(s);
     });
+    if (request) this.lastStop = { request, checkpoint: status.checkpoint };
+    return status;
   }
 }

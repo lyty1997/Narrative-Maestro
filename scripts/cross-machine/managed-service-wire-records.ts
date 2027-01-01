@@ -186,7 +186,7 @@ export function intakeRecords(base: string, policy: LabPolicy, ledger: Pick<LabL
     exact,
     append,
     recover() {
-      scan();
+      return scan().records.at(-1);
     }
   };
 }

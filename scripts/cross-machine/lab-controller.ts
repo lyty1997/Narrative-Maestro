@@ -193,9 +193,11 @@ export class SoakQueue {
   }
 
   // 初次准备、派发和签发都可能在 COMMIT 等锁。事务结束后再次核实，失联只保留原号。
-  private permit<T>(action: (s: State, p: LabPolicy) => T) {
+  private permit<T>(action: (s: State, p: LabPolicy) => T, committed?: () => void) {
     const { s, p, value } = this.update((s, p) => ({ s, p, value: action(s, p) }));
     if (!value) return value;
+    // 只记录这次调用已提交意图。第二次核对仍可能拒绝交付，不能据此签发或派发。
+    committed?.();
     guard(s.pending);
     const since = performance.now();
     const boot = uptime();
@@ -238,8 +240,8 @@ export class SoakQueue {
   }
 
   // 单轮原号和候选在开批前固定。来宾账本必须连续，即使恢复快照也不能重新领取。
-  prepare(raw: Uint8Array, writer: LedgerStatus): boolean {
-    return this.permit((s, p) => {
+  prepare(raw: Uint8Array, writer: LedgerStatus, committed?: () => void): boolean {
+    const claim = (s: State, p: LabPolicy) => {
       if (s.stop || s.pending) return false;
       writer = ledgerStatus.parse(writer);
       const op = verifyLabOperation(p, raw);
@@ -285,7 +287,8 @@ export class SoakQueue {
         started: null
       };
       return true;
-    });
+    };
+    return this.permit(claim, committed);
   }
 
   dispatch(raw: Uint8Array, receipt: SignedLabRecord, writer: LedgerStatus): boolean {

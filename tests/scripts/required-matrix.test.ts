@@ -84,6 +84,8 @@ it.each([
   ["unit", "managed-writer", "164 受管写作机 等待就绪耗尽原许可，迟到答复不得记为运行中或签回成功"],
   ["unit", "managed-writer", "164 受管写作机 第 stage 阶段第 4 次等待中换件，不能确认选版或启动"],
   ["unit", "managed-writer", "164 受管写作机 第 start 阶段第 3 次等待中换件，不能确认选版或启动"],
+  ["unit", "managed-pair", "另一进程停机时取消 open 的等待，尚未送达的请求不生效"],
+  ["unit", "managed-pair", "开批生效后 open-lost，未预扣也停止该批，重开不重投"],
   ["unit", "managed-pair", "选版中断 writer-stage-lost 只停一次并等桌面退出，重开不重投"],
   ["unit", "managed-pair", "选版中断 desktop-stage-lost 只停一次并等桌面退出，重开不重投"],
   ["unit", "managed-pair", "真实驱动停用拒绝后续快照，保留未核实停机及原号"],
@@ -165,18 +167,18 @@ it("Linux 必测覆盖受管入口、全周期和长篇评分，不能用 Window
     "scripts/managed-site-lock": 3,
     "scripts/managed-site": 20,
     "scripts/managed-writer-capacity": 13,
-    "scripts/managed-writer": 59,
+    "scripts/managed-writer": 67,
     "core/long-story": 6,
     "core/long-story-acceptance": 25,
-    "scripts/managed-pair": 59,
+    "scripts/managed-pair": 69,
     "scripts/managed-writer-space": 5,
     "scripts/managed-writer-volume": 12,
     "scripts/managed-service-registry-lock": 11,
     "scripts/managed-writer-archive": 10,
-    "scripts/required-matrix": 35,
+    "scripts/required-matrix": 37,
     "scripts/managed-service-pipe": 72,
     "scripts/managed-service-runner": 46,
-    "scripts/managed-service-wire": 51
+    "scripts/managed-service-wire": 54
   };
   const suites: Record<string, RequiredSuite> = matrices.unit;
   for (const [file, count] of Object.entries(evidence)) {
