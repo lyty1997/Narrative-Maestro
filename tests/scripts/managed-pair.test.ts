@@ -27,6 +27,18 @@ import {
 import { initializeDesktopClaims } from "../../scripts/cross-machine/lab-desktop.ts";
 import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
+import { confirmRound, runControllerRound } from "../../scripts/cross-machine/controller-round.ts";
+import { controllerWriter, type WriterLink } from "../../scripts/cross-machine/controller-writer.ts";
+import type { CleanupEvidence } from "../../scripts/cross-machine/lab-soak.ts";
+import { dispatchEntry } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
+import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-service-wire-status.ts";
+import {
+  controllerAnswer,
+  decodeWire,
+  encodeWire,
+  header,
+  wireRequest
+} from "../../scripts/cross-machine/managed-service-wire-format.ts";
 import { collectDesktop } from "../../scripts/cross-machine/managed-desktop-collection.ts";
 import {
   collectManagedTasks,
@@ -333,7 +345,7 @@ function machine(base: string, input: ReturnType<typeof candidate>) {
   return { host, after, trace, connect, devices: [1, 2].map((i) => digest(run + ":" + uuid(i))) };
 }
 
-function pair() {
+function emptyPair() {
   const root = mkdtempSync(join(tmpdir(), "nm-pair-"));
   onTestFinished(() => {
     rmSync(root, { recursive: true, force: true });
@@ -352,9 +364,246 @@ function pair() {
   const writer = new ManagedWriter(root, host, keys.writer.privateKey, clock);
   writer.restart();
   const ledger = new LabLedger(root, binding.generation, clock);
-  initializeSoakQueue(root, local, ledger.status(), monitor);
+  const control = join(root, "controller");
+  mkdirSync(control, { mode: 0o700 });
+  return { root, control, base, slot, command, writer, ledger, host, effects, input, monitor };
+}
+function coldController(fault: string) {
+  const f = emptyPair();
+  const { writer, ledger, host, command, monitor, control, base, slot, effects } = f;
+  const signal = new AbortController().signal;
+  const policy = () => local;
+  const snapshot = ledgerSnapshotReader(() => host.site(), ledger, keys.writer.privateKey);
+  // 安装和写作机准备并行，只有写作机实际进入 launch 才能发生设备登记。
+  effects.after("launch", effects.connect);
+  const log: string[] = [];
+  let old: Buffer | undefined;
+  let saved: CleanupEvidence | undefined;
+  let started = false;
+  // 业务夹具用本机假数据。账本、命令和所有回执走原签名及字节序列化，控制端不接收来宾对象。
+  const link: WriterLink = {
+    bytes: 3,
+    async exchange(frame, abort, answer) {
+      if (!frame.subarray(0, header.length).equals(header)) {
+        const { action } = verifyLabOperation(local, frame);
+        log.push(action);
+        const result = await dispatchEntry(frame, writer, policy, abort);
+        if (fault === "lost-reserve" && action === "reserve") throw Error("lost");
+        return result;
+      }
+      const packet = decodeWire(frame, wireRequest);
+      const raw = Buffer.from(JSON.stringify(packet.raw));
+      log.push(packet.op === "check" ? "snapshot" : packet.op);
+      switch (packet.op) {
+        case "check": {
+          const current = encodeWire(snapshot(raw, packet.nonce));
+          if (fault === "replay" && old) return old;
+          old = current;
+          return current;
+        }
+        case "supply": {
+          if (fault === "lost-supply") throw Error("lost");
+          return encodeWire({ fresh: true, candidate: candidateId(verifyLabOperation(local, raw).claim) });
+        }
+        case "stage":
+        case "start": {
+          const ask: Parameters<ManagedWriter["stage"]>[1] = (nonce, value) => {
+            if (!answer) throw Error("missing confirm");
+            return Promise.resolve(
+              decodeWire(answer(encodeWire({ nonce, writer: value })), controllerAnswer)
+            );
+          };
+          if (packet.op === "stage") return encodeWire(await writer.stage(raw, ask));
+          // 如果控制端等到写作机返回才启动桌面，写作机就不可能等到安装完成。
+          await Promise.resolve();
+          if (!started) throw Error("waiting for Windows");
+          return encodeWire(
+            await writer.start(raw, Buffer.from(JSON.stringify(packet.stage)), packet.desktop, ask)
+          );
+        }
+        case "finish": {
+          const result = writer.finish(raw, packet.evidence);
+          if (fault === "lost-finish") throw Error("lost");
+          return encodeWire(result);
+        }
+      }
+    }
+  };
+  function reopen() {
+    return new SoakQueue(control, policy, () => monitor);
+  }
+  const key = keys.controller.privateKey;
+  const client = (raw: Uint8Array, queue: SoakQueue): DesktopManager => ({
+    key: keys.desktop.privateKey,
+    base,
+    privateDir: base,
+    observe: () => ({
+      local,
+      observed: {
+        manager: local.desktopManager,
+        runner: local.desktopRunner,
+        windowsA: local.windowsA,
+        windowsB: local.windowsB,
+        stopped: false,
+        checkpoint: ledger.status().checkpoint,
+        pack: slot.packages.windows
+      }
+    }),
+    refresh: (nonce) => {
+      const current = writer.check(raw, nonce);
+      return { writer: current, controller: queue.confirm(raw, nonce, current, key) };
+    }
+  });
+  function dispatch(queue: SoakQueue): Parameters<typeof runControllerRound>[0] {
+    return {
+      policy,
+      queue,
+      command,
+      signal,
+      key,
+      writer: link,
+      saveReservation: () => {
+        log.push("saved");
+        return fault === "lost-save" ? Promise.reject(Error("lost")) : Promise.resolve();
+      },
+      saveCleanup: (evidence) => {
+        monitor.elapsedMs++;
+        saved = evidence;
+        return Promise.resolve();
+      },
+      desktop: {
+        stage: (input) => {
+          log.push("windows-stage");
+          const proof = stageDesktop(client(input.stage, queue), input, "sealed");
+          return Promise.resolve(fault === "wrong-stage" ? input.reserved : proof);
+        },
+        start: (input) => {
+          log.push("windows-start");
+          const fresh = startDesktop(client(input.start, queue), input, input.start, input.staged, () => {
+            started = true;
+          });
+          return Promise.resolve(fresh);
+        },
+        collect: async (input) => {
+          log.push("windows-clean");
+          const root = join(base, "runs", run);
+          const job = { run, build: "windows", round: 1 };
+          const status = { ...job, devices: effects.devices, drivers: 0, unresolved: 0 };
+          for (const [i, key] of (["a", "b"] as const).entries()) {
+            const dir = join(root, "nm-lab-" + key);
+            mkdirSync(dir, { recursive: true });
+            writeFileSync(
+              join(dir, "progress.json"),
+              JSON.stringify({ ...job, key, stage: i ? "restored" : "revoked", bound: effects.devices[i] })
+            );
+            writeFileSync(join(dir, "client.pem"), "fixture");
+          }
+          for (const name of ["server.pem", "verifier-ms"]) writeFileSync(join(root, name), "fixture");
+          const clean = await collectDesktop(client(input.collect, queue), input, {
+            stopped: () => ({ ...status, a: "revoked", b: "restored" }),
+            result: () => ({ ...status, uninstalled: 2, tasks: 0, remaining: 0 }),
+            uninstall: () => Promise.resolve()
+          });
+          return fault === "wrong-clean" ? { ...clean, receipt: input.retired } : clean;
+        }
+      }
+    };
+  }
+  return {
+    signal,
+    link,
+    log,
+    policy,
+    command,
+    dispatch,
+    reopen,
+    ledger,
+    saved: () => saved,
+    init: async () => {
+      const first = await controllerWriter(link, policy, signal).status(command("check"));
+      initializeSoakQueue(control, local, first, monitor);
+    }
+  };
+}
+
+it.each([
+  "complete",
+  "replay",
+  "lost-supply",
+  "lost-reserve",
+  "lost-save",
+  "wrong-stage",
+  "wrong-clean",
+  "lost-finish"
+])("跨机控制端 %s 仅首派并行启动，恢复只核原号与清理证据", { timeout: 30000 }, async (scenario) => {
+  const f = coldController(scenario);
+  await f.init();
+  const runOnce = () => runControllerRound(f.dispatch(f.reopen()));
+  if (scenario === "complete") {
+    expect(await runOnce()).toBe(true);
+    expect(f.log).toEqual([
+      "snapshot",
+      "snapshot",
+      "supply",
+      "check",
+      "open",
+      "snapshot",
+      "reserve",
+      "saved",
+      "snapshot",
+      "stage",
+      "windows-stage",
+      "start",
+      "windows-start",
+      "retire",
+      "collect",
+      "windows-clean",
+      "finish",
+      "query",
+      "snapshot"
+    ]);
+    expect(f.reopen().inspect().completed).toBe(1);
+    return;
+  }
+  await expect(runOnce()).rejects.toThrow();
+  const before = f.log.slice();
+  if (scenario === "replay") {
+    expect(before).toEqual(["snapshot", "snapshot"]);
+    expect(f.ledger.status().batches).toBe(0);
+    return;
+  }
+  expect(f.reopen().inspect().completed).toBe(0);
+  expect(await runOnce()).toBe(false);
+  expect(f.log.slice(before.length)).toEqual(["snapshot"]);
+  expect(f.ledger.status().rounds).toBe(scenario === "lost-supply" ? 0 : 1);
+  if (scenario.startsWith("lost-") && scenario !== "lost-finish")
+    expect(before).not.toContain("windows-stage");
+  expect(before.at(-1)).toBe(
+    {
+      "lost-supply": "supply",
+      "lost-reserve": "reserve",
+      "lost-save": "saved",
+      "wrong-stage": "windows-stage",
+      "wrong-clean": "windows-clean",
+      "lost-finish": "finish"
+    }[scenario]
+  );
+  if (scenario === "lost-finish") {
+    const saved = f.saved();
+    if (!saved) throw Error("missing cleanup");
+    const recovery = f.dispatch(f.reopen());
+    await expect(confirmRound(recovery, { ...saved, desktop: saved.writer })).rejects.toThrow();
+    expect(await confirmRound(recovery, saved)).toBe(true);
+    expect(f.log.slice(before.length)).toEqual(["snapshot", "query", "snapshot"]);
+    expect(f.reopen().inspect().completed).toBe(1);
+  }
+});
+
+function pair() {
+  const { control, base, slot, command, writer, ledger, effects, input, monitor } = emptyPair();
+  initializeSoakQueue(control, local, ledger.status(), monitor);
   const queue = new SoakQueue(
-    root,
+    control,
     () => local,
     () => monitor
   );
