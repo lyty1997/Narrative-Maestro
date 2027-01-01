@@ -5,7 +5,8 @@
  */
 import type * as Os from "node:os";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { SshRegistry } from "@narrative-maestro/shared";
+import { CLI_CONFIG } from "@narrative-maestro/shared";
+import type * as Registry from "../../scripts/remote/registry.ts";
 import { deviceRegistry } from "../../packages/core/src/services/cli-device.ts";
 import { digest } from "../../scripts/native/package.ts";
 import type * as Files from "../../scripts/native/files.ts";
@@ -15,11 +16,13 @@ import type * as System from "../../scripts/remote/system.ts";
 import { removalPlan } from "../../scripts/remote/remove.ts";
 import { writerAddress } from "../../scripts/cross-machine/dedicated.ts";
 import { idleActivity, verifiedRegistry } from "../../scripts/cross-machine/managed-service-registry.ts";
+import { historyRoot, writerVolume } from "../../scripts/cross-machine/managed-writer-volume.ts";
+vi.mock("../../scripts/cross-machine/managed-writer-volume.ts", { spy: true });
 
 const product = vi.hoisted(() => ({
   status: vi.fn<typeof Registration.deviceStatus>(),
   installation: vi.fn(),
-  register: vi.fn<(site: Registration.Installation, next: SshRegistry, key: string) => Promise<void>>(),
+  register: vi.fn<typeof Registry.register>(),
   remove: vi.fn<typeof Remove.clear>(),
   text: vi.fn(),
   ip: vi.fn(),
@@ -76,6 +79,8 @@ beforeEach(() => {
   vi.resetAllMocks();
 });
 function sample() {
+  const volume = { dev: 1n, bsize: 4096n, available: 1024n, freeNodes: 20n };
+  vi.mocked(writerVolume).mockImplementation(() => ({ ...volume }));
   let keys = "";
   let registry = deviceRegistry(JSON.stringify({ transportUid: 910, devices: [] }));
   const read = () => ({
@@ -86,12 +91,19 @@ function sample() {
   });
   product.ip.mockReturnValue({ n: [{ family: "IPv4", address: writerAddress, internal: false }] });
   product.installation.mockImplementation(read);
-  product.text.mockImplementation(() => keys);
+  product.text.mockImplementation((file: string) =>
+    file === CLI_CONFIG ? JSON.stringify(registry) + "\n" : keys
+  );
   product.status.mockResolvedValue(empty);
-  product.register.mockImplementation((site, next, extra) => {
+  product.register.mockImplementation((site, next, extra, _hash, _signal, check) => {
     expect(site).toEqual(read());
+    const previous = JSON.stringify(site.registry) + "\n";
+    const data = JSON.stringify(next) + "\n";
+    for (const part of ["registry", "keys", "publish"] as const)
+      check?.({ part, previous, data, keys: keys + extra });
     keys += extra;
     registry = deviceRegistry(JSON.stringify(next));
+    check?.({ part: "installed", previous, data, keys });
     return Promise.resolve();
   });
   product.remove.mockImplementation((site, id, gate) => {
@@ -104,10 +116,40 @@ function sample() {
   });
   const shutdown = new AbortController();
   const window = new AbortController();
-  const permitted = { signal: shutdown.signal, check: vi.fn() };
+  const permitted = { signal: shutdown.signal, check: vi.fn(), checkPending: vi.fn() };
   const begin = () => verifiedRegistry(pins, run, permitted);
-  return { read, window, begin, permitted, shutdown };
+  return { read, window, begin, permitted, shutdown, volume };
 }
+
+it.each([1, 2])("第 %s 台写入前复查归档卷，禁止先登记再补查", async (position) => {
+  const f = sample();
+  const registry = await f.begin();
+  if (position === 2) await registry.accept(frame(1), f.window.signal);
+  const before = f.read();
+  vi.mocked(writerVolume).mockImplementation((dir) =>
+    dir === historyRoot ? { ...f.volume, dev: 2n, available: 0n } : { ...f.volume }
+  );
+  await expect(registry.accept(frame(position), f.window.signal)).rejects.toThrow();
+  expect(f.read()).toEqual(before);
+  expect(product.remove).not.toHaveBeenCalled();
+});
+
+it.each([1, 2])("退役第 %s 台前重查余量，缺节点时不触发该次禁用或重复移除", async (position) => {
+  const f = sample();
+  const registry = await f.begin();
+  for (const n of [1, 2]) await registry.accept(frame(n), f.window.signal);
+  await registry.freeze(f.permitted);
+  const [first, second] = f.read().registry.devices.map((d) => d.deviceId);
+  if (!first || !second) throw new Error("missing devices");
+  if (position === 2) await registry.remove(first, f.permitted);
+  const before = f.read();
+  f.volume.freeNodes = 2n;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await expect(registry.remove(position === 1 ? first : second, f.permitted)).rejects.toThrow();
+    expect(f.read()).toEqual(before);
+    expect(product.remove).toHaveBeenCalledTimes(position - 1);
+  }
+});
 
 it("无活动 API 才认空登记，归档和登记同时还原不能绕过本机首次核准", async () => {
   const f = sample();

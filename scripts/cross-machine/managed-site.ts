@@ -12,12 +12,16 @@ import { installedSite } from "./managed-site-linux.ts";
 import { withSiteLock } from "./managed-site-lock.ts";
 import { ManagedWriter, type WriterHost } from "./managed-writer.ts";
 import { writerJournal } from "./managed-writer-journal.ts";
+import { checkArchiveSpace, measuredWriterCapacity } from "./managed-writer-space.ts";
 import { inspectWriter, writerTrust, type ConfirmDispatch } from "./managed-writer-release.ts";
 import type { WriterRegistration } from "./managed-writer-retirement.ts";
 
 // 只由固定程序装配。准备端提供自己持有的禁用归档，登记器提供在途和过期状态。
 // 既不能把未读取的状态填成空，也不能让它们代替本机的实际公钥清单和设备登记。
-export interface SiteDrivers extends Omit<WriterHost, "site" | "measure" | "read" | "exclusive"> {
+export interface SiteDrivers extends Omit<
+  WriterHost,
+  "site" | "measure" | "read" | "exclusive" | "capacity"
+> {
   activity(): Pick<WriterRegistration, "history" | "pending" | "disabled" | "expired">;
   halted(): boolean;
   drain(): Promise<void>;
@@ -95,13 +99,17 @@ export async function withManagedSite<T>(
         return { ...actual, history, pending, disabled, expired };
       },
       exclusive,
+      capacity: measuredWriterCapacity,
       prepare: (job, fence) => drivers.prepare(job, { check: fence.check, signal: limit(fence.signal) }),
       launch: (job, fence) => drivers.launch(job, { check: fence.check, signal: limit(fence.signal) }),
       freeze: (run, signal) => drivers.freeze(run, limit(signal)),
       stopped: () => drivers.stopped(),
       remove: (id, signal) => drivers.remove(id, limit(signal)),
       disabledRows: () => drivers.disabledRows(),
-      archive: (rows, expected) => drivers.archive(rows, expected),
+      archive(rows, expected) {
+        checkArchiveSpace(rows);
+        return drivers.archive(rows, expected);
+      },
       audit: (run) => drivers.audit(run),
       release: (run, fence) => drivers.release(run, { check: fence.check, signal: limit(fence.signal) }),
       contain() {

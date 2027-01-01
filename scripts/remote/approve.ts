@@ -26,7 +26,7 @@ import { offer, publicInput, type Ask } from "../native/public-files.ts";
 import { insist, SetupStop } from "./system.ts";
 import { account, authorizedKey } from "./restrictions.ts";
 import type { Installation } from "./installation.ts";
-import { register } from "./registry.ts";
+import { register, type RegistrationCheck } from "./registry.ts";
 
 export function priorAnswer(registry: SshRegistry, request: Transfer<DeviceRequest>) {
   const key = sshFingerprint(request.data.ssh_public_key);
@@ -157,7 +157,8 @@ export async function saveEnrollment(
   request: Transfer<DeviceRequest>,
   response: ReturnType<typeof issueAnswer>,
   hash: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  check?: RegistrationCheck
 ) {
   const data = request.data;
   const device = {
@@ -170,5 +171,5 @@ export async function saveEnrollment(
     ...site.registry,
     devices: [...site.registry.devices, device]
   });
-  await register(site, registry, authorizedKey(data.ssh_public_key), hash, signal);
+  await register(site, registry, authorizedKey(data.ssh_public_key), hash, signal, check);
 }

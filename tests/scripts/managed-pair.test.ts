@@ -57,6 +57,7 @@ import {
   ManagedWriter,
   type WriterHost
 } from "../../scripts/cross-machine/managed-writer.ts";
+import { writerCapacity } from "../../scripts/cross-machine/managed-writer-capacity.ts";
 import { parseHistory, verifyRetention } from "../../scripts/cross-machine/removal-history.ts";
 
 // 只替换 E01 的主机公钥样本，实际实例约束与角色签名仍由原实现核对。
@@ -254,6 +255,7 @@ function machine(base: string, input: ReturnType<typeof candidate>) {
   const file = join(base, "web");
   writeFileSync(file, "web", { mode: 0o400, flag: "wx" });
   const host: WriterHost = {
+    capacity: writerCapacity,
     site: () => ({
       local,
       instance: writerInstance,

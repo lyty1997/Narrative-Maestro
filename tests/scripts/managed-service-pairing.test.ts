@@ -67,7 +67,7 @@ function fixture() {
   const freeze = vi.fn().mockResolvedValue(undefined);
   const registry = { uid: process.getuid?.(), accept, freeze };
   ctl.start.mockResolvedValue(registry);
-  const gate = { signal: cancel.signal, check: vi.fn() };
+  const gate = { signal: cancel.signal, check: vi.fn(), checkPending: vi.fn() };
   let ref: Awaited<ReturnType<typeof openWriterRegistrar>> | undefined;
   async function start() {
     ctl.group = Number(registry.uid);

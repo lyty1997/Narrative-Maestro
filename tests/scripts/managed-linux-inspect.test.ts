@@ -5,7 +5,7 @@
  */
 import type * as Os from "node:os";
 import { beforeEach, expect, test, vi } from "vitest";
-import { CLI_SOCKET } from "@narrative-maestro/shared";
+import { CLI_CONFIG, CLI_SOCKET } from "@narrative-maestro/shared";
 import { pairingSocket } from "../../packages/core/src/pairing/channel.ts";
 import { writerAddress, writerInstance } from "../../scripts/cross-machine/dedicated.ts";
 import { digest } from "../../scripts/native/package.ts";
@@ -13,6 +13,9 @@ import type * as Files from "../../scripts/native/files.ts";
 import type * as Registration from "../../scripts/remote/installation.ts";
 import type * as System from "../../scripts/remote/system.ts";
 import { confirmSnapshot, preparationSnapshot } from "../../scripts/cross-machine/managed-linux-inspect.ts";
+import { historyRoot, writerVolume } from "../../scripts/cross-machine/managed-writer-volume.ts";
+
+vi.mock("../../scripts/cross-machine/managed-writer-volume.ts", { spy: true });
 
 const probe = vi.hoisted(() => ({
   command: vi.fn<(path: string, args: string[]) => string>(),
@@ -72,11 +75,15 @@ function command(file: string, args: string[]) {
   }
 }
 const valid = { uid: 0, gid: 1001, isSocket: () => true, mode: 0o140660 };
+let original: string;
 beforeEach(() => {
   vi.resetAllMocks();
+  original = JSON.stringify(registration.registry) + "\n";
+  vi.mocked(writerVolume).mockReturnValue({ dev: 1n, bsize: 4096n, available: 1024n, freeNodes: 20n });
   probe.ip.mockReturnValue({ nic: [{ family: "IPv4", internal: false, address: writerAddress }] });
   probe.prep.mockReturnValue({ name: "lyty", uid: 1000, gid: 1000, dir: "/home/lyty" });
   probe.text.mockImplementation((file: string) => {
+    if (file === CLI_CONFIG) return original;
     if (file === "/etc/machine-id") return writerInstance.replaceAll("-", "") + "\n";
     if (file === "/etc/narrative-maestro/authorized_keys") return "";
     throw Error("unexpected file");
@@ -84,6 +91,49 @@ beforeEach(() => {
   probe.command.mockImplementation(command);
   probe.hash.mockReturnValue(config.node);
   probe.installation.mockReturnValue(registration);
+});
+
+test("准备时保留原登记的空白和换行，容量与阈值按实长，登记检查点不随排版变化", () => {
+  const snapshot = () => preparationSnapshot(config, vi.fn());
+  const normal = snapshot();
+  expect(normal.capacity.warnings).toEqual([]);
+  for (const size of [838860, 838861, 1048576]) {
+    original = JSON.stringify(registration.registry).padEnd(size - 2, " ") + "\r\n";
+    const next = snapshot();
+    expect(next.checkpoint).toBe(normal.checkpoint);
+    expect(next.capacity.sizes.registry).toBe(size);
+    expect(next.capacity.warnings).toEqual(size >= 838861 ? ["registry"] : []);
+  }
+});
+
+test("准备时仅剩一百块，紧凑登记可通过，原件回退需要一兆时拒绝", () => {
+  vi.mocked(writerVolume).mockReturnValue({ dev: 1n, bsize: 4096n, available: 100n, freeNodes: 4n });
+  const snapshot = () => preparationSnapshot(config, vi.fn());
+  expect(snapshot().capacity.warnings).toEqual([]);
+  original = original.padEnd(1048576);
+  expect(snapshot).toThrow();
+});
+
+test.each(["changed", "unreadable", "over"])("准备复读原登记 %s 时拒绝沿用对象重建容量", (mode) => {
+  if (mode === "changed") original = JSON.stringify({ transportUid: 1003, devices: [] });
+  if (mode === "unreadable") original = "";
+  if (mode === "over") original = original.padEnd(1048577);
+  expect(() => preparationSnapshot(config, vi.fn())).toThrow();
+});
+
+test("准备快照核实登记和归档两个实际目录，归档卷没有节点时停止", () => {
+  const dirs: string[] = [];
+  vi.mocked(writerVolume).mockImplementation((dir) => {
+    dirs.push(dir);
+    return {
+      dev: dir === historyRoot ? 2n : 1n,
+      bsize: 4096n,
+      available: 1024n,
+      freeNodes: dir === historyRoot ? 0n : 10n
+    };
+  });
+  expect(() => preparationSnapshot(config, vi.fn())).toThrow();
+  expect(dirs).toEqual(["/etc/narrative-maestro", "/home/lyty/nm348-lab"]);
 });
 
 test("既有本机登记套接字可保持在位，检查只能观测，不调用登记或注销", () => {

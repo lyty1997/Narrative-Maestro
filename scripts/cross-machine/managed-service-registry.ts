@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { CLI_SOCKET, MachineNameSchema, type SshDevice } from "@narrative-maestro/shared";
 import { pairingSocket } from "../../packages/core/src/pairing/channel.ts";
 import { enrollmentFrame, localHosts, sharedEntries } from "../../packages/core/src/pairing/endpoint.ts";
-import { deviceRequest, enrollment } from "../../packages/core/src/services/cli-device.ts";
+import { deviceRegistry, deviceRequest, enrollment } from "../../packages/core/src/services/cli-device.ts";
 import { checkedBytes, inspect } from "../native/files.ts";
 import { digest } from "../native/package.ts";
 import { issueAnswer, priorAnswer, saveEnrollment } from "../remote/approve.ts";
@@ -19,12 +19,14 @@ import { owner, rootText } from "../remote/system.ts";
 import { writerAddress, writerInstance } from "./dedicated.ts";
 import { guard } from "./lab.ts";
 import { idleInventory } from "./managed-linux-inspect.ts";
-import { writerCapacity, type WriterInventory } from "./managed-writer-capacity.ts";
+import { writerPlan, type WriterInventory } from "./managed-writer-capacity.ts";
+import { checkWriterSpace, measuredWriterCapacity } from "./managed-writer-space.ts";
+import { historyRoot } from "./managed-writer-volume.ts";
 import { parseHistory, referenceHash } from "./removal-history.ts";
 
 // 归档仍归准备账号，管理器只读并校验。应用、普通执行器和远端不可指定路径。
 export function serviceHistory() {
-  const root = "/home/lyty/nm348-lab";
+  const root = historyRoot;
   owner("/home/lyty", true, 1000);
   owner(root, true, 1000, undefined, 0o700);
   const path = root + "/disabled-devices.json";
@@ -70,7 +72,7 @@ function active(fence: LocalCheck) {
 export async function verifiedRegistry(
   pins: { readonly gate: string; readonly hostKey: string },
   run: string,
-  launching: LocalCheck
+  launching: LocalCheck & { readonly checkPending: () => void }
 ) {
   function read(): Current {
     const site = installation(pins.gate);
@@ -85,7 +87,7 @@ export async function verifiedRegistry(
     keys: current.keys,
     history: serviceHistory()
   };
-  writerCapacity(start, run);
+  measuredWriterCapacity(start, run);
   function unchanged() {
     guard(isDeepStrictEqual(read(), current));
     guard(isDeepStrictEqual(serviceHistory(), start.history));
@@ -101,7 +103,7 @@ export async function verifiedRegistry(
   }
 
   let status: Awaited<ReturnType<typeof deviceStatus>> = await online(launching);
-  let frozen = false;
+  let frozen: readonly SshDevice[] | undefined;
   let occupied = false;
   let failed = false;
   async function attempt<T>(operation: () => Promise<T>) {
@@ -132,21 +134,68 @@ export async function verifiedRegistry(
         const fence = { signal: AbortSignal.any([signal, launching.signal]), check: launching.check };
         await online(fence);
         const answer = issueAnswer(site, request, host, MachineNameSchema.parse(hostname()));
-        // writerCapacity 在建库前按两个完整登记预留，在两次写入前均再次预演。
-        writerCapacity(start, run, site.registry.devices);
         active(fence);
         status = undefined;
-        await saveEnrollment(site, request, answer, pins.gate, fence.signal);
+        const admission = site.registry.devices.length;
+        const expectedKeys = keys + authorizedKey(request.data.ssh_public_key);
+        let approved:
+          | {
+              data: string;
+              registry: Installation["registry"];
+              plan: ReturnType<typeof writerPlan>;
+              next: "keys" | "publish" | "installed" | "done";
+            }
+          | undefined;
+        // 从锁内真正待写的字节复算，本次答复必须已经包含在内。等待 API 核对期间
+        // 新登记尚无公钥，不能按空闲安装重读，但仍需复查取消、归档和剩余空间。
+        await saveEnrollment(site, request, answer, pins.gate, fence.signal, (write) => {
+          guard(write.keys === expectedKeys && isDeepStrictEqual(serviceHistory(), start.history));
+          if (write.part === "registry") {
+            guard(!approved);
+            const proposed = deviceRegistry(write.data);
+            const incoming = proposed.devices.at(-1);
+            guard(
+              incoming &&
+                isDeepStrictEqual(proposed, {
+                  ...site.registry,
+                  devices: [...site.registry.devices, incoming]
+                })
+            );
+            const linked = enrollment(incoming);
+            guard(linked?.request.raw === raw && linked.answer.raw === answer.raw);
+            const plan = writerPlan(
+              start,
+              run,
+              proposed.devices,
+              admission === 0 ? write.previous : undefined
+            );
+            const size = plan.admissions[admission];
+            guard(
+              size?.registry === Buffer.byteLength(write.data) && size.keys === Buffer.byteLength(write.keys)
+            );
+            approved = { data: write.data, registry: proposed, plan, next: "keys" };
+          } else {
+            guard(approved?.data === write.data && approved.next === write.part);
+          }
+          if (write.part === "registry" || write.part === "keys") {
+            checkWriterSpace(approved.plan, {
+              admission,
+              part: write.part,
+              previous: Buffer.byteLength(write.previous)
+            });
+          }
+          if (write.part === "registry" || write.part === "installed") {
+            active(fence);
+            if (write.part === "installed") approved.next = "done";
+          } else {
+            launching.checkPending();
+            approved.next = write.part === "keys" ? "publish" : "installed";
+          }
+          return true;
+        });
         const actual = read();
-        const next = actual.site.registry.devices;
-        const added = next.at(-1);
-        guard(added && next.length === site.registry.devices.length + 1);
-        const linked = enrollment(added);
-        guard(linked?.request.raw === raw && linked.answer.raw === answer.raw);
-        const devices = [...site.registry.devices, added];
-        guard(isDeepStrictEqual(actual.site, { ...site, registry: { ...site.registry, devices } }));
-        guard(actual.keys === keys + authorizedKey(request.data.ssh_public_key));
-        writerCapacity(start, run, devices);
+        guard(approved?.next === "done" && actual.keys === expectedKeys);
+        guard(isDeepStrictEqual(actual.site, { ...site, registry: approved.registry }));
         current = actual;
         unchanged();
         active(fence);
@@ -159,7 +208,7 @@ export async function verifiedRegistry(
       return attempt(async () => {
         guard(!frozen && current.site.registry.devices.length === 2);
         status = await online(retiring);
-        frozen = true;
+        frozen = current.site.registry.devices;
       });
     },
     activity: () => {
@@ -178,6 +227,13 @@ export async function verifiedRegistry(
         const plan = removalPlan(site.registry, id, keys);
         guard(!plan.missing.length);
         await online(retiring);
+        const removal = frozen.length - site.registry.devices.length;
+        const projection = writerPlan(start, run, frozen);
+        const size = projection.removals[removal];
+        guard(
+          size?.registry === Buffer.byteLength(plan.data) && size.keys === Buffer.byteLength(plan.remaining)
+        );
+        checkWriterSpace(projection, { removal });
         active(retiring);
         status = undefined;
         await clear(site, id, pins.gate, retiring.signal);

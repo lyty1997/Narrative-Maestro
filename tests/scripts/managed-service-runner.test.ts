@@ -359,6 +359,36 @@ it.runIf(process.platform === "linux").each(["prep-open", "prep-read", "prep-rea
     await expect(f.host.drain()).rejects.toThrow();
   }
 );
+it.each(["clean", "stopped", "history", "busy"] as const)(
+  "实际清卷后 %s 复核归档与退役许可，不再读取已释放的进程",
+  async (fault) => {
+    const f = fixture();
+    await f.phase();
+    const signal = new AbortController();
+    const check = vi.fn(() => {
+      expect(f.host.stopped()).toEqual({ ...f.state, job, completion: proof });
+      signal.signal.throwIfAborted();
+    });
+    f.registrar.drain.mockImplementationOnce(() => {
+      expect(f.tasks.idle()).toBe(true);
+      expect(() => f.tasks.stopped()).toThrow();
+      if (fault === "stopped") signal.abort();
+      if (fault === "history") fixed.history.mockReturnValue(undefined);
+      if (fault === "busy") vi.spyOn(f.tasks, "idle").mockReturnValue(false);
+      return Promise.resolve();
+    });
+    const released = f.host.release(run, { check, signal: signal.signal });
+    if (fault === "clean") await released;
+    else await expect(released).rejects.toThrow();
+    expect(check).toHaveBeenCalled();
+    expect(f.host.idle()).toBe(fault === "clean");
+    expect(f.registrar.drain).toHaveBeenCalledOnce();
+    expect(f.record.releases).toBe(1);
+    await expect(f.release()).rejects.toThrow();
+    expect(f.record.releases).toBe(1);
+  }
+);
+
 it("准备、登记、两端停机、移除摘要、原站正常退出和同次清卷依次各一次", async () => {
   const f = fixture();
   await f.phase();

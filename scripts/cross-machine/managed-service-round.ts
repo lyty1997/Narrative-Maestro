@@ -37,6 +37,7 @@ interface Round {
   readonly input: Launch;
   starting?: Promise<Registrar>;
   registrar?: Registrar;
+  freezing?: boolean;
   retiring?: LocalCheck;
   archived?: string;
 }
@@ -83,7 +84,14 @@ export function writerDrivers(tasks: LocalTasks, local: LocalChecks): SiteDriver
       await tasks.launch(input, launch, async () => {
         guard(checked() === round && !round.starting);
         fence.check();
-        round.starting = openWriterRegistrar(local.pins, input.run, launch, () => {
+        // 登记已落盘但公钥尚未发布时，完整安装校验必然不匹配。
+        // 只复核本机停用标记和持久账本中的原轮次，不能凭未取消的信号放行。
+        const checkPending = () => {
+          launch.signal.throwIfAborted();
+          guard(!round.freezing && !local.halted() && checked() === round);
+          launch.signal.throwIfAborted();
+        };
+        round.starting = openWriterRegistrar(local.pins, input.run, { ...launch, checkPending }, () => {
           local.hold();
         });
         round.registrar = await round.starting;
@@ -94,7 +102,8 @@ export function writerDrivers(tasks: LocalTasks, local: LocalChecks): SiteDriver
     },
     async freeze(run, signal) {
       const round = checked();
-      guard(round.input.run === run && !round.retiring && round.registrar);
+      guard(round.input.run === run && !round.freezing && round.registrar);
+      round.freezing = true;
       const check = () => {
         signal.throwIfAborted();
         guard(checked() === round);
@@ -149,10 +158,17 @@ export function writerDrivers(tasks: LocalTasks, local: LocalChecks): SiteDriver
       guard(round.input.run === run && round.archived && serviceHistory()?.sha256 === round.archived);
       fence.check();
       await tasks.release(run, { check: fence.check, signal: AbortSignal.any([fence.signal, local.signal]) });
-      fence.check();
+      // 清卷前由准备端复核原停机证明。成功返回时任务对象已释放，不能再让
+      // collect 的前置检查读取它。改核仍存活的本轮退役许可、归档和空闲状态。
+      function released() {
+        fence.signal.throwIfAborted();
+        guard(retirement().round === round && !local.halted());
+        guard(tasks.idle() && serviceHistory()?.sha256 === round.archived);
+        fence.signal.throwIfAborted();
+      }
+      released();
       await registrar.drain();
-      fence.check();
-      guard(tasks.idle() && serviceHistory()?.sha256 === round.archived);
+      released();
       current = undefined;
     },
     contain() {

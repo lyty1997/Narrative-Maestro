@@ -7,6 +7,7 @@ import { expect, test, vi } from "vitest";
 import { digest } from "../../scripts/native/package.ts";
 import { writerInstance } from "../../scripts/cross-machine/dedicated.ts";
 import { writerDrivers, type LocalTasks } from "../../scripts/cross-machine/managed-service-round.ts";
+import type { openWriterRegistrar } from "../../scripts/cross-machine/managed-service-pairing.ts";
 import { parseHistory, referenceHash } from "../../scripts/cross-machine/removal-history.ts";
 
 const io = vi.hoisted(() => ({ open: vi.fn(), history: vi.fn() }));
@@ -104,14 +105,16 @@ function fixture() {
     contain: vi.fn(),
     drain: vi.fn().mockResolvedValue(undefined)
   } satisfies LocalTasks;
+  const state = { expired: false, halted: false };
   const drivers = writerDrivers(tasks, {
     signal: stopping.signal,
     check: (original) => {
       expect(original).toBe(run);
+      if (state.expired) throw new Error("expired");
     },
     pins: { gate: "gate", hostKey: "host" },
     idle: () => idle,
-    halted: () => false,
+    halted: () => state.halted,
     hold: vi.fn()
   });
   async function begin() {
@@ -120,8 +123,44 @@ function fixture() {
     await drivers.freeze(run, gate.signal);
     for (const row of rows) await drivers.remove(row.deviceId, gate.signal);
   }
-  return { progress, tasks, registrar, drivers, begin, fence, gate, stopping };
+  return { progress, tasks, registrar, drivers, begin, fence, gate, stopping, state };
 }
+
+test.each(["expired", "halted", "freezing"])(
+  "半安装只核对本轮账本、停用和退役状态，%s 时阻止发布",
+  async (mode) => {
+    const { drivers, fence, state, gate, registrar } = fixture();
+    const full = vi.spyOn(fence, "check");
+    await drivers.prepare(input, fence);
+    await drivers.launch(input, fence);
+    const permit = io.open.mock.calls[0]?.[2] as Parameters<typeof openWriterRegistrar>[2];
+    full.mockClear();
+    expect(() => {
+      permit.checkPending();
+    }).not.toThrow();
+    if (mode === "expired") state.expired = true;
+    if (mode === "halted") state.halted = true;
+    let resume: () => void = () => {
+      throw Error("missing freeze");
+    };
+    registrar.freeze.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resume = resolve;
+      })
+    );
+    const freezing = mode === "freezing" ? drivers.freeze(run, gate.signal) : undefined;
+    try {
+      expect(permit.signal.aborted).toBe(false);
+      expect(() => {
+        permit.checkPending();
+      }).toThrow();
+      expect(full).not.toHaveBeenCalled();
+    } finally {
+      resume();
+      await freezing;
+    }
+  }
+);
 
 test("建库与 API 启动后才开登记，移除、独立归档、正常退出均不能提前删卷", async () => {
   const { drivers, tasks, begin, fence, progress } = fixture();

@@ -45,6 +45,7 @@ import {
   ManagedWriter,
   type WriterHost
 } from "../../scripts/cross-machine/managed-writer.ts";
+import { writerCapacity } from "../../scripts/cross-machine/managed-writer-capacity.ts";
 import { writerReceipt, type ConfirmDispatch } from "../../scripts/cross-machine/managed-writer-release.ts";
 import { digest } from "../../scripts/native/package.ts";
 
@@ -367,6 +368,7 @@ async function rig() {
   const launch = vi.fn(() => Promise.resolve());
   const contain = vi.fn();
   const host: WriterHost = {
+    capacity: writerCapacity,
     site: () => ({
       local: policy,
       instance: writerInstance,

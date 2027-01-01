@@ -30,6 +30,7 @@ import {
   ManagedWriter,
   type WriterHost
 } from "../../scripts/cross-machine/managed-writer.ts";
+import { writerCapacity } from "../../scripts/cross-machine/managed-writer-capacity.ts";
 import { writerJournal } from "../../scripts/cross-machine/managed-writer-journal.ts";
 import {
   loadHistory,
@@ -305,6 +306,7 @@ function lab() {
   };
   let locked = false;
   const host: WriterHost = {
+    capacity: writerCapacity,
     site: () => site,
     idle: () => state.idle,
     measure: (candidate) => {

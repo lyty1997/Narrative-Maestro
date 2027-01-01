@@ -10,7 +10,7 @@ import { candidateId, type SignedLabRecord, type VerifiedLabOperation } from "./
 import { LabLedger, type LedgerClock } from "./lab-ledger.ts";
 import { checkWriterAction, reservationFor, reserveSignedRun } from "./lab-reservation.ts";
 import { cleanupHash, verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
-import { writerCapacity } from "./managed-writer-capacity.ts";
+import type { writerCapacity } from "./managed-writer-capacity.ts";
 import { writerJournal, type WriterSelection } from "./managed-writer-journal.ts";
 import {
   dispatchWindow,
@@ -62,6 +62,7 @@ interface Fence {
 // 全部适配器由固定管理程序装配。准备账号只接收已核实的本轮资源，业务账号只接收普通启动参数。
 // 互斥区与本机登记、过期检查共用。没有命令、路径、脚本或可选用户进入请求。
 export interface WriterHost extends WriterRetirement {
+  capacity: typeof writerCapacity;
   site(): WriterSite;
   idle(): boolean;
   measure(candidate: string): WriterRelease;
@@ -188,7 +189,7 @@ export class ManagedWriter {
     const site = this.host.read();
     assertRegistration(site, op);
     guard(Object.is(this.host.idle(), true));
-    const capacity = writerCapacity(site, op.claim.run);
+    const capacity = this.host.capacity(site, op.claim.run);
     // 旧登记和旧归档一起恢复也可能相互吻合，还须与上一轮独立封存的检查点一致。
     const anchor = baseline(site);
     const { count, last } = this.journal.inventory();

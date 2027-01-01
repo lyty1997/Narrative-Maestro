@@ -18,12 +18,13 @@ import { writerAddress, writerInstance } from "./dedicated.ts";
 import { guard } from "./lab.ts";
 import { checkDedicatedAccounts } from "./managed-site-linux.ts";
 import { writerCapacity, type WriterInventory } from "./managed-writer-capacity.ts";
+import { measuredWriterCapacity } from "./managed-writer-space.ts";
+import { historyRoot as data } from "./managed-writer-volume.ts";
 import { parseHistory } from "./removal-history.ts";
 
 const hash = z.hash("sha256");
 export const preparationPins = z.strictObject({ node: hash, gate: hash, hostKey: hash });
 type Pins = z.infer<typeof preparationPins>;
-const data = "/home/lyty/nm348-lab";
 const node = "/home/nm-lab-writer/nm348-e02-ff2/node-v26.15.1-linux-x64/bin/node";
 
 function readArchive() {
@@ -39,10 +40,10 @@ function readArchive() {
   );
 }
 
-export function idleInventory(site: WriterInventory, registrar: boolean) {
+export function idleInventory(site: WriterInventory, registrar: boolean, measure = writerCapacity) {
   // 容量预演使用等长占位，不能将其登记为运行号。
   const placeholder = (site.history?.run === "0".repeat(24) ? "1" : "0").repeat(24);
-  const capacity = writerCapacity(site, placeholder);
+  const capacity = measure(site, placeholder);
   return {
     registrar,
     removed: site.registry.removed?.length ?? 0,
@@ -100,7 +101,7 @@ export function preparationSnapshot(config: Pins, progress: (step: string) => vo
   const keys = rootText(keysFile, site.login.gid, 0o640);
   const history = readArchive();
   return {
-    ...idleInventory({ registry: site.registry, keys, history }, !!socket),
+    ...idleInventory({ registry: site.registry, keys, history }, !!socket, measuredWriterCapacity),
     socketIdentity: socket ? [socket.dev, socket.ino, socket.ctimeMs] : null
   };
 }

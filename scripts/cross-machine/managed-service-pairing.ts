@@ -43,7 +43,7 @@ async function enroll(socket: Socket, registry: Registry, fence: LocalCheck) {
 export async function openWriterRegistrar(
   pins: Parameters<typeof verifiedRegistry>[0],
   run: string,
-  fence: LocalCheck,
+  fence: Parameters<typeof verifiedRegistry>[2],
   hold: () => void
 ) {
   const registry = await verifiedRegistry(pins, run, fence);

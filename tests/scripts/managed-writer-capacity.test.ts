@@ -8,7 +8,11 @@ import type { SshDevice } from "@narrative-maestro/shared";
 import { sshFingerprint } from "../../packages/core/src/services/cli-device.ts";
 import { digest } from "../../scripts/native/package.ts";
 import { writerInstance } from "../../scripts/cross-machine/dedicated.ts";
-import { checkWriterLimits, writerCapacity } from "../../scripts/cross-machine/managed-writer-capacity.ts";
+import {
+  checkWriterLimits,
+  writerCapacity,
+  writerPlan
+} from "../../scripts/cross-machine/managed-writer-capacity.ts";
 import { authorizedKey } from "../../scripts/remote/restrictions.ts";
 
 const run = "1".repeat(24);
@@ -17,14 +21,15 @@ const limits = { registry: 1048576, keys: 1048576, archive: 2097152, rows: 8192 
 const when = "2026-12-01T10:12:34.000012Z";
 const key = (ch: string) => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA" + ch.repeat(42);
 
-function device(ch: string, number: number): SshDevice {
+function device(ch: string, number: number, padding = ""): SshDevice {
   const uuid = (n: number) => "01957822-8456-7000-8000-" + n.toString().padStart(12, "0");
   const deviceId = uuid(number);
   const request_id = uuid(number + 20);
   const entries = (["codex", "antigravity", "claude_code", "external_agent"] as const).map(
     (assistant, i) => ({ assistant, entryId: uuid(number * 100 + i) })
   );
-  const request =
+  const pad = (text: string) => text + (padding ? padding.repeat(32768 - Buffer.byteLength(text)) : "");
+  const request = pad(
     JSON.stringify(
       {
         v: 2,
@@ -35,8 +40,9 @@ function device(ch: string, number: number): SshDevice {
       },
       null,
       2
-    ) + "\r\n";
-  const answer =
+    ) + "\r\n"
+  );
+  const answer = pad(
     JSON.stringify({
       v: 2,
       device_id: deviceId,
@@ -47,11 +53,91 @@ function device(ch: string, number: number): SshDevice {
       account: "nm-writer",
       host_key: key("C"),
       writer_name: "合成"
-    }) + "\n";
+    }) + "\n"
+  );
   return { deviceId, entries, fingerprint: sshFingerprint(key(ch)), enrollment: { request, answer } };
 }
 
 describe("受管写作机登记与归档容量", () => {
+  it.each([
+    [2300, 2288, 100000, 838860],
+    [2300, 2288, 1000000, 838861],
+    [3135, 3124, 10000, 1048576],
+    [3135, 3124, 100000, 1048577]
+  ] as const)(
+    "混合历史 %i 行、%i 份原申请，UID %i 的登记上界为 %i 字节",
+    (count, full, transportUid, peak) => {
+      const uuid = (n: number) => "01953a00-0000-7051-8800-" + String(n).padStart(12, "0");
+      const rows = Array.from({ length: count }, (_, i) => ({
+        deviceId: uuid(i),
+        fingerprint: "SHA256:" + i.toString(16).padStart(42, "A") + "A",
+        created: when,
+        disabled: when
+      }));
+      const body = { machine: writerInstance, run: "a".repeat(24), rows };
+      const history = { ...body, sha256: digest(JSON.stringify(body)) };
+      const removed = rows.map(({ deviceId, fingerprint }, i) => ({
+        deviceId,
+        fingerprint,
+        ...(i < full ? { request: { id: uuid(i + 30000), sha256: digest(deviceId) } } : {})
+      }));
+      const original = { registry: { transportUid, devices: [], removed }, history, keys: "" };
+      const before = digest(JSON.stringify(original));
+      const check = () => writerCapacity(original, run);
+      if (peak > limits.registry) expect(check).toThrow();
+      else {
+        const result = check();
+        expect(result.sizes.registry).toBe(peak);
+        expect(result.warnings).toEqual(peak >= 838861 ? ["registry"] : []);
+      }
+      expect(digest(JSON.stringify(original))).toBe(before);
+    }
+  );
+
+  it.each([false, true])("两台最大原件按登记与逐次移除顺序核对每次替换，反序 %s", (reverse) => {
+    const first = device("A", 1, "\t");
+    const second = device("B", 2, "\r");
+    const order = reverse ? [second, first] : [first, second];
+    const plan = writerPlan(site, run, order);
+    const config = (devices: SshDevice[], removed?: object[]) =>
+      Buffer.byteLength(JSON.stringify({ transportUid: 1004, devices, removed }) + "\n");
+    const keys = [key("A"), key("B")].map(
+      (s) => 'restrict,command="/usr/local/lib/narrative-maestro/maestro-gate" ' + s + "\n"
+    );
+    if (reverse) keys.reverse();
+    const retired = order.map((d, i) => {
+      if (!d.enrollment) throw Error("missing request");
+      return {
+        deviceId: d.deviceId,
+        fingerprint: d.fingerprint,
+        request: {
+          id: "01957822-8456-7000-8000-0000000000" + String(reverse ? 22 - i : 21 + i),
+          sha256: digest(d.enrollment.request)
+        }
+      };
+    });
+    expect(plan.admissions).toEqual([
+      { registry: config(order.slice(0, 1)), keys: Buffer.byteLength(keys.slice(0, 1).join("")) },
+      { registry: config(order), keys: Buffer.byteLength(keys.join("")) }
+    ]);
+    expect(plan.removals).toEqual([
+      {
+        registry: config(order.slice(1), retired.slice(0, 1)),
+        keys: Buffer.byteLength(keys.slice(1).join(""))
+      },
+      { registry: config([], retired), keys: 0 }
+    ]);
+    for (const added of [[], order.slice(0, 1)]) {
+      const reserved = writerPlan(site, run, added);
+      for (const step of ["admissions", "removals"] as const) {
+        for (const [index, actual] of plan[step].entries()) {
+          expect(reserved[step][index]?.registry).toBeGreaterThanOrEqual(actual.registry);
+          expect(reserved[step][index]?.keys).toBe(actual.keys);
+        }
+      }
+    }
+  });
+
   it.each(["registry", "keys", "archive", "rows"] as const)(
     "独立核对 %s 的八成预警、恰好容纳和超出一单位",
     (name) => {
