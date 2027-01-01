@@ -28,14 +28,14 @@ export const wireRequest = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("finish"), raw, evidence })
 ]);
 export type WireRequest = z.infer<typeof wireRequest>;
-const writer = z.strictObject({ status: ledgerStatus, proof });
-const query = z.strictObject({ nonce, writer });
+export const writerAnswer = z.strictObject({ status: ledgerStatus, proof });
+const query = z.strictObject({ nonce, writer: writerAnswer });
 export const controllerAnswer = z.strictObject({ remainingMs: z.int().positive(), proof });
 const claim = z.strictObject({ fresh: z.boolean(), proof });
 const interactive = z.union([query, claim]);
 const replies = {
   supply: z.strictObject({ candidate: z.hash("sha256"), fresh: z.boolean() }),
-  check: writer,
+  check: writerAnswer,
   stage: interactive,
   start: interactive,
   finish: sample.omit({

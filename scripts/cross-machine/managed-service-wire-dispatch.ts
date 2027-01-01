@@ -7,8 +7,9 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 import { guard } from "./lab.ts";
-import { verifyLabOperation, type LabPolicy } from "./lab-admission.ts";
+import { labPolicy, verifyLabOperation, type LabPolicy } from "./lab-admission.ts";
 import type { ConfirmDispatch } from "./managed-writer-release.ts";
 import type { FramedEntry } from "./managed-service-entry-channel.ts";
 import { dispatchEntry, type EntryRoutes } from "./managed-service-entry-envelope.ts";
@@ -17,6 +18,7 @@ import { sealWorkbench } from "./managed-service-receipt-supply.ts";
 import { servicePaths } from "./managed-service-unit.ts";
 import type { WriterAdmission } from "./managed-service-wire-admission.ts";
 import { controllerAnswer, decodeWire, encodeWire, workbenchLimit } from "./managed-service-wire-format.ts";
+import { verifyLedgerSnapshot } from "./managed-service-wire-status.ts";
 
 type Actions = Parameters<typeof receiptOperations>[0];
 type Routes = EntryRoutes & Partial<Actions>;
@@ -42,6 +44,16 @@ export function wireDispatch(routes: Routes, current: () => LabPolicy, gate: Wri
       return local;
     }
     guard(!receiving);
+    if (request.op === "check") {
+      const local = labPolicy.parse(policy());
+      if (verifyLabOperation(local, raw).action === "check") {
+        const answer = gate.snapshot(raw, request.nonce);
+        verifyLedgerSnapshot(local, raw, request.nonce, answer);
+        guard(isDeepStrictEqual(local, policy()));
+        window.check();
+        return encodeWire(answer);
+      }
+    }
     if (request.op === "supply") {
       guard(gate);
       const op = verifyLabOperation(policy(), raw);

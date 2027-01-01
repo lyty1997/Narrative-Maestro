@@ -5,16 +5,24 @@
  */
 import { once } from "node:events";
 import { createServer } from "node:net";
-import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
+import { initializeLabLedger, LabLedger, type LedgerStatus } from "../../scripts/cross-machine/lab-ledger.ts";
+import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
+import { entryOutput } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
+import { parseHistory } from "../../scripts/cross-machine/removal-history.ts";
+import { baseline } from "../../scripts/cross-machine/managed-writer-retirement.ts";
 import { writerJournal } from "../../scripts/cross-machine/managed-writer-journal.ts";
 import { writerAdmission } from "../../scripts/cross-machine/managed-service-wire-admission.ts";
 import { receiveEntry } from "../../scripts/cross-machine/managed-service-entry-channel.ts";
 import { wireDispatch } from "../../scripts/cross-machine/managed-service-wire-dispatch.ts";
+import {
+  ledgerSnapshotReader,
+  verifyLedgerSnapshot
+} from "../../scripts/cross-machine/managed-service-wire-status.ts";
 import { wireBudget, wireReader } from "../../scripts/cross-machine/managed-service-wire-io.ts";
 import { encodeWire, wireReply } from "../../scripts/cross-machine/managed-service-wire-format.ts";
 import { relayEntry } from "../../scripts/cross-machine/managed-service-wire-relay.ts";
 import { guard } from "../../scripts/cross-machine/lab.ts";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -42,7 +50,12 @@ import {
   verifyLabReceipt,
   type LabAction
 } from "../../scripts/cross-machine/lab-admission.ts";
-import { currentCheck, reservationFor } from "../../scripts/cross-machine/lab-reservation.ts";
+import {
+  checkWriterAction,
+  currentCheck,
+  reservationFor,
+  type WriterCheck
+} from "../../scripts/cross-machine/lab-reservation.ts";
 import { cleanupHash } from "../../scripts/cross-machine/lab-soak.ts";
 import { readSiteRelease } from "../../scripts/cross-machine/managed-site-files.ts";
 import {
@@ -214,6 +227,26 @@ function noUse(): never {
   throw Error("不得提前运行收尾");
 }
 
+function fixtureIdentity(policy = local) {
+  return {
+    local: policy,
+    instance: writerInstance,
+    address: slot.writer,
+    hostKey: slot.hostKey,
+    manager: local.writerManager,
+    runner: local.writerRunner,
+    isolated: true,
+    stopped: false,
+    service: {
+      uid: 1001,
+      gid: 1001,
+      name: slot.linux.user,
+      dir: "/home/" + slot.linux.user,
+      shell: "/usr/sbin/nologin"
+    }
+  };
+}
+
 function rig() {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), "wi-")));
   sandbox.base = base;
@@ -239,23 +272,7 @@ function rig() {
   const launch = vi.fn(() => Promise.resolve());
   const contain = vi.fn();
   const host: WriterHost = {
-    site: () => ({
-      local: policy,
-      instance: writerInstance,
-      address: slot.writer,
-      hostKey: slot.hostKey,
-      manager: local.writerManager,
-      runner: local.writerRunner,
-      isolated: true,
-      stopped: false,
-      service: {
-        uid: 1001,
-        gid: 1001,
-        name: slot.linux.user,
-        dir: "/home/" + slot.linux.user,
-        shell: "/usr/sbin/nologin"
-      }
-    }),
+    site: () => fixtureIdentity(policy),
     idle: () => true,
     measure: (id) => readSiteRelease(base, policy, id),
     read: () => ({
@@ -292,7 +309,8 @@ function rig() {
     ledger.stop();
   });
   const view = vi.fn(() => hash(33));
-  const gate = writerAdmission(local, { inspect: view, hold, ledger, journal });
+  const snapshot = ledgerSnapshotReader(() => host.site(), ledger, roles.writer.privateKey);
+  const gate = writerAdmission(local, { inspect: view, hold, ledger, journal, snapshot });
   gate.recover();
   const routes = wireDispatch(writer, () => policy, gate);
   const target = join(store, candidate);
@@ -307,8 +325,43 @@ function rig() {
     expect(writer.reserve(command("open")).fresh).toBe(true);
     expect(writer.reserve(command("reserve")).fresh).toBe(true);
   };
+  // 此处只模拟写作机完成退役后的本地原件。控制队列不持有本机对象，
+  // 双端收据、查回、结算与新状态须通过与冷启动相同的实际帧往返。
+  function retired() {
+    const ids: [string, string] = [randomUUID(), randomUUID()];
+    ids.sort();
+    const removed = ids.map((deviceId, i) => ({
+      deviceId,
+      fingerprint: "SHA256:" + (i ? "B" : "A") + "A".repeat(42)
+    }));
+    const stamp = "2026-12-01T11:22:33.123456Z";
+    const body = {
+      machine: writerInstance,
+      run: slot.slot,
+      rows: removed.map((ref) => ({ ...ref, created: stamp, disabled: stamp }))
+    };
+    const history = parseHistory(
+      JSON.stringify({ ...body, sha256: digest(JSON.stringify(body)) }),
+      writerInstance
+    );
+    const prior = host.read();
+    const registry = deviceRegistry(JSON.stringify({ ...prior.registry, removed }));
+    const final = { ...prior, registry, history };
+    vi.spyOn(host, "read").mockReturnValue(final);
+    const devices: [string, string] = [digest(slot.slot + ":" + ids[0]), digest(slot.slot + ":" + ids[1])];
+    journal.update(1, staged.requestHash, (row) => {
+      guard(row.running && !row.retire);
+      row.retire = verifyLabOperation(local, command("retire")).commandHash;
+      row.devices = devices;
+      row.archive = baseline(final);
+      row.collect = verifyLabOperation(local, collect).commandHash;
+      row.cleared = true;
+    });
+    return collected(false, devices).desktop;
+  }
   return {
     store,
+    retired,
     target,
     link,
     ledger,
@@ -317,8 +370,10 @@ function rig() {
     root: join(base, "intake"),
     restart() {
       writer.restart();
+      const restarted = new LabLedger(base, 1, now);
       const reopened = writerAdmission(local, {
-        ledger: new LabLedger(base, 1, now),
+        ledger: restarted,
+        snapshot: ledgerSnapshotReader(() => host.site(), restarted, roles.writer.privateKey),
         journal: writerJournal(base, local),
         inspect: view,
         hold
@@ -341,8 +396,8 @@ function rig() {
     }
   };
 }
-function collected(reverse = false) {
-  const common = { devices: [hash(502), hash(503)], stopped: true, remaining: 0, unresolved: 0 };
+function collected(reverse = false, devices = [hash(502), hash(503)]) {
+  const common = { devices, stopped: true, remaining: 0, unresolved: 0 };
   const a = { ...common, production: true, workbench: true, charged: 0, active: 0, archiveVerified: true };
   const b = {
     ...common,
@@ -396,7 +451,8 @@ async function channel(site: Rig) {
   }
   async function dispatch(
     op: "stage" | "start",
-    fault?: "old" | "disconnect" | "early" | "desktop" | "late" | "after-preparation"
+    fault?: "old" | "disconnect" | "early" | "desktop" | "late" | "after-preparation",
+    confirmFor = confirm
   ) {
     const send = new PassThrough(),
       receive = new PassThrough();
@@ -437,7 +493,7 @@ async function channel(site: Rig) {
         if (fault === "disconnect" || (fault === "after-preparation" && site.prepare.mock.calls.length > 0))
           failed.abort();
         if (fault === "late") site.stop();
-        const proof = await confirm(op === "stage" ? stage : start)(received.nonce, received.writer, end);
+        const proof = await confirmFor(op === "stage" ? stage : start)(received.nonce, received.writer, end);
         const reply = encodeWire(proof);
         if (fault === "early") send.write(Buffer.concat([reply, reply]));
         else send.write(fault === "old" && previous ? previous : reply);
@@ -923,5 +979,298 @@ describe.runIf(linux)("当轮动作结算", () => {
     expect(site.journal.inventory().count).toBe(1);
     expect(site.prepare).not.toHaveBeenCalled();
     expect(site.launch).not.toHaveBeenCalled();
+  });
+});
+describe.runIf(linux)("控制端读取写作机账本", () => {
+  it("冷启动仅凭本轮签名 check 和新挑战读取状态，不需要原件且不能代替容量和预扣", async () => {
+    const site = rig();
+    const before = site.ledger.status();
+    const { exchange } = await channel(site);
+    await expect(exchange(command("check"))).rejects.toThrow();
+    const request = { op: "check", raw: raw("check"), nonce: hash(41) };
+    const reply = wireReply("check", await exchange(encodeWire(request)));
+    guard("status" in reply);
+    expect(
+      verifyLabReceipt(local, "writer", reply.proof, verifyLabOperation(local, command("check"))).result
+    ).toBe("done");
+    expect(verifyLedgerSnapshot(local, command("check"), request.nonce, reply)).toEqual(before);
+    await expect(exchange(encodeWire({ ...request, raw: raw("stage") }))).rejects.toThrow();
+    expect(site.ledger.lookup(slot.slot)).toBeUndefined();
+    expect(site.ledger.status()).toEqual(before);
+    expect(readdirSync(site.store)).toEqual([]);
+    expect(readdirSync(site.root)).toEqual([]);
+    expect(site.prepare).not.toHaveBeenCalled();
+    expect(site.launch).not.toHaveBeenCalled();
+  });
+});
+it.runIf(linux)("两端独立目录仅经固定入口完成首轮准备与结算，查回和双端回执均不能替代新状态", async () => {
+  const site = rig();
+  const { exchange, dispatch } = await channel(site);
+  const control = realpathSync.native(mkdtempSync(join(tmpdir(), "ctl-")));
+  onTestFinished(() => {
+    rmSync(control, { recursive: true, force: true });
+  });
+  const monitor = { clock: slot.slot, elapsedMs: 1, healthy: true, humanActions: 0 };
+  const reserve = command("reserve");
+  const snapshot = async () => {
+    const nonce = randomBytes(32).toString("hex");
+    const answer = wireReply("check", await exchange(encodeWire({ op: "check", raw: raw("check"), nonce })));
+    guard("status" in answer);
+    return verifyLedgerSnapshot(local, command("check"), nonce, answer);
+  };
+  const first = await snapshot();
+  initializeSoakQueue(control, local, first, monitor);
+  const reopen = () =>
+    new SoakQueue(
+      control,
+      () => local,
+      () => monitor
+    );
+  const queue = reopen();
+  expect(queue.prepare(reserve, await snapshot())).toBe(true);
+  expect(reopen().prepare(reserve, await snapshot())).toBe(false);
+  expect(wireReply("supply", await exchange(supply, payload))).toEqual({ candidate, fresh: true });
+  expect(await snapshot()).toEqual(first);
+  expect(entryOutput(await exchange(command("check")))).toHaveProperty("warnings");
+  await exchange(command("open"));
+  const debit = entryOutput(await exchange(reserve));
+  guard("proof" in debit && debit.fresh);
+  const pending = await snapshot();
+  expect(queue.dispatch(reserve, debit.proof, pending)).toBe(true);
+  const confirmWithQueue =
+    (bytes: Uint8Array): ConfirmDispatch =>
+    (nonce, writer) =>
+      Promise.resolve(queue.confirm(bytes, nonce, writer, roles.controller.privateKey));
+  expect((await dispatch("stage", undefined, confirmWithQueue)).result).toBe("done");
+  expect((await dispatch("start", undefined, confirmWithQueue)).result).toBe("accepted");
+  const client = site.retired();
+  const writer = entryOutput(await exchange(collect));
+  guard("receipt" in writer);
+  const both = { writer, desktop: client };
+  // 模拟最后一次确认的返回值丢失。新控制对象只能按原号读取回执和新状态。
+  await exchange(encodeWire({ op: "finish", raw: raw("collect"), evidence: both }));
+  const query = command("query");
+  const found = entryOutput(await exchange(query));
+  guard("proof" in found && !found.fresh);
+  const result = { ...both, query, outcome: found.proof };
+  monitor.elapsedMs++;
+  const next = reopen();
+  expect(next.inspect().status).toBe("pending");
+  const final = await snapshot();
+  expect(final).toMatchObject({ rounds: 1, batches: 1, pendingRun: null, activeBatch: null });
+  expect(() => next.complete(collect, result, pending)).toThrow();
+  expect(() => next.complete(collect, { ...result, outcome: debit.proof }, final)).toThrow();
+  expect(() => next.complete(collect, { ...result, desktop: collected(true).desktop }, final)).toThrow();
+  expect(next.inspect().records).toHaveLength(0);
+  expect(next.complete(collect, result, final)).toBe(true);
+  expect(next.complete(collect, result, final)).toBe(false);
+  expect(reopen().inspect().records).toHaveLength(1);
+  expect(await snapshot()).toEqual(final);
+  expect(site.prepare).toHaveBeenCalledOnce();
+  expect(site.launch).toHaveBeenCalledOnce();
+});
+function statusRig() {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "ledger-")));
+  onTestFinished(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+  initializeLabLedger(base, local.generation);
+  const clock = { bootId: randomUUID(), uptimeMs: 50 };
+  const ledger = new LabLedger(base, local.generation, () => clock);
+  const read = ledgerSnapshotReader(() => fixtureIdentity(), ledger, roles.writer.privateKey);
+  const bytes = command("check");
+  const nonce = hash(451);
+  const claim = reservationFor(staged);
+  const get = (challenge = nonce) => verifyLedgerSnapshot(local, bytes, challenge, read(bytes, challenge));
+  return { ledger, clock, claim, read, bytes, nonce, get };
+}
+
+describe("写作机只读状态签名", () => {
+  it("账本未预扣时只证明状态，原命令、实例、代次或本次挑战不符均拒绝", () => {
+    const { ledger, read, bytes, nonce } = statusRig();
+    const expected = ledger.status();
+    const reply = read(bytes, nonce);
+    const op = verifyLabOperation(local, bytes);
+    const proof = verifyLabReceipt(local, "writer", reply.proof, op);
+    expect(proof).toMatchObject({
+      action: "check",
+      result: "done",
+      request: op.requestHash,
+      command: op.commandHash,
+      run: slot.slot,
+      evidence: digest(JSON.stringify(["writer-status-v1", nonce, expected]))
+    });
+    expect(verifyLedgerSnapshot(local, bytes, nonce, reply)).toEqual(expected);
+    const run = id(888);
+    const other = signLabRecord(
+      "controller",
+      { ...requestFields, run, slot: { ...slot, slot: run } },
+      roles.controller.privateKey
+    );
+    const wrong = {
+      ...controller,
+      payload: JSON.stringify({ ...requestFields, slot: { ...slot, windowsB: slot.windows } })
+    };
+    const pairing = signLabRecord(
+      "controller",
+      { ...requestFields, scenario: "pairing" },
+      roles.controller.privateKey
+    );
+    for (const input of [
+      command("query"),
+      stage,
+      start,
+      command("check", other, run),
+      command("check", wrong),
+      command("check", pairing)
+    ])
+      expect(() => verifyLedgerSnapshot(local, input, nonce, reply)).toThrow();
+    for (const p of [
+      { ...local, generation: 2 },
+      { ...local, enabled: false },
+      { ...local, revoked: [candidate] },
+      { ...local, keys: { ...local.keys, writer: local.keys.desktop, desktop: local.keys.writer } }
+    ])
+      expect(() => verifyLedgerSnapshot(p, bytes, nonce, reply)).toThrow();
+    expect(() => verifyLedgerSnapshot(local, bytes, hash(452), reply)).toThrow();
+    expect(ledger.status()).toEqual(expected);
+  });
+  it("在途的 accepted 与状态的 done 不得互用，核对前后均不消耗新轮次", () => {
+    const { ledger, claim, read, nonce, bytes } = statusRig();
+    ledger.openBatch(claim);
+    ledger.reserve(claim);
+    const answer = read(bytes, nonce);
+    const active = checkWriterAction(local, stage, nonce, ledger, roles.writer.privateKey);
+    expect(answer.status).toEqual(active.status);
+    expect(currentCheck(local, staged, nonce, active).status).toEqual(answer.status);
+    expect(() => currentCheck(local, staged, nonce, answer)).toThrow();
+    expect(() => verifyLedgerSnapshot(local, bytes, nonce, active)).toThrow();
+    const op = verifyLabOperation(local, bytes);
+    const evidence = verifyLabReceipt(local, "writer", answer.proof, op).evidence;
+    for (const proof of [
+      writerReceipt(local, op, roles.writer.privateKey, "accepted", evidence),
+      writerReceipt(
+        local,
+        op,
+        roles.writer.privateKey,
+        "done",
+        digest(JSON.stringify([nonce, answer.status]))
+      ),
+      writerReceipt(local, op, roles.writer.privateKey, "done", answer.status.checkpoint),
+      writerReceipt(local, staged, roles.writer.privateKey, "done", evidence),
+      desktop("check", evidence)
+    ])
+      expect(() => verifyLedgerSnapshot(local, bytes, nonce, { ...answer, proof })).toThrow();
+    expect(ledger.status()).toEqual(answer.status);
+  });
+  it("签名覆盖完整状态，字段顺序不影响核验，篡改剩余窗口、停用或漏字段均拒绝", () => {
+    const { ledger, claim, read, nonce, bytes } = statusRig();
+    ledger.openBatch(claim);
+    ledger.reserve(claim);
+    const answer = read(bytes, nonce);
+    const check = (value: unknown) => verifyLedgerSnapshot(local, bytes, nonce, value as WriterCheck);
+    const entries = Object.entries(answer.status);
+    expect(check({ ...answer, status: Object.fromEntries([...entries].reverse()) })).toEqual(answer.status);
+    const changed: LedgerStatus = {
+      generation: 2,
+      batches: 2,
+      rounds: 2,
+      failures: 1,
+      activeBatch: id(99),
+      remainingMs: 1,
+      pendingRun: id(99),
+      stopped: "manual",
+      exhausted: true,
+      checkpoint: hash(99)
+    };
+    for (const key of Object.keys(changed) as (keyof LedgerStatus)[]) {
+      expect(changed[key]).not.toEqual(answer.status[key]);
+      expect(() => check({ ...answer, status: { ...answer.status, [key]: changed[key] } })).toThrow();
+      expect(() =>
+        check({ ...answer, status: Object.fromEntries(entries.filter(([k]) => k !== key)) })
+      ).toThrow();
+    }
+    expect(() => check({ ...answer, version: 2 })).toThrow();
+    expect(() => check({ ...answer, status: { ...answer.status, remaining: 0 } })).toThrow();
+    const status = { ...answer.status, generation: 2 };
+    const proof = writerReceipt(
+      local,
+      verifyLabOperation(local, bytes),
+      roles.writer.privateKey,
+      "done",
+      digest(JSON.stringify(["writer-status-v1", nonce, status]))
+    );
+    expect(() => check({ status, proof })).toThrow();
+  });
+  it("未核准的动作和挑战不能读库，读取期间本机停用或身份变化不得签回执", () => {
+    const { ledger, bytes, nonce } = statusRig();
+    const status = vi.fn(() => ledger.status());
+    const read = ledgerSnapshotReader(() => fixtureIdentity(), { status }, roles.writer.privateKey);
+    for (const bad of ["", nonce.slice(1), "E".repeat(64), nonce + "\n"])
+      expect(() => read(bytes, bad)).toThrow();
+    for (const action of ["stage", "start", "open", "reserve", "query", "stop", "collect", "retire"] as const)
+      expect(() => read(command(action), nonce)).toThrow();
+    expect(() =>
+      ledgerSnapshotReader(() => fixtureIdentity(), { status }, roles.desktop.privateKey)(bytes, nonce)
+    ).toThrow();
+    expect(status).not.toHaveBeenCalled();
+    for (const changed of [{ stopped: true }, { instance: randomUUID() }, { manager: hash(55) }]) {
+      let second = false;
+      const inspect = () => ({ ...fixtureIdentity(), ...(second ? changed : {}) });
+      const delayed = ledgerSnapshotReader(
+        inspect,
+        {
+          status: () => {
+            second = true;
+            return ledger.status();
+          }
+        },
+        roles.writer.privateKey
+      );
+      expect(() => delayed(bytes, nonce)).toThrow();
+    }
+  });
+  it("八小时到期时状态核对沿用写作机时钟，不能刷新原窗口或恢复在途任务", () => {
+    const { clock, ledger, claim, get } = statusRig();
+    ledger.openBatch(claim);
+    ledger.reserve(claim);
+    const first = get();
+    clock.uptimeMs += 8 * 3600000 - 1;
+    expect(get(hash(452))).toEqual({ ...first, remainingMs: 1 });
+    clock.uptimeMs++;
+    const closed = get(hash(453));
+    expect(closed).toMatchObject({
+      stopped: "timeout",
+      batches: 1,
+      rounds: 1,
+      pendingRun: slot.slot,
+      activeBatch: null,
+      remainingMs: 0
+    });
+    expect(get(hash(454))).toEqual(closed);
+    expect(() => ledger.reserve({ ...claim, run: id(700) })).toThrow();
+  });
+  it("最后一批结算后仍可读回耗尽项，不能补开、预扣或重置用量", () => {
+    const { ledger, claim, get } = statusRig();
+    for (let i = 0; i < 12; i++) {
+      const batch = id(i + 80);
+      const row = { ...claim, batch, run: id(i + 120), request: hash(i + 120) };
+      ledger.openBatch(row);
+      ledger.reserve(row);
+      ledger.finish(row, "passed");
+      ledger.closeBatch({ batch, candidate });
+    }
+    const full = get();
+    expect(full).toMatchObject({
+      batches: 12,
+      rounds: 12,
+      exhausted: true,
+      activeBatch: null,
+      pendingRun: null,
+      remainingMs: 0
+    });
+    expect(() => ledger.openBatch(claim)).toThrow();
+    expect(() => ledger.reserve(claim)).toThrow();
+    expect(get(hash(452))).toEqual(full);
   });
 });

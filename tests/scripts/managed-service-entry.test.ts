@@ -245,6 +245,9 @@ async function fixture(
     writeFileSync(join(ctl.base, "policy.json"), pack(local), { mode: 0o400, flag: "wx" });
     // 此组只测旧单清单传输。回读与本轮相同的已收件标识，不允许由这里补发原件。
     service = serveEntry(routes, stop.signal, ready, {
+      snapshot() {
+        throw Error("单清单不能读取账本状态");
+      },
       require(op) {
         expect(op.requestHash).toBe(verifyLabOperation(local, command("stage")).requestHash);
       },

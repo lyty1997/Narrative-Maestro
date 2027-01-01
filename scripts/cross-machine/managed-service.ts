@@ -24,6 +24,7 @@ import { installedSite } from "./managed-site-linux.ts";
 import { inspectWriter } from "./managed-writer-release.ts";
 import { assertRegistration, baseline } from "./managed-writer-retirement.ts";
 import { writerAdmission, type WriterAdmission } from "./managed-service-wire-admission.ts";
+import { ledgerSnapshotReader } from "./managed-service-wire-status.ts";
 
 type Routes = Parameters<Parameters<typeof withManagedSite>[3]>[0];
 
@@ -138,15 +139,21 @@ export async function runWriterManager(fixed: FixedService) {
         // 收件早于普通选版预检。只复用本机权威的身份、空闲与归档核验，不把
         // 未收存的制品假作已验证，也不把本机私钥或驱动对象交给传送入口。
         let installed: ReturnType<typeof installedSite> | undefined;
+        function identity() {
+          permitted();
+          const site = (installed ??= installedSite(base));
+          return { ...site.identity(policy), local: policy, stopped: drivers.halted() };
+        }
         const admission = writerAdmission(policy, {
           ledger,
           journal,
           hold,
+          snapshot: ledgerSnapshotReader(identity, ledger, key),
           inspect(raw, op) {
             permitted();
             const site = (installed ??= installedSite(base));
             guard(!drivers.halted() && drivers.idle() && site.idle());
-            const actual = { ...site.identity(policy), local: policy, stopped: drivers.halted() };
+            const actual = identity();
             guard(!actual.stopped && inspectWriter(actual, key, raw).op.commandHash === op.commandHash);
             const inventory = { ...site.registration(policy), ...drivers.activity() };
             assertRegistration(inventory, op);

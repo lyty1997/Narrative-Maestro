@@ -13,6 +13,7 @@ import {
   type VerifiedLabOperation
 } from "./lab-admission.ts";
 import { ledgerStatus, type LabLedger } from "./lab-ledger.ts";
+import type { WriterCheck } from "./lab-reservation.ts";
 import { acceptanceCount, soakStep } from "./lab-soak.ts";
 import type { writerJournal } from "./managed-writer-journal.ts";
 import { intakeId, intakeRecords } from "./managed-service-wire-records.ts";
@@ -22,6 +23,7 @@ import { servicePaths } from "./managed-service-unit.ts";
 interface Local {
   readonly ledger: Pick<LabLedger, "lookup" | "status">;
   readonly journal: Pick<ReturnType<typeof writerJournal>, "inventory">;
+  snapshot(raw: Uint8Array, nonce: string): WriterCheck;
   // 复用已核准的程序、实例、停用位、空登记和归档原件。返回当前实物的独立检查点。
   inspect(raw: Buffer, op: VerifiedLabOperation): string;
   hold(): void;
@@ -94,6 +96,10 @@ export function writerAdmission(policy: LabPolicy, local: Local) {
     };
   }
   return {
+    snapshot(raw: Uint8Array, nonce: string) {
+      guard(!held);
+      return local.snapshot(raw, nonce);
+    },
     recover() {
       preserve(() => {
         store.recover();
