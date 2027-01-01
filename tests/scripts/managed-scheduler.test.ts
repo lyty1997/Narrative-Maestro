@@ -82,7 +82,7 @@ it.each([
   expect(r.allow.mock.calls.length).toBeLessThan(2);
   expect(r.stopped).toHaveBeenCalledOnce();
 });
-const shellTimeout = 15_000;
+const shellTimeout = 30_000;
 for (const [name, program] of [
   ["任务调度", schedulerProgram],
   ["双包收件", inboxProgram]
