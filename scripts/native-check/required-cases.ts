@@ -350,11 +350,22 @@ const unit = {
     "写作机只读状态签名 最后一批结算后仍可读回耗尽项，不能补开、预扣或重置用量"
   ),
   "scripts/managed-pair": suite(
-    47,
+    53,
     "跨机控制端 complete 仅首派并行启动，恢复只核原号与清理证据",
-    ...["lost-start", "cancelled", "desktop-failed", "queue-stop", "stop-lost", "stop-unreachable"].map(
-      (fault) => "控制端在途 " + fault + " 停止原号且不重发或代签清理"
+    ...["retire", "collect", "desktop"].map(
+      (phase) => "收尾 " + phase + " 已完成但回包前停调度，优先停机且不多做清理"
     ),
+    ...[
+      "lost-start",
+      "cancelled",
+      "desktop-failed",
+      "queue-stop",
+      "stop-lost",
+      "stop-unreachable",
+      "stop-old",
+      "stop-diverged",
+      "stop-closed"
+    ].map((fault) => "控制端在途 " + fault + " 停止原号且不重发或代签清理"),
     ...[
       "replay",
       "unready",

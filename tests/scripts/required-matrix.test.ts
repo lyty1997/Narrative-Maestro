@@ -98,6 +98,8 @@ it.each([
   ],
   ["unit", "managed-pair", "跨机控制端 lost-finish 仅首派并行启动，恢复只核原号与清理证据"],
   ["unit", "managed-pair", "控制端在途 stop-unreachable 停止原号且不重发或代签清理"],
+  ["unit", "managed-pair", "控制端在途 stop-diverged 停止原号且不重发或代签清理"],
+  ["unit", "managed-pair", "收尾 collect 已完成但回包前停调度，优先停机且不多做清理"],
   ["windows", "managed-desktop", "等待签名复核时受管交叉包损坏，receipt 不能交付或启动"],
   ["unit", "managed-service-pipe", "普通子进程经真实私有管道封存到隔离目录并正常退出，原件逐字节核对"],
   ["unit", "managed-service-pipe-io", "独立准备端拒绝 抢先回收，不能靠受管端预检替代"]

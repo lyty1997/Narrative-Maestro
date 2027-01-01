@@ -370,6 +370,7 @@ function emptyPair() {
 function coldController(fault: string) {
   const f = emptyPair();
   const { writer, ledger, host, command, monitor, control, base, slot, effects } = f;
+  const other = ["stop-old", "stop-diverged"].includes(fault) ? emptyPair().writer : undefined;
   const parent = new AbortController();
   const { signal } = parent;
   let signalAccepted!: () => void;
@@ -392,7 +393,13 @@ function coldController(fault: string) {
         const { action } = verifyLabOperation(local, frame);
         log.push(action);
         if (action === "stop" && fault === "stop-unreachable") throw Error("offline");
+        // 同一代次、同一指令，另一份账本已停止。仅验签无法证明当前账本的状态。
+        if (action === "stop" && other) {
+          if (fault === "stop-diverged") await dispatchEntry(frame, writer, policy, abort);
+          return dispatchEntry(frame, other, policy, abort);
+        }
         const result = await dispatchEntry(frame, writer, policy, abort);
+        if (fault === "cancel-" + action) reopen().stop();
         if (action === "stop" && fault === "stop-lost") throw Error("lost");
         if (fault === "lost-reserve" && action === "reserve") throw Error("lost");
         if (fault === "lost-save" && action === "reserve")
@@ -409,6 +416,7 @@ function coldController(fault: string) {
       log.push(packet.op === "check" ? "snapshot" : packet.op);
       switch (packet.op) {
         case "check": {
+          if (fault === "stop-closed" && log.includes("stop")) throw Error("closed");
           const current = encodeWire(snapshot(raw, packet.nonce));
           if (fault === "replay" && old) return old;
           old = current;
@@ -504,14 +512,8 @@ function coldController(fault: string) {
           await confirm(digest(randomUUID()));
           const result = startDesktop(client(input.start, queue), input, input.start, input.staged, vi.fn());
           if (
-            [
-              "desktop-failed",
-              "stop-lost",
-              "stop-unreachable",
-              "queue-stop",
-              "lost-start",
-              "cancelled"
-            ].includes(fault)
+            fault.startsWith("stop-") ||
+            ["desktop-failed", "queue-stop", "lost-start", "cancelled"].includes(fault)
           ) {
             await accepted;
             if (fault === "queue-stop") reopen().stop();
@@ -556,6 +558,7 @@ function coldController(fault: string) {
             result: () => ({ ...status, uninstalled: 2, tasks: 0, remaining: 0 }),
             uninstall: () => Promise.resolve()
           });
+          if (fault === "cancel-desktop") reopen().stop();
           return fault === "wrong-clean" ? { ...clean, receipt: input.retired } : clean;
         }
       }
@@ -579,29 +582,64 @@ function coldController(fault: string) {
   };
 }
 
-it.each(["lost-start", "cancelled", "desktop-failed", "queue-stop", "stop-lost", "stop-unreachable"])(
-  "控制端在途 %s 停止原号且不重发或代签清理",
+it.each([
+  "lost-start",
+  "cancelled",
+  "desktop-failed",
+  "queue-stop",
+  "stop-lost",
+  "stop-unreachable",
+  "stop-old",
+  "stop-diverged",
+  "stop-closed"
+])("控制端在途 %s 停止原号且不重发或代签清理", { timeout: 30000 }, async (scenario) => {
+  const f = coldController(scenario);
+  await f.init();
+  const task = f.dispatch(f.reopen());
+  const failure = runControllerRound(task);
+  if (scenario.startsWith("stop-")) await expect(failure).rejects.toThrow("停机未核实");
+  else await expect(failure).rejects.not.toThrow("停机未核实");
+  expect(f.log.filter((name) => name === "stop")).toHaveLength(1);
+  const delivered = !["stop-unreachable", "stop-old"].includes(scenario);
+  const ack = !["stop-unreachable", "stop-lost"].includes(scenario);
+  // 监听者结束和状态回读并行。分别断言次数，不要求两端按固定顺序完成。
+  const followup = f.log.slice(f.log.indexOf("stop") + 1).filter((event) => event !== "desktop-exit");
+  expect(followup).toEqual(ack ? ["snapshot"] : []);
+  if (["queue-stop", "lost-start", "cancelled"].includes(scenario))
+    expect(f.log.filter((event) => event === "desktop-exit")).toHaveLength(1);
+  expect(f.trace).toEqual(delivered ? ["prepare", "launch", "stop"] : ["prepare", "launch"]);
+  expect(f.ledger.status()).toMatchObject({
+    stopped: delivered ? "manual" : null,
+    rounds: 1,
+    pendingRun: run
+  });
+  expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
+  expect(f.log).not.toContain("retire");
+  expect(f.log).not.toContain("finish");
+});
+
+it.each(["retire", "collect", "desktop"])(
+  "收尾 %s 已完成但回包前停调度，优先停机且不多做清理",
   { timeout: 30000 },
-  async (scenario) => {
-    const f = coldController(scenario);
+  async (phase) => {
+    const f = coldController("cancel-" + phase);
     await f.init();
-    const task = f.dispatch(f.reopen());
-    const failure = runControllerRound(task);
-    if (scenario.startsWith("stop-")) await expect(failure).rejects.toThrow("停机未核实");
-    else await expect(failure).rejects.toThrow();
-    expect(f.log.filter((name) => name === "stop")).toHaveLength(1);
-    if (["queue-stop", "lost-start", "cancelled"].includes(scenario)) expect(f.log).toContain("desktop-exit");
-    expect(f.trace).toEqual(
-      scenario === "stop-unreachable" ? ["prepare", "launch"] : ["prepare", "launch", "stop"]
-    );
-    expect(f.ledger.status()).toMatchObject({
-      stopped: scenario === "stop-unreachable" ? null : "manual",
-      rounds: 1,
-      pendingRun: run
-    });
-    expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
-    expect(f.log).not.toContain("retire");
+    await expect(runControllerRound(f.dispatch(f.reopen()))).rejects.toThrow();
+    expect(f.log.filter((step) => step === "stop")).toHaveLength(1);
     expect(f.log).not.toContain("finish");
+    expect(f.log.includes("windows-clean")).toBe(phase === "desktop");
+    expect(f.trace).toEqual([
+      "prepare",
+      "launch",
+      "freeze",
+      "remove",
+      "remove",
+      "archive",
+      ...(phase === "retire" ? [] : ["release"]),
+      "stop"
+    ]);
+    expect(f.ledger.status()).toMatchObject({ stopped: "manual", pendingRun: run, rounds: 1 });
+    expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
   }
 );
 
@@ -674,10 +712,14 @@ it.each([
       "other-nonce": "challenge",
       reuse: "challenge",
       "no-confirm": "windows-stage",
-      "wrong-clean": "windows-clean",
+      "wrong-clean": "snapshot",
       "lost-finish": "finish"
     }[scenario]
   );
+  if (scenario === "wrong-clean") {
+    expect(before.slice(-3)).toEqual(["windows-clean", "stop", "snapshot"]);
+    expect(f.ledger.status().stopped).toBe("manual");
+  }
   if (scenario === "lost-finish") {
     const recovery = f.dispatch(f.reopen());
     for (const phase of ["reserve", "finish"]) {

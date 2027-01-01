@@ -163,32 +163,54 @@ export async function runControllerRound(site: Dispatch) {
         cancel.abort();
       }
     }, 1000);
-    let retired: SignedLabRecord;
     let desktopExit: Promise<unknown> = Promise.resolve();
+    function trackDesktop<T>(task: Promise<T>) {
+      // 取消只会中止外层等待。留住实际监听者的终态，退出本身不代表完成了回收。
+      desktopExit = Promise.allSettled([task]);
+      return task;
+    }
+    let settlement: CleanupEvidence;
     try {
       pending(true);
       await Promise.all([
         writer.interactive(start, queue, key, { stage, desktop }),
         (async () => {
           pending(true);
-          const started = await writer.desktop(start, queue, key, (confirm) => {
-            const task = site.desktop.start(structuredClone({ ...prepared, start, staged }), signal, confirm);
-            // 取消只会中止外层等待。留住实际监听者的终态，退出本身不代表完成了回收。
-            desktopExit = Promise.allSettled([task]);
-            return task;
-          });
+          const started = await writer.desktop(start, queue, key, (confirm) =>
+            trackDesktop(site.desktop.start(structuredClone({ ...prepared, start, staged }), signal, confirm))
+          );
           guard(Object.is(started, true));
         })()
       ]);
       pending(true);
-      retired = await writer.retire(retire);
+      // 回执可早于下次轮询到达。直至双端原件核实落盘，每一步都要在停机处理范围内重新读队列。
+      const retired = await writer.retire(retire);
+      pending(true);
+      const origin = await writer.collect(collect);
+      pending(true);
+      const client = await whileActive(
+        signal,
+        trackDesktop(
+          site.desktop.collect(
+            structuredClone({ ...prepared, start, retire, retired, collect, writer: origin }),
+            signal
+          )
+        )
+      );
+      const evidence = { writer: origin, desktop: client };
+      verifiedCleanup(pending(true), collect, evidence);
+      receipts.save(evidence, checkpoint);
+      settlement = receipts.read(checkpoint);
+      pending(true);
     } catch (error) {
       clearInterval(watch);
       cancel.abort();
       // 只用开工前固定的同轮停机命令。父信号可能已取消，独立限时核实，不重发、不代签回收。
       const deadline = AbortSignal.timeout(30000);
       const halted = await Promise.allSettled([
-        Promise.resolve().then(() => controllerWriter(site.writer, site.policy, deadline).stop(stop)),
+        Promise.resolve().then(() =>
+          controllerWriter(site.writer, site.policy, deadline).stop(stop, command("check"))
+        ),
         Promise.resolve().then(() => queue.stop("unknown")),
         whileActive(deadline, desktopExit)
       ]);
@@ -197,21 +219,8 @@ export async function runControllerRound(site: Dispatch) {
     } finally {
       clearInterval(watch);
     }
-    pending(true);
-    const origin = await writer.collect(collect);
-    pending(true);
-    const client = await whileActive(
-      signal,
-      site.desktop.collect(
-        structuredClone({ ...prepared, start, retire, retired, collect, writer: origin }),
-        signal
-      )
-    );
-    const evidence = { writer: origin, desktop: client };
-    verifiedCleanup(pending(true), collect, evidence);
-    receipts.save(evidence, checkpoint);
-    pending(true);
-    await writer.finish(collect, receipts.read(checkpoint));
+    // 结算可能已提交。此后的丢包只查回，不能停止下一批或重复退役。
+    await writer.finish(collect, settlement);
     pending(true);
     return await confirmRound({ ...site, command, signal });
   } finally {

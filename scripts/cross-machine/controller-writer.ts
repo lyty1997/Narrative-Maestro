@@ -88,6 +88,17 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
     budget.check();
     return { op, result };
   }
+  async function status(input: Uint8Array) {
+    const budget = wireBudget(parent).normal;
+    const nonce = randomBytes(32).toString("hex");
+    const raw = Buffer.from(input);
+    guard(verifyLabOperation(check(), raw).action === "check");
+    const response = await send({ op: "check", raw: body(raw), nonce });
+    guard("status" in response);
+    const result = verifyLedgerSnapshot(check(), raw, nonce, response);
+    budget.check();
+    return result;
+  }
   async function interactive(
     raw: Uint8Array,
     queue: SoakQueue,
@@ -164,17 +175,7 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
         active = false;
       }
     },
-    async status(input: Uint8Array) {
-      const budget = wireBudget(parent).normal;
-      const nonce = randomBytes(32).toString("hex");
-      const raw = Buffer.from(input);
-      guard(verifyLabOperation(check(), raw).action === "check");
-      const response = await send({ op: "check", raw: body(raw), nonce });
-      guard("status" in response);
-      const result = verifyLedgerSnapshot(check(), raw, nonce, response);
-      budget.check();
-      return result;
-    },
+    status,
     async supply(raw: Uint8Array) {
       const op = verifyLabOperation(check(), raw);
       guard(op.action === "stage");
@@ -197,10 +198,21 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
         );
       return { signed: result.proof, proof };
     },
-    async stop(raw: Uint8Array) {
+    async stop(raw: Uint8Array, read: Uint8Array) {
+      const budget = wireBudget(parent).normal;
       const { op, result } = await legacy(raw, ["stop"]);
       guard("proof" in result && !result.fresh);
-      guard(verifyLabReceipt(check(), "writer", result.proof, op).result === "stopped");
+      const receipt = verifyLabReceipt(check(), "writer", result.proof, op);
+      guard(receipt.result === "stopped");
+      // 同号的旧签名只证明曾经停止。用新挑战核对当前账本，服务已退场时保留待核状态。
+      const request = Buffer.from(read);
+      guard(verifyLabOperation(check(), request).requestHash === op.requestHash);
+      budget.check();
+      const current = await status(request);
+      guard(
+        current.stopped && current.pendingRun === op.claim.run && current.checkpoint === receipt.evidence
+      );
+      budget.check();
     },
     async retire(raw: Uint8Array) {
       const { op, result } = await legacy(raw, ["retire"]);
