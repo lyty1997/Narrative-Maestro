@@ -14,15 +14,23 @@ import {
 } from "./lab-admission.ts";
 import type { SoakQueue } from "./lab-controller.ts";
 import { verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
-import { controllerWriter, type WriterLink } from "./controller-writer.ts";
+import { controllerWriter, type WriterLink, type DesktopChallenge } from "./controller-writer.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
 import type { stageDesktop } from "./managed-desktop.ts";
 import type { collectManagedTasks, startManagedTasks } from "./managed-dispatch.ts";
 
 interface DesktopLink {
   preflight(signal: AbortSignal): Promise<boolean>;
-  stage(input: Parameters<typeof stageDesktop>[1], signal: AbortSignal): Promise<SignedLabRecord>;
-  start(input: Parameters<typeof startManagedTasks>[1], signal: AbortSignal): Promise<boolean>;
+  stage(
+    input: Parameters<typeof stageDesktop>[1],
+    signal: AbortSignal,
+    confirm: DesktopChallenge
+  ): Promise<SignedLabRecord>;
+  start(
+    input: Parameters<typeof startManagedTasks>[1],
+    signal: AbortSignal,
+    confirm: DesktopChallenge
+  ): Promise<boolean>;
   collect(
     input: Parameters<typeof collectManagedTasks>[1],
     signal: AbortSignal
@@ -132,7 +140,9 @@ export async function runControllerRound(site: Dispatch) {
     const prepared = { reserve, stage, reserved };
     const staged = await writer.interactive(stage, queue, key);
     pending(true);
-    const desktop = await whileActive(signal, site.desktop.stage(structuredClone(prepared), signal));
+    const desktop = await writer.desktop(stage, queue, key, (confirm) =>
+      site.desktop.stage(structuredClone(prepared), signal, confirm)
+    );
     const local = pending(true);
     const op = verifyLabOperation(local, stage);
     const proof = verifyLabReceipt(local, "desktop", desktop, op);
@@ -142,9 +152,8 @@ export async function runControllerRound(site: Dispatch) {
       writer.interactive(start, queue, key, { stage, desktop }),
       (async () => {
         pending(true);
-        const started = await whileActive(
-          signal,
-          site.desktop.start(structuredClone({ ...prepared, start, staged }), signal)
+        const started = await writer.desktop(start, queue, key, (confirm) =>
+          site.desktop.start(structuredClone({ ...prepared, start, staged }), signal, confirm)
         );
         guard(Object.is(started, true));
       })()

@@ -394,6 +394,11 @@ function coldController(fault: string) {
       }
       const packet = decodeWire(frame, wireRequest);
       const raw = Buffer.from(JSON.stringify(packet.raw));
+      if (packet.op === "check" && verifyLabOperation(local, raw).action !== "check") {
+        log.push("challenge");
+        const nonce = fault === "other-nonce" ? digest("previous") : packet.nonce;
+        return encodeWire(writer.check(raw, nonce));
+      }
       log.push(packet.op === "check" ? "snapshot" : packet.op);
       switch (packet.op) {
         case "check": {
@@ -468,20 +473,22 @@ function coldController(fault: string) {
           log.push("windows-check");
           return Promise.resolve(fault !== "unready");
         },
-        stage: (input) => {
+        stage: async (input, _signal, confirm) => {
           log.push("windows-stage");
+          const nonce = digest(randomUUID());
+          if (fault !== "no-confirm") await confirm(nonce);
+          if (fault === "reuse") await expect(confirm(nonce)).rejects.toThrow();
           expect(readFileSync(receiptPath("reserve"), "utf8")).toEqual(
             JSON.stringify({ fresh: true, proof: input.reserved })
           );
           const proof = stageDesktop(client(input.stage, queue), input, "sealed");
-          return Promise.resolve(fault === "wrong-stage" ? input.reserved : proof);
+          return fault === "wrong-stage" ? input.reserved : proof;
         },
-        start: (input) => {
+        start: async (input, _signal, confirm) => {
           log.push("windows-start");
-          const fresh = startDesktop(client(input.start, queue), input, input.start, input.staged, () => {
-            started = true;
-          });
-          return Promise.resolve(fresh);
+          started = true;
+          await confirm(digest(randomUUID()));
+          return startDesktop(client(input.start, queue), input, input.start, input.staged, vi.fn());
         },
         collect: async (input) => {
           log.push("windows-clean");
@@ -530,6 +537,9 @@ it.each([
   "complete",
   "replay",
   "unready",
+  "no-confirm",
+  "reuse",
+  "other-nonce",
   "lost-supply",
   "lost-reserve",
   "lost-save",
@@ -554,8 +564,10 @@ it.each([
       "snapshot",
       "stage",
       "windows-stage",
+      "challenge",
       "start",
       "windows-start",
+      "challenge",
       "retire",
       "collect",
       "windows-clean",
@@ -586,7 +598,10 @@ it.each([
       "lost-supply": "supply",
       "lost-reserve": "reserve",
       "lost-save": "reserve",
-      "wrong-stage": "windows-stage",
+      "wrong-stage": "challenge",
+      "other-nonce": "challenge",
+      reuse: "challenge",
+      "no-confirm": "windows-stage",
       "wrong-clean": "windows-clean",
       "lost-finish": "finish"
     }[scenario]

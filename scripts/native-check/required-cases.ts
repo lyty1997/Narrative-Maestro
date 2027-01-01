@@ -275,6 +275,17 @@ const cleanup = suite(
 );
 
 const unit = {
+  "scripts/controller-channel": suite(
+    10,
+    "控制端 stage 必须逐次答复且只在末帧后结束写入",
+    "控制端 start 必须逐次答复且只在末帧后结束写入",
+    "普通单清单先结束写入，再读取一份完整响应",
+    "工作台头和原件严格分离，真实 EOF 后才交付结果",
+    ...["ab", "abcd"].map((payload) => "原件 " + payload + " 与声明长度不同，不接受对端提前成功"),
+    ...["partial", "extra", "aborted", "early"].map(
+      (mode) => "控制端 " + mode + " 响应不完整或错序不返回首份结果"
+    )
+  ),
   "scripts/managed-desktop": suite(
     33,
     "两包共同计入 2 GiB 限额，清单 64 KiB 和每个文件 512 MiB 均不得越界",
@@ -338,11 +349,14 @@ const unit = {
     "写作机只读状态签名 最后一批结算后仍可读回耗尽项，不能补开、预扣或重置用量"
   ),
   "scripts/managed-pair": suite(
-    38,
+    41,
     "跨机控制端 complete 仅首派并行启动，恢复只核原号与清理证据",
     ...[
       "replay",
       "unready",
+      "no-confirm",
+      "reuse",
+      "other-nonce",
       "lost-supply",
       "lost-reserve",
       "lost-save",

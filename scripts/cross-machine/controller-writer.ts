@@ -16,6 +16,8 @@ import {
   type SignedLabRecord
 } from "./lab-admission.ts";
 import type { SoakQueue } from "./lab-controller.ts";
+import type { WriterCheck } from "./lab-reservation.ts";
+import type { ControllerCheck } from "./lab-admission.ts";
 import { cleanupHash, verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
 import { entryEvidence, entryOutput } from "./managed-service-entry-envelope.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
@@ -28,6 +30,9 @@ export interface WriterLink {
   readonly bytes: number;
   exchange(frame: Buffer, signal: AbortSignal, answer?: (frame: Buffer) => Buffer): Promise<Buffer>;
 }
+export type DesktopChallenge = (
+  nonce: string
+) => Promise<{ writer: WriterCheck; controller: ControllerCheck }>;
 function body(raw: Uint8Array) {
   return parseLabRecord(raw, entryEvidence);
 }
@@ -112,6 +117,53 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
   return {
     check,
     interactive,
+    // 168 自己产生挑战。转交同一操作的原件，不能拿账本快照或另一阶段的回答充数。
+    async desktop<T>(
+      input: Uint8Array,
+      queue: SoakQueue,
+      key: KeyObject,
+      execute: (respond: DesktopChallenge) => Promise<T>
+    ) {
+      const raw = Buffer.from(input);
+      const op = verifyLabOperation(check(), raw);
+      guard(op.action === "stage" || op.action === "start");
+      const seen = new Set<string>();
+      let active = true,
+        ready = true,
+        invalid = false;
+      // await 期间允许传送端报告断开或异常帧，恢复时必须读取此刻的状态。
+      function validate(requireIdle: boolean) {
+        guard(active && !invalid && (!requireIdle || ready));
+      }
+      try {
+        const result = await whileActive(
+          parent,
+          execute(async (nonce) => {
+            if (!active || !ready || invalid || seen.has(nonce)) {
+              invalid = true;
+              throw Error("桌面挑战重复、并发或已结束");
+            }
+            ready = false;
+            seen.add(nonce);
+            const budget = wireBudget(parent).normal;
+            const writer = await send({ op: "check", raw: body(raw), nonce });
+            validate(false);
+            guard("status" in writer);
+            const controller = queue.confirm(raw, nonce, writer, key);
+            check();
+            budget.check();
+            ready = true;
+            return { writer, controller };
+          })
+        );
+        check();
+        validate(true);
+        guard(seen.size > 0);
+        return result;
+      } finally {
+        active = false;
+      }
+    },
     async status(input: Uint8Array) {
       const budget = wireBudget(parent).normal;
       const nonce = randomBytes(32).toString("hex");
