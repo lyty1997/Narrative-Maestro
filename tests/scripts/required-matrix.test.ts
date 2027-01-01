@@ -81,6 +81,14 @@ it.each([
     "managed-service-entry-binding",
     "同一旧封存和授权摘要可复核停用、受限接收及回退读回，禁止把未启用当作服务"
   ],
+  ["unit", "managed-writer", "164 受管写作机 等待就绪耗尽原许可，迟到答复不得记为运行中或签回成功"],
+  ["unit", "managed-writer", "164 受管写作机 第 stage 阶段第 4 次等待中换件，不能确认选版或启动"],
+  ["unit", "managed-writer", "164 受管写作机 第 start 阶段第 3 次等待中换件，不能确认选版或启动"],
+  ["unit", "managed-pair", "选版中断 writer-stage-lost 只停一次并等桌面退出，重开不重投"],
+  ["unit", "managed-pair", "选版中断 desktop-stage-lost 只停一次并等桌面退出，重开不重投"],
+  ["unit", "managed-pair", "真实驱动停用拒绝后续快照，保留未核实停机及原号"],
+  ["unit", "long-story-acceptance", "引文和摘要正确仍拦截知情极性"],
+  ["unit", "long-story-acceptance", "第 6 次改稿关系写反，不进入下一次审核"],
   ["unit", "managed-pair", "固定双任务 collect-lost 逐账号核对交付和清理，失败不能重发"],
   ["unit", "managed-service-runner", "登记核验中旧启动意图被替换，不能签回就绪"],
   ["unit", "managed-service-wire-format", "收存结果不能替代 check 回执"],
@@ -103,7 +111,7 @@ it.each([
   ["windows", "managed-desktop", "等待签名复核时受管交叉包损坏，receipt 不能交付或启动"],
   ["unit", "managed-service-pipe", "普通子进程经真实私有管道封存到隔离目录并正常退出，原件逐字节核对"],
   ["unit", "managed-service-pipe-io", "独立准备端拒绝 抢先回收，不能靠受管端预检替代"]
-] as const)("无人值守回归 %s / %s 缺文件、跳过或换名都不可签收", (target, file, name) => {
+] as const)("无人值守回归 %s / %s / %s 缺文件、跳过或换名都不可签收", (target, file, name) => {
   const report = result(target);
   const belongs = (row: { name: string }) => row.name.endsWith(file + ".test.ts");
   expect(() =>
@@ -134,6 +142,53 @@ it("两个平台都要求执行同号查回的网络结束与断流反例", () =
       test.fullName = name;
     }
   }
+});
+
+it("Linux 必测覆盖受管入口、全周期和长篇评分，不能用 Windows 调度专项抵扣", () => {
+  const evidence: Record<string, number> = {
+    "scripts/lab-admission": 40,
+    "scripts/lab-ledger": 18,
+    "scripts/managed-linux-identity": 10,
+    "scripts/managed-linux-inspect": 20,
+    "scripts/managed-service-approval": 27,
+    "scripts/managed-service-entry-policy": 5,
+    "scripts/managed-service-entry": 8,
+    "scripts/managed-service-pairing": 6,
+    "scripts/managed-service-receipt": 42,
+    "scripts/managed-service-registry": 22,
+    "scripts/managed-service-round": 13,
+    "scripts/managed-service-transfer-expiry": 23,
+    "scripts/managed-service-transfer-policy": 49,
+    "scripts/managed-service-transfer": 23,
+    "scripts/managed-service-unit": 11,
+    "scripts/managed-site-linux": 2,
+    "scripts/managed-site-lock": 3,
+    "scripts/managed-site": 20,
+    "scripts/managed-writer-capacity": 13,
+    "scripts/managed-writer": 59,
+    "core/long-story": 6,
+    "core/long-story-acceptance": 25,
+    "scripts/managed-pair": 59,
+    "scripts/managed-writer-space": 5,
+    "scripts/managed-writer-volume": 12,
+    "scripts/managed-service-registry-lock": 11,
+    "scripts/managed-writer-archive": 10,
+    "scripts/required-matrix": 35,
+    "scripts/managed-service-pipe": 72,
+    "scripts/managed-service-runner": 46,
+    "scripts/managed-service-wire": 51
+  };
+  const suites: Record<string, RequiredSuite> = matrices.unit;
+  for (const [file, count] of Object.entries(evidence)) {
+    const suite = suites[file];
+    expect(suite?.minimum, file).toBeGreaterThanOrEqual(count);
+    expect(suite?.names.length, file).toBeGreaterThan(0);
+    expect(suite?.separate, file).toBeUndefined();
+    expect(new Set(suite?.names).size, file).toBe(suite?.names.length);
+    expect(suite?.names.length, file).toBe(count);
+  }
+  expect(suites["scripts/managed-scheduler"]).toBeUndefined();
+  expect(matrices.windows["scripts/managed-scheduler"].minimum).toBeGreaterThanOrEqual(23);
 });
 
 it("仅豁免已列出的异平台对照，M06 双包或 Linux 双向验签未执行不能签收", () => {
