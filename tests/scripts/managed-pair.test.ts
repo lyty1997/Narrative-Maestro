@@ -370,7 +370,12 @@ function emptyPair() {
 function coldController(fault: string) {
   const f = emptyPair();
   const { writer, ledger, host, command, monitor, control, base, slot, effects } = f;
-  const signal = new AbortController().signal;
+  const parent = new AbortController();
+  const { signal } = parent;
+  let signalAccepted!: () => void;
+  const accepted = new Promise<void>((resolve) => {
+    signalAccepted = resolve;
+  });
   const policy = () => local;
   const snapshot = ledgerSnapshotReader(() => host.site(), ledger, keys.writer.privateKey);
   // 安装和写作机准备并行，只有写作机实际进入 launch 才能发生设备登记。
@@ -386,7 +391,9 @@ function coldController(fault: string) {
       if (!frame.subarray(0, header.length).equals(header)) {
         const { action } = verifyLabOperation(local, frame);
         log.push(action);
+        if (action === "stop" && fault === "stop-unreachable") throw Error("offline");
         const result = await dispatchEntry(frame, writer, policy, abort);
+        if (action === "stop" && fault === "stop-lost") throw Error("lost");
         if (fault === "lost-reserve" && action === "reserve") throw Error("lost");
         if (fault === "lost-save" && action === "reserve")
           writeFileSync(receiptPath("reserve"), "incomplete");
@@ -423,9 +430,16 @@ function coldController(fault: string) {
           // 如果控制端等到写作机返回才启动桌面，写作机就不可能等到安装完成。
           await Promise.resolve();
           if (!started) throw Error("waiting for Windows");
-          return encodeWire(
-            await writer.start(raw, Buffer.from(JSON.stringify(packet.stage)), packet.desktop, ask)
+          const response = await writer.start(
+            raw,
+            Buffer.from(JSON.stringify(packet.stage)),
+            packet.desktop,
+            ask
           );
+          signalAccepted();
+          if (fault === "lost-start") throw Error("lost");
+          if (fault === "cancelled") parent.abort();
+          return encodeWire(response);
         }
         case "finish": {
           const result = writer.finish(raw, packet.evidence);
@@ -484,11 +498,42 @@ function coldController(fault: string) {
           const proof = stageDesktop(client(input.stage, queue), input, "sealed");
           return fault === "wrong-stage" ? input.reserved : proof;
         },
-        start: async (input, _signal, confirm) => {
+        start: async (input, active, confirm) => {
           log.push("windows-start");
           started = true;
           await confirm(digest(randomUUID()));
-          return startDesktop(client(input.start, queue), input, input.start, input.staged, vi.fn());
+          const result = startDesktop(client(input.start, queue), input, input.start, input.staged, vi.fn());
+          if (
+            [
+              "desktop-failed",
+              "stop-lost",
+              "stop-unreachable",
+              "queue-stop",
+              "lost-start",
+              "cancelled"
+            ].includes(fault)
+          ) {
+            await accepted;
+            if (fault === "queue-stop") reopen().stop();
+            if (["queue-stop", "lost-start", "cancelled"].includes(fault)) {
+              await new Promise<void>((resolve) => {
+                if (active.aborted) resolve();
+                else
+                  active.addEventListener(
+                    "abort",
+                    () => {
+                      resolve();
+                    },
+                    { once: true }
+                  );
+              });
+              // 收到取消与桌面监听者真正退出是两个时刻。
+              await new Promise((resolve) => setTimeout(resolve, 75));
+              log.push("desktop-exit");
+            }
+            throw Error("desktop failed");
+          }
+          return result;
         },
         collect: async (input) => {
           log.push("windows-clean");
@@ -525,6 +570,7 @@ function coldController(fault: string) {
     dispatch,
     reopen,
     ledger,
+    trace: effects.trace,
     receiptPath,
     init: async () => {
       const first = await controllerWriter(link, policy, signal).status(command("check"));
@@ -532,6 +578,32 @@ function coldController(fault: string) {
     }
   };
 }
+
+it.each(["lost-start", "cancelled", "desktop-failed", "queue-stop", "stop-lost", "stop-unreachable"])(
+  "控制端在途 %s 停止原号且不重发或代签清理",
+  { timeout: 30000 },
+  async (scenario) => {
+    const f = coldController(scenario);
+    await f.init();
+    const task = f.dispatch(f.reopen());
+    const failure = runControllerRound(task);
+    if (scenario.startsWith("stop-")) await expect(failure).rejects.toThrow("停机未核实");
+    else await expect(failure).rejects.toThrow();
+    expect(f.log.filter((name) => name === "stop")).toHaveLength(1);
+    if (["queue-stop", "lost-start", "cancelled"].includes(scenario)) expect(f.log).toContain("desktop-exit");
+    expect(f.trace).toEqual(
+      scenario === "stop-unreachable" ? ["prepare", "launch"] : ["prepare", "launch", "stop"]
+    );
+    expect(f.ledger.status()).toMatchObject({
+      stopped: scenario === "stop-unreachable" ? null : "manual",
+      rounds: 1,
+      pendingRun: run
+    });
+    expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
+    expect(f.log).not.toContain("retire");
+    expect(f.log).not.toContain("finish");
+  }
+);
 
 it.each([
   "complete",

@@ -87,12 +87,17 @@ export async function confirmRound(site: Round) {
 }
 
 interface Dispatch extends Round {
+  command(action: (typeof actions)[number] | "stop"): Uint8Array;
   key: KeyObject;
   desktop: DesktopLink;
 }
 
 export async function runControllerRound(site: Dispatch) {
   const { command, request } = bound(site);
+  // 先固定本轮的停机依据，不能等业务出错后才生成。只读恢复不需要取得停止权。
+  const stop = Buffer.from(site.command("stop"));
+  const halt = verifyLabOperation(site.policy(), stop);
+  guard(halt.action === "stop" && halt.requestHash === request);
   const { queue, key } = site;
   const cancel = new AbortController();
   const signal = AbortSignal.any([site.signal, cancel.signal]);
@@ -147,21 +152,51 @@ export async function runControllerRound(site: Dispatch) {
     const op = verifyLabOperation(local, stage);
     const proof = verifyLabReceipt(local, "desktop", desktop, op);
     guard(proof.result === "done" && proof.evidence === candidateId(op.claim));
-    // 写作机等待桌面安装，桌面等待写作机。任何一端失败即中止对端，不能重发启动。
-    await Promise.all([
-      writer.interactive(start, queue, key, { stage, desktop }),
-      (async () => {
-        pending(true);
-        const started = await writer.desktop(start, queue, key, (confirm) =>
-          site.desktop.start(structuredClone({ ...prepared, start, staged }), signal, confirm)
-        );
-        guard(Object.is(started, true));
-      })()
-    ]);
-    pending(true);
     const retire = command("retire"),
       collect = command("collect");
-    const retired = await writer.retire(retire);
+    // 写作机可在桌面前应答。此时原通道已经关闭，仅取消本地等待不能停止远端业务。
+    // 即使桌面一直没回包，也要看到另一个控制进程写入的停机决定。
+    const watch = setInterval(() => {
+      try {
+        pending(true);
+      } catch {
+        cancel.abort();
+      }
+    }, 1000);
+    let retired: SignedLabRecord;
+    let desktopExit: Promise<unknown> = Promise.resolve();
+    try {
+      pending(true);
+      await Promise.all([
+        writer.interactive(start, queue, key, { stage, desktop }),
+        (async () => {
+          pending(true);
+          const started = await writer.desktop(start, queue, key, (confirm) => {
+            const task = site.desktop.start(structuredClone({ ...prepared, start, staged }), signal, confirm);
+            // 取消只会中止外层等待。留住实际监听者的终态，退出本身不代表完成了回收。
+            desktopExit = Promise.allSettled([task]);
+            return task;
+          });
+          guard(Object.is(started, true));
+        })()
+      ]);
+      pending(true);
+      retired = await writer.retire(retire);
+    } catch (error) {
+      clearInterval(watch);
+      cancel.abort();
+      // 只用开工前固定的同轮停机命令。父信号可能已取消，独立限时核实，不重发、不代签回收。
+      const deadline = AbortSignal.timeout(30000);
+      const halted = await Promise.allSettled([
+        Promise.resolve().then(() => controllerWriter(site.writer, site.policy, deadline).stop(stop)),
+        Promise.resolve().then(() => queue.stop("unknown")),
+        whileActive(deadline, desktopExit)
+      ]);
+      if (halted.some((result) => result.status === "rejected")) throw Error("停机未核实，保留原号及现场");
+      throw error;
+    } finally {
+      clearInterval(watch);
+    }
     pending(true);
     const origin = await writer.collect(collect);
     pending(true);

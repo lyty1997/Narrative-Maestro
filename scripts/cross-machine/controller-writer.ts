@@ -197,6 +197,11 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
         );
       return { signed: result.proof, proof };
     },
+    async stop(raw: Uint8Array) {
+      const { op, result } = await legacy(raw, ["stop"]);
+      guard("proof" in result && !result.fresh);
+      guard(verifyLabReceipt(check(), "writer", result.proof, op).result === "stopped");
+    },
     async retire(raw: Uint8Array) {
       const { op, result } = await legacy(raw, ["retire"]);
       guard(op.action === "retire" && "signature" in result);
