@@ -31,6 +31,7 @@ import {
   type CleanupEvidence
 } from "./lab-soak.ts";
 import { createLabStore, openLabStore } from "./lab-storage.ts";
+import { controllerReceipts } from "./controller-receipts.ts";
 
 const id = owner.shape.run;
 const hash = z.hash("sha256");
@@ -142,12 +143,14 @@ function snapshot(s: State) {
 
 // 先落盘后向外返回。控制进程退出、另一进程接手或响应丢失，均不得重投该派发。
 export class SoakQueue {
+  readonly receipts: ReturnType<typeof controllerReceipts>;
   private readonly store: ReturnType<typeof openLabStore>;
   private readonly local: () => LabPolicy;
   private readonly observe: () => Monitor;
 
   constructor(base: string, policy: () => LabPolicy, observe: () => Monitor) {
     this.store = openLabStore(base, "controller");
+    this.receipts = controllerReceipts(base);
     this.local = policy;
     this.observe = observe;
   }

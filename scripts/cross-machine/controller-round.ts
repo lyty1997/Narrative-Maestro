@@ -20,6 +20,7 @@ import type { stageDesktop } from "./managed-desktop.ts";
 import type { collectManagedTasks, startManagedTasks } from "./managed-dispatch.ts";
 
 interface DesktopLink {
+  preflight(signal: AbortSignal): Promise<boolean>;
   stage(input: Parameters<typeof stageDesktop>[1], signal: AbortSignal): Promise<SignedLabRecord>;
   start(input: Parameters<typeof startManagedTasks>[1], signal: AbortSignal): Promise<boolean>;
   collect(
@@ -60,18 +61,19 @@ function bound(site: Round) {
 }
 
 // 先核对本机保存的双端证据。即使 finish 已落盘而回包丢失，恢复时也没有任何写入口。
-export async function confirmRound(site: Round, evidence: CleanupEvidence) {
+export async function confirmRound(site: Round) {
   const { command, request } = bound(site);
-  const { pending, stop } = site.queue.inspect();
+  const { pending, stop, checkpoint } = site.queue.inspect();
   guard(!stop && pending?.request === request && pending.started !== null);
   const writer = controllerWriter(site.writer, site.policy, site.signal);
   const collect = command("collect"),
     query = command("query");
-  const saved = structuredClone(evidence);
-  verifiedCleanup(writer.check(), collect, saved);
+  const receipts = site.queue.receipts(writer.check(), command("reserve"), collect);
+  receipts.read(checkpoint);
   const outcome = await writer.reserve(query);
   guard(outcome.proof.result === "done");
   const state = await writer.status(command("check"));
+  const saved = receipts.read(checkpoint);
   writer.check();
   return site.queue.complete(collect, { ...saved, query, outcome: outcome.signed }, state);
 }
@@ -79,9 +81,6 @@ export async function confirmRound(site: Round, evidence: CleanupEvidence) {
 interface Dispatch extends Round {
   key: KeyObject;
   desktop: DesktopLink;
-  // 只有本轮原件已持久化并回读成功才能继续，写入结果不明时保留原号。
-  saveReservation(reserved: SignedLabRecord): Promise<void>;
-  saveCleanup(evidence: CleanupEvidence): Promise<void>;
 }
 
 export async function runControllerRound(site: Dispatch) {
@@ -105,6 +104,8 @@ export async function runControllerRound(site: Dispatch) {
     await writer.supply(stage);
     pending(false);
     await writer.preflight(command("check"));
+    pending(false);
+    guard(Object.is(await whileActive(signal, site.desktop.preflight(signal)), true));
     if (before.activeBatch === null) {
       pending(false);
       const opening = await writer.reserve(command("open"));
@@ -121,9 +122,11 @@ export async function runControllerRound(site: Dispatch) {
     }
     pending(false);
     const { signed: reserved } = await writer.reserve(reserve);
-    await whileActive(signal, site.saveReservation(structuredClone(reserved)));
+    const receipts = queue.receipts(pending(false), reserve, command("collect"));
+    const checkpoint = receipts.reserve(reserved);
     const charged = await writer.status(command("check"));
     pending(false);
+    guard(charged.checkpoint === checkpoint);
     guard(queue.dispatch(reserve, reserved, charged));
     pending(true);
     const prepared = { reserve, stage, reserved };
@@ -162,11 +165,11 @@ export async function runControllerRound(site: Dispatch) {
     );
     const evidence = { writer: origin, desktop: client };
     verifiedCleanup(pending(true), collect, evidence);
-    await whileActive(signal, site.saveCleanup(structuredClone(evidence)));
+    receipts.save(evidence, checkpoint);
     pending(true);
-    await writer.finish(collect, evidence);
+    await writer.finish(collect, receipts.read(checkpoint));
     pending(true);
-    return await confirmRound({ ...site, command, signal }, evidence);
+    return await confirmRound({ ...site, command, signal });
   } finally {
     cancel.abort();
   }

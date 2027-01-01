@@ -338,10 +338,11 @@ const unit = {
     "写作机只读状态签名 最后一批结算后仍可读回耗尽项，不能补开、预扣或重置用量"
   ),
   "scripts/managed-pair": suite(
-    37,
+    38,
     "跨机控制端 complete 仅首派并行启动，恢复只核原号与清理证据",
     ...[
       "replay",
+      "unready",
       "lost-supply",
       "lost-reserve",
       "lost-save",

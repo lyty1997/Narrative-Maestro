@@ -29,7 +29,6 @@ import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
 import { confirmRound, runControllerRound } from "../../scripts/cross-machine/controller-round.ts";
 import { controllerWriter, type WriterLink } from "../../scripts/cross-machine/controller-writer.ts";
-import type { CleanupEvidence } from "../../scripts/cross-machine/lab-soak.ts";
 import { dispatchEntry } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
 import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-service-wire-status.ts";
 import {
@@ -378,7 +377,7 @@ function coldController(fault: string) {
   effects.after("launch", effects.connect);
   const log: string[] = [];
   let old: Buffer | undefined;
-  let saved: CleanupEvidence | undefined;
+  const receiptPath = (stage: string) => join(control, "lab-controller", run + "." + stage);
   let started = false;
   // 业务夹具用本机假数据。账本、命令和所有回执走原签名及字节序列化，控制端不接收来宾对象。
   const link: WriterLink = {
@@ -389,6 +388,8 @@ function coldController(fault: string) {
         log.push(action);
         const result = await dispatchEntry(frame, writer, policy, abort);
         if (fault === "lost-reserve" && action === "reserve") throw Error("lost");
+        if (fault === "lost-save" && action === "reserve")
+          writeFileSync(receiptPath("reserve"), "incomplete");
         return result;
       }
       const packet = decodeWire(frame, wireRequest);
@@ -462,18 +463,16 @@ function coldController(fault: string) {
       signal,
       key,
       writer: link,
-      saveReservation: () => {
-        log.push("saved");
-        return fault === "lost-save" ? Promise.reject(Error("lost")) : Promise.resolve();
-      },
-      saveCleanup: (evidence) => {
-        monitor.elapsedMs++;
-        saved = evidence;
-        return Promise.resolve();
-      },
       desktop: {
+        preflight: () => {
+          log.push("windows-check");
+          return Promise.resolve(fault !== "unready");
+        },
         stage: (input) => {
           log.push("windows-stage");
+          expect(readFileSync(receiptPath("reserve"), "utf8")).toEqual(
+            JSON.stringify({ fresh: true, proof: input.reserved })
+          );
           const proof = stageDesktop(client(input.stage, queue), input, "sealed");
           return Promise.resolve(fault === "wrong-stage" ? input.reserved : proof);
         },
@@ -486,6 +485,7 @@ function coldController(fault: string) {
         },
         collect: async (input) => {
           log.push("windows-clean");
+          monitor.elapsedMs++;
           const root = join(base, "runs", run);
           const job = { run, build: "windows", round: 1 };
           const status = { ...job, devices: effects.devices, drivers: 0, unresolved: 0 };
@@ -518,7 +518,7 @@ function coldController(fault: string) {
     dispatch,
     reopen,
     ledger,
-    saved: () => saved,
+    receiptPath,
     init: async () => {
       const first = await controllerWriter(link, policy, signal).status(command("check"));
       initializeSoakQueue(control, local, first, monitor);
@@ -529,6 +529,7 @@ function coldController(fault: string) {
 it.each([
   "complete",
   "replay",
+  "unready",
   "lost-supply",
   "lost-reserve",
   "lost-save",
@@ -546,10 +547,10 @@ it.each([
       "snapshot",
       "supply",
       "check",
+      "windows-check",
       "open",
       "snapshot",
       "reserve",
-      "saved",
       "snapshot",
       "stage",
       "windows-stage",
@@ -575,25 +576,32 @@ it.each([
   expect(f.reopen().inspect().completed).toBe(0);
   expect(await runOnce()).toBe(false);
   expect(f.log.slice(before.length)).toEqual(["snapshot"]);
-  expect(f.ledger.status().rounds).toBe(scenario === "lost-supply" ? 0 : 1);
+  expect(f.ledger.status().rounds).toBe(["lost-supply", "unready"].includes(scenario) ? 0 : 1);
+  if (scenario === "unready") expect(f.ledger.status().batches).toBe(0);
   if (scenario.startsWith("lost-") && scenario !== "lost-finish")
     expect(before).not.toContain("windows-stage");
   expect(before.at(-1)).toBe(
     {
+      unready: "windows-check",
       "lost-supply": "supply",
       "lost-reserve": "reserve",
-      "lost-save": "saved",
+      "lost-save": "reserve",
       "wrong-stage": "windows-stage",
       "wrong-clean": "windows-clean",
       "lost-finish": "finish"
     }[scenario]
   );
   if (scenario === "lost-finish") {
-    const saved = f.saved();
-    if (!saved) throw Error("missing cleanup");
     const recovery = f.dispatch(f.reopen());
-    await expect(confirmRound(recovery, { ...saved, desktop: saved.writer })).rejects.toThrow();
-    expect(await confirmRound(recovery, saved)).toBe(true);
+    for (const phase of ["reserve", "finish"]) {
+      const path = f.receiptPath(phase);
+      const saved = readFileSync(path);
+      writeFileSync(path, saved.subarray(0, saved.length - 1));
+      await expect(confirmRound(recovery)).rejects.toThrow();
+      expect(f.log.slice(before.length)).toEqual(["snapshot"]);
+      writeFileSync(path, saved);
+    }
+    expect(await confirmRound(recovery)).toBe(true);
     expect(f.log.slice(before.length)).toEqual(["snapshot", "query", "snapshot"]);
     expect(f.reopen().inspect().completed).toBe(1);
   }
