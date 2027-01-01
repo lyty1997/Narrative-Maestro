@@ -85,6 +85,7 @@ it.each([
   ["unit", "managed-service-runner", "登记核验中旧启动意图被替换，不能签回就绪"],
   ["unit", "managed-service-wire-format", "收存结果不能替代 check 回执"],
   ["unit", "controller-channel", "控制端 early 响应不完整或错序不返回首份结果"],
+  ["unit", "managed-service-wire", "控制端经逐帧转送与本机套接字结算，末次回执丢失后只读原号和新状态"],
   [
     "unit",
     "managed-service-wire",

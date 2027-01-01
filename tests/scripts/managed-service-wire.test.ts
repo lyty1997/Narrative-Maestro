@@ -7,6 +7,9 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { initializeLabLedger, LabLedger, type LedgerStatus } from "../../scripts/cross-machine/lab-ledger.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
+import { exchangeWriterBytes } from "../../scripts/cross-machine/controller-channel.ts";
+import { controllerWriter, type WriterLink } from "../../scripts/cross-machine/controller-writer.ts";
+import { confirmRound } from "../../scripts/cross-machine/controller-round.ts";
 import { entryOutput } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
 import { parseHistory } from "../../scripts/cross-machine/removal-history.ts";
 import { baseline } from "../../scripts/cross-machine/managed-writer-retirement.ts";
@@ -1003,6 +1006,95 @@ describe.runIf(linux)("控制端读取写作机账本", () => {
     expect(site.launch).not.toHaveBeenCalled();
   });
 });
+// 仅替换 SSH 的两条字节流，使用实际转送、Unix socket、写作机和控制端编解码与持久队列。
+function controllerLink(site: Rig): WriterLink {
+  return {
+    bytes: payload.length,
+    async exchange(frame, signal, answer) {
+      const output = new PassThrough();
+      const input = new PassThrough();
+      const active = AbortSignal.any([site.link.signal, signal, AbortSignal.timeout(10000)]);
+      const source = () => Readable.from([payload.subarray(0, 11), payload.subarray(11)]);
+      const relay = relayEntry(output, input, active, () => {
+        active.throwIfAborted();
+      }).then(() => {
+        input.end();
+      });
+      const request = exchangeWriterBytes({ input, output, payload: source }, frame, active, answer);
+      try {
+        const [result] = await Promise.all([request, relay]);
+        return result;
+      } finally {
+        output.destroy();
+        input.destroy();
+        await Promise.allSettled([request, relay]);
+      }
+    }
+  };
+}
+
+it.runIf(linux)(
+  "控制端经逐帧转送与本机套接字结算，末次回执丢失后只读原号和新状态",
+  { timeout: 30000 },
+  async () => {
+    const site = rig();
+    const { errors } = await channel(site);
+    const control = realpathSync.native(mkdtempSync(join(tmpdir(), "wire-ctl-")));
+    onTestFinished(() => {
+      rmSync(control, { recursive: true, force: true });
+    });
+    const policy = () => local;
+    const signal = site.link.signal;
+    const monitor = { clock: slot.slot, elapsedMs: 1, healthy: true, humanActions: 0 };
+    const reopen = () => new SoakQueue(control, policy, () => monitor);
+    const link = controllerLink(site);
+    const client = controllerWriter(link, policy, signal);
+    const check = command("check"),
+      reserve = command("reserve");
+    initializeSoakQueue(control, local, await client.status(check), monitor);
+    const queue = reopen();
+    expect(queue.prepare(reserve, await client.status(check))).toBe(true);
+    await client.supply(stage);
+    await client.preflight(check);
+    await client.reserve(command("open"));
+    const debit = await client.reserve(reserve);
+    const receipts = queue.receipts(local, reserve, collect);
+    const checkpoint = receipts.reserve(debit.signed);
+    expect(queue.dispatch(reserve, debit.signed, await client.status(check))).toBe(true);
+    const key = roles.controller.privateKey;
+    await client.interactive(stage, queue, key);
+    await client.interactive(start, queue, key, { stage, desktop: desktop("stage") });
+    // 双机业务、退役与清理仍用受控夹具。结算真正落盘后仅丢掉最后一条响应。
+    const proof = site.retired();
+    const evidence = { writer: await client.collect(collect), desktop: proof };
+    receipts.save(evidence, checkpoint);
+    const lost = controllerWriter(
+      {
+        bytes: link.bytes,
+        async exchange(...args) {
+          await link.exchange(...args);
+          throw Error("finish reply lost");
+        }
+      },
+      policy,
+      signal
+    );
+    await expect(lost.finish(collect, receipts.read(checkpoint))).rejects.toThrow("finish reply lost");
+    expect(reopen().inspect().status).toBe("pending");
+    expect(site.ledger.status()).toMatchObject({ rounds: 1, batches: 1, pendingRun: null });
+    monitor.elapsedMs++;
+    const retry = controllerLink(site);
+    const calls = vi.spyOn(retry, "exchange");
+    expect(await confirmRound({ policy, signal, command, writer: retry, queue: reopen() })).toBe(true);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(calls.mock.calls[0]?.[0]).toEqual(command("query"));
+    expect(reopen().inspect().completed).toBe(1);
+    expect(site.prepare).toHaveBeenCalledOnce();
+    expect(site.launch).toHaveBeenCalledOnce();
+    expect(errors).toEqual([]);
+  }
+);
+
 it.runIf(linux)("两端独立目录仅经固定入口完成首轮准备与结算，查回和双端回执均不能替代新状态", async () => {
   const site = rig();
   const { exchange, dispatch } = await channel(site);
