@@ -5,6 +5,9 @@
  */
 
 import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { writerJournal } from "../../scripts/cross-machine/managed-writer-journal.ts";
+import { wireBudget } from "../../scripts/cross-machine/managed-service-wire-io.ts";
 import {
   chmodSync,
   existsSync,
@@ -184,12 +187,11 @@ function desktop(action: LabAction, evidence = candidate) {
   );
 }
 
-function confirm(raw: Uint8Array): ConfirmDispatch {
+function confirm(raw: Uint8Array, remainingMs = 30000): ConfirmDispatch {
   const op = verifyLabOperation(local, raw);
   return (nonce, check, signal) => {
     signal.throwIfAborted();
     const { request } = currentCheck(local, op, nonce, check);
-    const remainingMs = 30000;
     const proof = signLabRecord(
       "command",
       { ...binding, run: slot.slot, request: checkedWindow(request, remainingMs), action: "check" },
@@ -365,7 +367,7 @@ async function rig() {
       b: { account: randomUUID(), tenant: randomUUID() }
     })
   );
-  const launch = vi.fn(() => Promise.resolve());
+  const launch = vi.fn<WriterHost["launch"]>(() => Promise.resolve());
   const contain = vi.fn();
   const host: WriterHost = {
     capacity: writerCapacity,
@@ -428,6 +430,7 @@ async function rig() {
   return {
     ops,
     writer,
+    journal: writerJournal(base, policy),
     link,
     prepare,
     launch,
@@ -512,6 +515,128 @@ describe("164 固定程序核对原操作", () => {
       await expect(r.ops.start(start, stage, proof, confirm(start))).rejects.toThrow();
     expect(r.prepare).not.toHaveBeenCalled();
     expect(r.launch).not.toHaveBeenCalled();
+  });
+  it.each(["选择", "确认", "启动"] as const)(
+    "首帧耗时和%s日志写入合计超时，原事务必须回滚",
+    async (phase) => {
+      const r = await rig();
+      if (phase === "启动") await r.select();
+      const now = performance.now.bind(performance);
+      let offset = 0,
+        writes = 0;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + offset);
+      const prepare = Reflect.get(DatabaseSync.prototype, "prepare");
+      const statement = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+        this: DatabaseSync,
+        sql: string
+      ) {
+        if (sql.startsWith("UPDATE selections SET ") && ++writes === (phase === "确认" ? 2 : 1))
+          offset += 26000;
+        return prepare.call(this, sql);
+      });
+      try {
+        const window = wireBudget(r.link.signal).normal;
+        offset = 5000;
+        const op = receiptOperations(r.writer, r.current, window.signal, window.check);
+        const result =
+          phase === "启动"
+            ? op.start(start, stage, desktop("stage"), confirm(start))
+            : op.stage(stage, confirm(stage));
+        await expect(result).rejects.toThrow();
+        expect(offset).toBe(31000);
+        const saved = r.journal.selected();
+        if (phase === "选择") expect(saved).toBeUndefined();
+        else expect(saved).toMatchObject({ staged: phase === "启动", start: null });
+        expect(r.prepare).not.toHaveBeenCalled();
+        expect(r.launch).not.toHaveBeenCalled();
+      } finally {
+        statement.mockRestore();
+        clock.mockRestore();
+      }
+    }
+  );
+
+  it("最后复核策略期间耗尽更短的控制端许可，登记前拒绝", async () => {
+    const r = await rig();
+    await r.select();
+    const now = performance.now.bind(performance);
+    let offset = 0,
+      checking = false,
+      delivered = false;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + offset);
+    try {
+      const ops = receiptOperations(
+        r.writer,
+        () => {
+          if (checking) offset = 12000;
+          return r.current();
+        },
+        r.link.signal
+      );
+      r.launch.mockImplementationOnce((_input, fence) => {
+        checking = true;
+        fence.check();
+        delivered = true;
+        return Promise.resolve();
+      });
+      await expect(ops.start(start, stage, desktop("stage"), confirm(start, 10000))).rejects.toThrow();
+      expect(offset).toBe(12000);
+      expect(delivered).toBe(false);
+      expect(r.contain).toHaveBeenCalledOnce();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("进入流程前已经消耗的时间也计入登记前的同步检查", async () => {
+    const r = await rig();
+    await r.select();
+    let elapsed = 5000,
+      opened = false;
+    const ops = receiptOperations(
+      r.writer,
+      () => {
+        if (elapsed >= 30000) throw Error("入口期限已到");
+        return r.current();
+      },
+      r.link.signal
+    );
+    r.launch.mockImplementationOnce((_input, fence) => {
+      fence.check();
+      elapsed += 26000;
+      fence.check();
+      opened = true;
+      return Promise.resolve();
+    });
+    await expect(ops.start(start, stage, desktop("stage"), confirm(start))).rejects.toThrow();
+    expect(r.launch).toHaveBeenCalledOnce();
+    expect(opened).toBe(false);
+    expect(r.contain).toHaveBeenCalledOnce();
+  });
+
+  it("启动已取得末次签名，断线后不得再打开尚未交付的登记入口", async () => {
+    const r = await rig();
+    await r.select();
+    const waiting = deferred(),
+      resume = deferred();
+    let opened = false;
+    r.launch.mockImplementationOnce(async (_input, fence) => {
+      waiting.unblock();
+      await resume.until;
+      fence.check();
+      opened = true;
+    });
+    const run = vi.spyOn(r.writer, "start");
+    const rejected = expect(r.begin()).rejects.toThrow();
+    await waiting.until;
+    r.link.abort();
+    await rejected;
+    const tracked: unknown = run.mock.results[0]?.value;
+    resume.unblock();
+    await expect(tracked).rejects.toThrow();
+    expect(opened).toBe(false);
+    expect(r.contain).toHaveBeenCalledOnce();
+    expect(r.query()).toBe("hold");
   });
   it.each(["prepare", "launch"] as const)("在 %s 的真实等待点退出，只回待查，不重投", async (phase) => {
     const r = await rig();

@@ -142,13 +142,17 @@ function round(local: LocalPreparation, initial: WriterSelection, stop: AbortCon
         guard(!job && n === 0 && prior?.run !== run);
         const value = launch.parse(input);
         guard(value.run === run && value.candidate === initial.candidate);
-        fence.check();
-        const result = await exchange({
-          ...common,
-          phase: "prepare",
-          launch: value,
-          previous: prior?.sha256 ?? null
-        });
+        const result = await exchange(
+          {
+            ...common,
+            phase: "prepare",
+            launch: value,
+            previous: prior?.sha256 ?? null
+          },
+          () => {
+            fence.check();
+          }
+        );
         const verified = verifyJob(value, result);
         fence.check();
         job = digest(JSON.stringify(verified));

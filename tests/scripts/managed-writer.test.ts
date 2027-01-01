@@ -7,6 +7,7 @@ import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, readFileSync, openSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it, expect, vi, onTestFinished } from "vitest";
 import type * as Dedicated from "../../scripts/cross-machine/dedicated.ts";
 import { deviceRegistry, enrollment, sshFingerprint } from "../../packages/core/src/services/cli-device.ts";
@@ -658,6 +659,181 @@ describe("164 受管写作机", () => {
     expect(f.ledger.status()).toMatchObject({ rounds: 2, stopped: "manual", pendingRun: task(1, 2).run });
     await expect(f.start()).rejects.toThrow();
     expect(f.trace).toEqual([...before, "contain"]);
+  });
+  it.each([
+    ["stage", 1],
+    ["stage", 2],
+    ["stage", 3],
+    ["stage", 4],
+    ["start", 1],
+    ["start", 2],
+    ["start", 3]
+  ] as const)("第 %s 阶段第 %i 次等待中换件，不能确认选版或启动", async (action, at) => {
+    const f = lab();
+    f.dispatch();
+    if (action === "start") await f.stage();
+    const measure = f.host.measure.bind(f.host);
+    const ask = f.confirm(action);
+    let count = 0;
+    const confirm: typeof ask = async (...args) => {
+      const answer = await ask(...args);
+      if (++count === at) f.host.measure = () => measure(task(0, 2).candidate);
+      return answer;
+    };
+    const perform = () =>
+      action === "stage"
+        ? f.service.stage(f.raw(action), confirm)
+        : f.service.start(f.raw(action), f.raw("stage"), task().desktop("stage"), confirm);
+    await expect(perform()).rejects.toThrow();
+    expect(count).toBe(at);
+    expect(f.trace).not.toContain("launch");
+    if (action === "stage" || at < 3) expect(f.trace).not.toContain("prepare");
+    if (action === "stage" && at <= 2) expect(f.journal.selected()).toBeUndefined();
+    expect(f.ledger.status()).toMatchObject({ rounds: 1, pendingRun: task().run });
+    expect(f.ledger.lookup(task().run)?.outcome).toBeNull();
+  });
+  it.each(["就绪前", "就绪后"])("登记%s须区分启动截止与整轮的业务期限", async (when) => {
+    const f = lab();
+    f.dispatch();
+    await f.stage();
+    const launch = f.host.launch.bind(f.host);
+    const original = performance.now.bind(performance);
+    let offset = 0;
+    const monotonic = vi.spyOn(performance, "now").mockImplementation(() => original() + offset);
+    let register: (() => void) | undefined;
+    try {
+      f.host.launch = async (input, fence) => {
+        await launch(input, fence);
+        register = () => {
+          fence.check();
+        };
+        if (when === "就绪前") offset = 30001;
+        register();
+        f.trace.push("registration");
+      };
+      if (when === "就绪前") {
+        await expect(f.start()).rejects.toThrow();
+        expect(f.trace).toEqual(["prepare", "launch", "contain"]);
+        expect(f.journal.selected()?.running).toBe(false);
+      } else {
+        await f.start();
+        offset = 30001;
+        if (!register) throw Error("未启动登记");
+        expect(register).not.toThrow();
+        expect(f.trace).toEqual(["prepare", "launch", "registration"]);
+      }
+    } finally {
+      monotonic.mockRestore();
+    }
+  });
+  it.each(["选版", "启动"] as const)(
+    "%s在最后一次写日志时跨过许可截止，事务回滚且不得签回",
+    async (phase) => {
+      const f = lab();
+      f.dispatch();
+      if (phase === "启动") await f.stage();
+      const now = performance.now.bind(performance);
+      let writes = 0,
+        offset = 0;
+      const monotonic = vi.spyOn(performance, "now").mockImplementation(() => now() + offset);
+      const prepare = Reflect.get(DatabaseSync.prototype, "prepare");
+      // 实际 SQLite 更新，只有本次拟提交的最后一步消耗完剩余时间。
+      const statement = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+        this: DatabaseSync,
+        sql: string
+      ) {
+        if (sql.startsWith("UPDATE selections SET ") && ++writes === (phase === "选版" ? 2 : 3))
+          offset = 30001;
+        return prepare.call(this, sql);
+      });
+      try {
+        await expect(phase === "选版" ? f.stage() : f.start()).rejects.toThrow();
+        expect(offset).toBe(30001);
+        const saved = f.journal.selected();
+        expect(saved?.staged).toBe(phase === "启动");
+        expect(saved?.running).toBe(false);
+        expect(f.ledger.status()).toMatchObject({ stopped: "manual", pendingRun: task().run, rounds: 1 });
+      } finally {
+        statement.mockRestore();
+        monotonic.mockRestore();
+      }
+    }
+  );
+  it.each(["准备超时", "准备换件", "登记换件"])(
+    "内部交付前%s，原件或许可不符时不得越过本次检查",
+    async (fault) => {
+      const f = lab();
+      f.dispatch();
+      await f.stage();
+      const now = performance.now.bind(performance);
+      let offset = 0;
+      const monotonic = vi.spyOn(performance, "now").mockImplementation(() => now() + offset);
+      const measure = f.host.measure.bind(f.host);
+      let delivered = false;
+      let injected = false;
+      function deliver(fence: { check(): void }) {
+        injected = true;
+        if (fault === "准备超时") offset = 30001;
+        else f.host.measure = () => measure(task(0, 2).candidate);
+        fence.check();
+        delivered = true;
+      }
+      const prepare = f.host.prepare.bind(f.host);
+      const launch = f.host.launch.bind(f.host);
+      try {
+        f.host.prepare = (input, fence) => {
+          if (fault !== "登记换件") deliver(fence);
+          return prepare(input, fence);
+        };
+        f.host.launch = async (input, fence) => {
+          await launch(input, fence);
+          if (fault === "登记换件") deliver(fence);
+        };
+        await expect(f.start()).rejects.toThrow();
+        expect(injected).toBe(true);
+        expect(delivered).toBe(false);
+        expect(f.journal.selected()?.running).toBe(false);
+        expect(f.ledger.status()).toMatchObject({ stopped: "manual", pendingRun: task().run, rounds: 1 });
+      } finally {
+        monotonic.mockRestore();
+      }
+    }
+  );
+  it("等待就绪耗尽原许可，迟到答复不得记为运行中或签回成功", async () => {
+    const f = lab();
+    f.dispatch();
+    await f.stage();
+    const launch = f.host.launch.bind(f.host);
+    const original = performance.now.bind(performance);
+    let offset = 0;
+    const monotonic = vi.spyOn(performance, "now").mockImplementation(() => original() + offset);
+    try {
+      f.host.launch = async (...args) => {
+        await launch(...args);
+        offset = 30001;
+      };
+      await expect(f.start()).rejects.toThrow();
+      expect(f.trace).toEqual(["prepare", "launch", "contain"]);
+      expect(f.journal.selected()?.running).toBe(false);
+      expect(f.ledger.lookup(task().run)?.outcome).toBeNull();
+    } finally {
+      monotonic.mockRestore();
+    }
+  });
+  it("启动就绪回包前换件，不把运行中记入日志，停止并保留原号", async () => {
+    const f = lab();
+    f.dispatch();
+    await f.stage();
+    const launch = f.host.launch.bind(f.host);
+    const measure = f.host.measure.bind(f.host);
+    f.host.launch = async (...args) => {
+      await launch(...args);
+      f.host.measure = () => measure(task(0, 2).candidate);
+    };
+    await expect(f.start()).rejects.toThrow();
+    expect(f.trace).toEqual(["prepare", "launch", "contain"]);
+    expect(f.journal.selected()?.running).toBe(false);
+    expect(f.ledger.status()).toMatchObject({ rounds: 1, pendingRun: task().run });
   });
   it("只替换已封存的工作台原件，清单本身未动，仍阻止建库", async () => {
     const f = lab();

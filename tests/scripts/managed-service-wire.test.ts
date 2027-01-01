@@ -273,7 +273,7 @@ function rig() {
       b: { account: randomUUID(), tenant: randomUUID() }
     })
   );
-  const launch = vi.fn(() => Promise.resolve());
+  const launch = vi.fn<WriterHost["launch"]>(() => Promise.resolve());
   const contain = vi.fn();
   const host: WriterHost = {
     capacity: writerCapacity,
@@ -430,7 +430,9 @@ type Rig = ReturnType<typeof rig>;
 async function channel(site: Rig) {
   const errors: unknown[] = [];
   const tasks: Promise<void>[] = [];
+  let peer: Readable | undefined;
   const server = createServer({ pauseOnConnect: true, allowHalfOpen: true }, (socket) => {
+    peer = socket;
     const job = receiveEntry(socket, 911, site.link.signal, site.routes.legacy, site.routes.framed);
     tasks.push(
       job.catch((error: unknown) => {
@@ -456,13 +458,38 @@ async function channel(site: Rig) {
   }
   async function dispatch(
     op: "stage" | "start",
-    fault?: "old" | "disconnect" | "early" | "desktop" | "late" | "after-preparation",
-    confirmFor = confirm
+    fault?:
+      | "old"
+      | "disconnect"
+      | "early"
+      | "desktop"
+      | "late"
+      | "after-preparation"
+      | "eof-prepare"
+      | "eof-launch",
+    confirmFor = confirm,
+    duringLaunch?: (remote: PassThrough, local: Readable) => void
   ) {
     const send = new PassThrough(),
       receive = new PassThrough();
     const failed = new AbortController();
     const end = AbortSignal.any([site.link.signal, failed.signal, AbortSignal.timeout(5000)]);
+    if (duringLaunch) {
+      site.launch.mockImplementationOnce(async (_input, fence) => {
+        const socket = peer;
+        guard(socket);
+        fence.check();
+        const lost = once(socket, "end", { signal: AbortSignal.timeout(500) });
+        duringLaunch(send, socket);
+        // 半关闭须送达服务。旧路径未观察读端时也要继续真正的登记检查，不能靠超时制造拒绝。
+        await lost.catch((err: unknown) => {
+          if (!(err instanceof Error && err.name === "AbortError")) throw err;
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        fence.check();
+        opened();
+      });
+    }
     const task = relayEntry(send, receive, end, () => {
       end.throwIfAborted();
     });
@@ -500,7 +527,9 @@ async function channel(site: Rig) {
         if (fault === "late") site.stop();
         const proof = await confirmFor(op === "stage" ? stage : start)(received.nonce, received.writer, end);
         const reply = encodeWire(proof);
-        if (fault === "early") send.write(Buffer.concat([reply, reply]));
+        if ((fault === "eof-prepare" && nonces.size === 2) || (fault === "eof-launch" && nonces.size === 3))
+          send.end(reply);
+        else if (fault === "early") send.write(Buffer.concat([reply, reply]));
         else send.write(fault === "old" && previous ? previous : reply);
         previous = reply;
       }
@@ -511,7 +540,8 @@ async function channel(site: Rig) {
       await Promise.allSettled([complete]);
     }
   }
-  return { errors, exchange, dispatch };
+  const opened = vi.fn();
+  return { errors, exchange, dispatch, opened };
 }
 
 const linux = process.platform === "linux";
@@ -552,6 +582,45 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
     ).toBe("hold");
     expect(site.ledger.status()).toMatchObject({ rounds: 1, pendingRun: slot.slot });
   });
+
+  it.each(["eof-prepare", "eof-launch"] as const)("合法应答同批结束 %s 不得继续交付", async (fault) => {
+    const site = rig();
+    await site.upload();
+    site.reserve();
+    const { dispatch } = await channel(site);
+    await dispatch("stage");
+    await expect(dispatch("start", fault)).rejects.toThrow();
+    await vi.waitFor(() => {
+      expect(site.contain).toHaveBeenCalledOnce();
+    });
+    expect(site.prepare).toHaveBeenCalledTimes(fault === "eof-prepare" ? 0 : 1);
+    expect(site.launch).not.toHaveBeenCalled();
+    expect(site.journal.inventory().last?.running).toBe(false);
+  });
+
+  it.each(["local-eof", "relay-eof", "relay-error"] as const)(
+    "最后一次确认后 %s 未交付的登记必须停止，不能留下运行态",
+    async (fault) => {
+      const site = rig();
+      await site.upload();
+      site.reserve();
+      const { dispatch, opened } = await channel(site);
+      await dispatch("stage");
+      const launched = dispatch("start", undefined, confirm, (remote, local) => {
+        if (fault === "local-eof") local.push(null);
+        else if (fault === "relay-eof") remote.end();
+        else remote.destroy(Error("测试链路结束"));
+      });
+      await expect(launched).rejects.toThrow();
+      await vi.waitFor(() => {
+        expect(site.contain).toHaveBeenCalledOnce();
+      });
+      expect(site.launch).toHaveBeenCalledOnce();
+      expect(opened).not.toHaveBeenCalled();
+      expect(site.journal.inventory().last?.running).toBe(false);
+      expect(site.ledger.status()).toMatchObject({ rounds: 1, stopped: "manual", pendingRun: slot.slot });
+    }
+  );
 
   it.each(["old", "early", "disconnect", "late"] as const)(
     "确认时 %s 不能派发、重扣或丢掉未完成记账",
@@ -603,7 +672,8 @@ describe.runIf(linux)("写作机收件和当轮复核", () => {
     await expect(site.upload(Buffer.alloc(payload.length))).rejects.toThrow();
     await expect(site.upload(Buffer.concat([payload, Buffer.of(10)]))).rejects.toThrow();
     expect(await site.upload()).toEqual({ candidate, fresh: false });
-    expect(readFileSync(join(site.target, "workbench"))).toEqual(payload);
+    // 按完整字节比较，避免对大 Buffer 的每个数值属性递归做断言。
+    expect(readFileSync(join(site.target, "workbench")).equals(payload)).toBe(true);
     expect(site.hold).not.toHaveBeenCalled();
     expect(site.ledger.status().rounds).toBe(0);
   });
@@ -851,7 +921,7 @@ describe.runIf(linux)("换轮复用与封存容量", () => {
     expect(site.ledger.status()).toMatchObject({ rounds: 1, batches: 1 });
     expect(await site.admission(Readable.from([next.frame, payload]))).toEqual({ candidate, fresh: false });
     expect(readdirSync(site.root)).toEqual(["01.json", "02.json"]);
-    expect(readFileSync(join(site.target, "workbench"))).toEqual(payload);
+    expect(readFileSync(join(site.target, "workbench")).equals(payload)).toBe(true);
   });
   it("同代第三份候选可完整发布与查回，第四份不写记录也不替换前三份", async () => {
     const site = rig();

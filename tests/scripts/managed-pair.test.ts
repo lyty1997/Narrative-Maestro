@@ -31,6 +31,7 @@ import { confirmRound, runControllerRound } from "../../scripts/cross-machine/co
 import { controllerWriter, type WriterLink } from "../../scripts/cross-machine/controller-writer.ts";
 import { dispatchEntry } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
 import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-service-wire-status.ts";
+import { writerDrivers } from "../../scripts/cross-machine/managed-service-round.ts";
 import {
   controllerAnswer,
   decodeWire,
@@ -380,6 +381,25 @@ function coldController(fault: string) {
     signalAccepted = resolve;
   });
   const policy = () => local;
+  if (fault === "halted-stage") {
+    // 固定服务真实的停用位。清单签回后中止驱动，停用后不能再用普通快照代签回读。
+    const drivers = writerDrivers(
+      { ...host, drain: vi.fn(), removed: vi.fn() },
+      {
+        signal,
+        pins: { gate: "gate", hostKey: "host" },
+        check: vi.fn(),
+        idle: vi.fn(),
+        halted: () => false,
+        hold: vi.fn()
+      }
+    );
+    const identity = host.site.bind(host);
+    host.site = () => ({ ...identity(), stopped: drivers.halted() });
+    host.contain = () => {
+      drivers.contain();
+    };
+  }
   const snapshot = ledgerSnapshotReader(() => host.site(), ledger, keys.writer.privateKey);
   // 安装和写作机准备并行，只有写作机实际进入 launch 才能发生设备登记。
   effects.after("launch", effects.connect);
@@ -401,6 +421,13 @@ function coldController(fault: string) {
           return dispatchEntry(frame, other, policy, abort);
         }
         const result = await dispatchEntry(frame, writer, policy, abort);
+        if (fault === "capacity-warning" && action === "check")
+          return Buffer.from(
+            JSON.stringify({
+              sizes: { registry: 838861, keys: 0, archive: 1677722, rows: 2 },
+              warnings: ["registry", "archive"]
+            })
+          );
         if (fault === "cancel-" + action) reopen().stop();
         if (action === "stop" && fault === "stop-lost") throw Error("lost");
         if (fault === "lost-reserve" && action === "reserve") throw Error("lost");
@@ -436,7 +463,11 @@ function coldController(fault: string) {
               decodeWire(answer(encodeWire({ nonce, writer: value })), controllerAnswer)
             );
           };
-          if (packet.op === "stage") return encodeWire(await writer.stage(raw, ask));
+          if (packet.op === "stage") {
+            const proof = await writer.stage(raw, ask);
+            if (fault === "writer-stage-lost" || fault === "halted-stage") throw Error("lost");
+            return encodeWire(proof);
+          }
           // 如果控制端等到写作机返回才启动桌面，写作机就不可能等到安装完成。
           await Promise.resolve();
           if (!started) throw Error("waiting for Windows");
@@ -497,7 +528,7 @@ function coldController(fault: string) {
           log.push("windows-check");
           return Promise.resolve(fault !== "unready");
         },
-        stage: async (input, _signal, confirm) => {
+        stage: async (input, active, confirm) => {
           log.push("windows-stage");
           const nonce = digest(randomUUID());
           if (fault !== "no-confirm") await confirm(nonce);
@@ -506,6 +537,23 @@ function coldController(fault: string) {
             JSON.stringify({ fresh: true, proof: input.reserved })
           );
           const proof = stageDesktop(client(input.stage, queue), input, "sealed");
+          if (fault === "desktop-stage-lost") throw Error("lost");
+          if (fault === "desktop-stage-stop") {
+            reopen().stop();
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 5000);
+              active.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true }
+              );
+            });
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            log.push("stage-exit");
+          }
           return fault === "wrong-stage" ? input.reserved : proof;
         },
         start: async (input, active, confirm) => {
@@ -561,6 +609,7 @@ function coldController(fault: string) {
             uninstall: () => Promise.resolve()
           });
           if (fault === "cancel-desktop") reopen().stop();
+          if (fault === "finish-file") writeFileSync(receiptPath("finish"), "incomplete", { flag: "wx" });
           return fault === "wrong-clean" ? { ...clean, receipt: input.retired } : clean;
         }
       }
@@ -583,6 +632,54 @@ function coldController(fault: string) {
     }
   };
 }
+
+it("开批前显示已核验的容量预警，保留原批准流程", { timeout: 30000 }, async () => {
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const f = coldController("capacity-warning");
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    const before = site.desktop.preflight.bind(site.desktop);
+    site.desktop.preflight = (signal) => {
+      expect(warning).toHaveBeenCalledWith("WRITER_CAPACITY_80 registry=838861 archive=1677722");
+      expect(f.ledger.status().rounds).toBe(0);
+      return before(signal);
+    };
+    expect(await runControllerRound(site)).toBe(true);
+    expect(warning).toHaveBeenCalledTimes(1);
+  } finally {
+    warning.mockRestore();
+  }
+});
+
+it("真实驱动停用拒绝后续快照，保留未核实停机及原号", { timeout: 30000 }, async () => {
+  const f = coldController("halted-stage");
+  await f.init();
+  await expect(runControllerRound(f.dispatch(f.reopen()))).rejects.toThrow("停机未核实");
+  expect(f.trace).toEqual(["stop"]);
+  expect(f.log.slice(-2)).toEqual(["stop", "snapshot"]);
+  expect(f.log.filter((step) => step === "stop")).toHaveLength(1);
+  expect(f.ledger.status()).toMatchObject({ stopped: "manual", pendingRun: run, rounds: 1 });
+  expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
+});
+it.each(["writer-stage-lost", "desktop-stage-lost", "desktop-stage-stop"])(
+  "选版中断 %s 只停一次并等桌面退出，重开不重投",
+  { timeout: 30000 },
+  async (scenario) => {
+    const f = coldController(scenario);
+    await f.init();
+    const once = () => runControllerRound(f.dispatch(f.reopen()));
+    await expect(once()).rejects.toThrow();
+    expect(f.ledger.status()).toMatchObject({ rounds: 1, pendingRun: run, stopped: "manual" });
+    expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
+    expect(f.trace).toEqual(["stop"]);
+    expect(f.log.filter((s) => s === "stop")).toHaveLength(1);
+    if (scenario === "desktop-stage-stop") expect(f.log).toContain("stage-exit");
+    const length = f.log.length;
+    expect(await once()).toBe(false);
+    expect(f.log.slice(length)).toEqual(["snapshot"]);
+  }
+);
 
 it.each([
   "lost-start",
@@ -618,6 +715,20 @@ it.each([
   expect(f.reopen().inspect()).toMatchObject({ status: "stopped", completed: 0 });
   expect(f.log).not.toContain("retire");
   expect(f.log).not.toContain("finish");
+});
+
+it("双端已清理但结算凭证落盘冲突时只停一次，重开不重复清理", { timeout: 30000 }, async () => {
+  const f = coldController("finish-file");
+  await f.init();
+  const once = () => runControllerRound(f.dispatch(f.reopen()));
+  await expect(once()).rejects.toThrow();
+  expect(f.log.filter((event) => event === "windows-clean")).toHaveLength(1);
+  expect(f.log.filter((event) => event === "stop")).toHaveLength(1);
+  expect(f.log).not.toContain("finish");
+  expect(f.ledger.status()).toMatchObject({ rounds: 1, stopped: "manual", pendingRun: run });
+  const length = f.log.length;
+  expect(await once()).toBe(false);
+  expect(f.log.slice(length)).toEqual(["snapshot"]);
 });
 
 it.each(["retire", "collect", "desktop"])(
@@ -704,7 +815,15 @@ it.each([
   if (scenario === "unready") expect(f.ledger.status().batches).toBe(0);
   if (scenario.startsWith("lost-") && scenario !== "lost-finish")
     expect(before).not.toContain("windows-stage");
-  expect(before.at(-1)).toBe(
+  const interrupted = !["unready", "lost-supply", "wrong-clean", "lost-finish"].includes(scenario);
+  if (interrupted) {
+    expect(before.slice(-2)).toEqual(["stop", "snapshot"]);
+    expect(f.trace).toEqual(["stop"]);
+    expect(f.ledger.status()).toMatchObject({ stopped: "manual", pendingRun: run });
+    expect(f.reopen().inspect().status).toBe("stopped");
+  }
+  const last = before.at(interrupted ? -3 : -1);
+  expect(last).toBe(
     {
       unready: "windows-check",
       "lost-supply": "supply",

@@ -116,7 +116,10 @@ export async function runControllerRound(site: Dispatch) {
     pending(false);
     await writer.supply(stage);
     pending(false);
-    await writer.preflight(command("check"));
+    const { warnings, sizes } = await writer.preflight(command("check"));
+    // 仅输出经过封闭字段和阈值复算的计数，避免把来宾原始响应写入日志。
+    if (warnings.length)
+      console.warn("WRITER_CAPACITY_80 " + warnings.map((k) => k + "=" + String(sizes[k])).join(" "));
     pending(false);
     guard(Object.is(await whileActive(signal, site.desktop.preflight(signal)), true));
     if (before.activeBatch === null) {
@@ -134,31 +137,15 @@ export async function runControllerRound(site: Dispatch) {
       );
     }
     pending(false);
-    const { signed: reserved } = await writer.reserve(reserve);
-    const receipts = queue.receipts(pending(false), reserve, command("collect"));
-    const checkpoint = receipts.reserve(reserved);
-    const charged = await writer.status(command("check"));
-    pending(false);
-    guard(charged.checkpoint === checkpoint);
-    guard(queue.dispatch(reserve, reserved, charged));
-    pending(true);
-    const prepared = { reserve, stage, reserved };
-    const staged = await writer.interactive(stage, queue, key);
-    pending(true);
-    const desktop = await writer.desktop(stage, queue, key, (confirm) =>
-      site.desktop.stage(structuredClone(prepared), signal, confirm)
-    );
-    const local = pending(true);
-    const op = verifyLabOperation(local, stage);
-    const proof = verifyLabReceipt(local, "desktop", desktop, op);
-    guard(proof.result === "done" && proof.evidence === candidateId(op.claim));
     const retire = command("retire"),
       collect = command("collect");
+    // 预扣一旦发出就可能已扣次。把选版、等待桌面和在途收尾纳入同一次停机。
+    let dispatched = false;
     // 写作机可在桌面前应答。此时原通道已经关闭，仅取消本地等待不能停止远端业务。
     // 即使桌面一直没回包，也要看到另一个控制进程写入的停机决定。
     const watch = setInterval(() => {
       try {
-        pending(true);
+        pending(dispatched);
       } catch {
         cancel.abort();
       }
@@ -171,6 +158,25 @@ export async function runControllerRound(site: Dispatch) {
     }
     let settlement: CleanupEvidence;
     try {
+      const { signed: reserved } = await writer.reserve(reserve);
+      const receipts = queue.receipts(pending(false), reserve, command("collect"));
+      const checkpoint = receipts.reserve(reserved);
+      const charged = await writer.status(command("check"));
+      pending(false);
+      guard(charged.checkpoint === checkpoint);
+      guard(queue.dispatch(reserve, reserved, charged));
+      dispatched = true;
+      pending(true);
+      const prepared = { reserve, stage, reserved };
+      const staged = await writer.interactive(stage, queue, key);
+      pending(true);
+      const desktop = await writer.desktop(stage, queue, key, (confirm) =>
+        trackDesktop(site.desktop.stage(structuredClone(prepared), signal, confirm))
+      );
+      const local = pending(true);
+      const op = verifyLabOperation(local, stage);
+      const proof = verifyLabReceipt(local, "desktop", desktop, op);
+      guard(proof.result === "done" && proof.evidence === candidateId(op.claim));
       pending(true);
       await Promise.all([
         writer.interactive(start, queue, key, { stage, desktop }),

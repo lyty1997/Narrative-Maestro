@@ -58,6 +58,15 @@ interface Fence {
   readonly check: () => void;
   readonly signal: AbortSignal;
 }
+type Delivery = Fence & { readonly deadline: () => void };
+
+// 写入选择或启动意图的事务只复核两段剩余时间和取消状态，不在持锁期间重新打开账本。
+function beforeIntent(remaining: () => number, delivery?: Delivery) {
+  return () => {
+    delivery?.deadline();
+    remaining();
+  };
+}
 
 // 全部适配器由固定管理程序装配。准备账号只接收已核实的本轮资源，业务账号只接收普通启动参数。
 // 互斥区与本机登记、过期检查共用。没有命令、路径、脚本或可选用户进入请求。
@@ -244,7 +253,7 @@ export class ManagedWriter {
     return checkWriterAction(this.inspect(raw).policy, raw, nonce, this.ledger, this.key);
   }
 
-  async stage(input: Uint8Array, confirm: ConfirmDispatch) {
+  async stage(input: Uint8Array, confirm: ConfirmDispatch, delivery?: Delivery) {
     const raw = Buffer.from(input);
     const { policy, op, sequence } = this.active(raw);
     guard(op.action === "stage");
@@ -255,46 +264,60 @@ export class ManagedWriter {
       this.key,
       this.ledger,
       confirm,
-      this.cancellation.signal
+      delivery ? AbortSignal.any([delivery.signal, this.cancellation.signal]) : this.cancellation.signal
     );
     const { baseline } = this.empty(raw);
+    // 等待另一端时，许可、选中的原件和登记基线都可能变化。临界写入和回执
+    // 紧跟同步复核，不能只重读授权，也不能把测量前的剩余时长当成当前时长。
+    const ready = () => {
+      guard(this.empty(raw).baseline === baseline);
+      this.active(raw);
+      delivery?.check();
+      permit.validate();
+    };
     await permit.refresh();
-    permit.validate();
-    this.inspect(raw);
-    const fresh = this.journal.select(sequence, {
-      run: op.claim.run,
-      request: op.requestHash,
-      candidate,
-      stage: op.commandHash,
-      baseline,
-      staged: false,
-      start: null,
-      job: null,
-      running: false,
-      retire: null,
-      devices: null,
-      archive: null,
-      collect: null,
-      cleared: false,
-      rollback: false
-    });
+    ready();
+    const fresh = this.journal.select(
+      sequence,
+      {
+        run: op.claim.run,
+        request: op.requestHash,
+        candidate,
+        stage: op.commandHash,
+        baseline,
+        staged: false,
+        start: null,
+        job: null,
+        running: false,
+        retire: null,
+        devices: null,
+        archive: null,
+        collect: null,
+        cleared: false,
+        rollback: false
+      },
+      beforeIntent(permit.remaining, delivery)
+    );
     try {
       const selected = this.journal.selected();
       guard(
         selected?.request === op.requestHash &&
           selected.candidate === candidate &&
-          selected.baseline === this.empty(raw).baseline
+          selected.baseline === baseline
       );
       await permit.refresh();
-      permit.validate();
-      this.inspect(raw);
+      ready();
       if (fresh) {
-        this.journal.update(sequence, op.requestHash, (row) => {
-          row.staged = true;
-        });
+        this.journal.update(
+          sequence,
+          op.requestHash,
+          (row) => {
+            row.staged = true;
+          },
+          beforeIntent(permit.remaining, delivery)
+        );
         await permit.refresh();
-        permit.validate();
-        this.inspect(raw);
+        ready();
       } else guard(selected.staged);
       return { fresh, proof: writerReceipt(policy, op, this.key, "done", candidate) };
     } catch {
@@ -303,7 +326,13 @@ export class ManagedWriter {
     }
   }
 
-  async start(input: Uint8Array, stage: Uint8Array, desktop: SignedLabRecord, confirm: ConfirmDispatch) {
+  async start(
+    input: Uint8Array,
+    stage: Uint8Array,
+    desktop: SignedLabRecord,
+    confirm: ConfirmDispatch,
+    delivery?: Delivery
+  ) {
     const raw = Buffer.from(input);
     const { policy, op, sequence } = this.active(raw);
     const { run, build, round, scenario, slot } = op.claim;
@@ -332,40 +361,74 @@ export class ManagedWriter {
     };
     approved.validate();
     this.inspect(raw);
-    const fresh = this.journal.update(sequence, op.requestHash, (row) => {
-      if (row.start) {
-        guard(row.start === op.commandHash);
-        return false;
-      }
-      row.start = op.commandHash;
-      return true;
-    });
+    delivery?.check();
+    const fresh = this.journal.update(
+      sequence,
+      op.requestHash,
+      (row) => {
+        if (row.start) {
+          guard(row.start === op.commandHash);
+          return false;
+        }
+        row.start = op.commandHash;
+        return true;
+      },
+      beforeIntent(approved.remaining, delivery)
+    );
     if (!fresh) return { fresh, proof: writerReceipt(policy, op, this.key, "hold", candidate) };
     const launch = Object.freeze({ run, build, round, scenario, candidate, pack: slot.packages[build] });
     const signal = this.cancellation.signal;
+    // 准备后站点已经不空闲，仅重验同一件制品和该轮选择，不能再调用 empty。
+    const confirmRelease = () => {
+      verifyWriterRelease(this.inspect(raw).policy, raw, this.host.measure(candidate));
+      check();
+      approved.validate();
+    };
+    const beforeDelivery = () => {
+      delivery?.signal.throwIfAborted();
+      confirmRelease();
+      delivery?.check();
+      approved.remaining();
+    };
     try {
       guard(this.empty(raw).baseline === selected.baseline);
       await approved.refresh();
+      guard(this.empty(raw).baseline === selected.baseline);
       check();
       approved.validate();
-      const job = writerJob(op, await this.host.prepare(launch, { check, signal }));
+      delivery?.check();
+      approved.remaining();
+      const job = writerJob(op, await this.host.prepare(launch, { check: beforeDelivery, signal }));
       check();
       this.journal.update(sequence, op.requestHash, (row) => {
         guard(!row.job);
         row.job = digest(JSON.stringify(job));
       });
-      verifyWriterRelease(this.inspect(raw).policy, raw, this.host.measure(candidate));
+      confirmRelease();
       // 建库可能耗时，启动业务前重新取得当次签名。绝不借刷新检查再次建库。
       await approved.refresh();
-      check();
-      approved.validate();
-      await this.host.launch(launch, { check, signal });
-      check();
-      this.journal.update(sequence, op.requestHash, (row) => {
-        guard(row.job && !row.retire);
-        row.running = true;
-      });
-      check();
+      beforeDelivery();
+      // 驱动在登记入口真正开放前也会调用此检查。服务就绪后同一回调
+      // 继续核对本轮业务归属，不再把启动期限施加给后续登记。
+      let starting = true;
+      const checkLaunch = () => {
+        if (starting) beforeDelivery();
+        else check();
+      };
+      await this.host.launch(launch, { check: checkLaunch, signal });
+      confirmRelease();
+      this.journal.update(
+        sequence,
+        op.requestHash,
+        (row) => {
+          guard(row.job && !row.retire);
+          row.running = true;
+        },
+        approved.remaining
+      );
+      // 最后一个动作已交付，单独丢失响应时仍须保留真实结果，原号不可再启动。
+      confirmRelease();
+      starting = false;
       return { fresh, proof: writerReceipt(policy, op, this.key, "accepted", candidate) };
     } catch {
       return this.hold();

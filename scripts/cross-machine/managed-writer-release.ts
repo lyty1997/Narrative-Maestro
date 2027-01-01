@@ -185,24 +185,24 @@ export async function dispatchWindow(
   let limit = 30000;
 
   // 每次重新问询都在同一个窗口内。签名、磁盘读写和等锁只会消耗预算。
-  function validate() {
-    const current = ledger.status();
+  // 写入选版日志时与账本共用 SQLite，事务内只能读取时钟和取消状态，不能再次取锁。
+  function remaining() {
     const duration = performance.now() - since;
     const elapsed = uptime() - boot;
     signal.throwIfAborted();
+    guard(elapsed >= 0 && elapsed < 30 && duration >= 0 && duration < limit && (elapsed + 1) * 1000 < limit);
+    return limit - duration;
+  }
+  function validate() {
+    const current = ledger.status();
     guard(
       current.checkpoint === checkpoint &&
         current.pendingRun === op.claim.run &&
         current.activeBatch === op.claim.batch &&
         current.remainingMs > 0 &&
-        !current.stopped &&
-        elapsed >= 0 &&
-        elapsed < 30 &&
-        duration >= 0 &&
-        duration < limit &&
-        (elapsed + 1) * 1000 < limit
+        !current.stopped
     );
-    return Math.min(current.remainingMs, limit - duration);
+    return Math.min(current.remainingMs, remaining());
   }
 
   async function refresh() {
@@ -236,7 +236,7 @@ export async function dispatchWindow(
     }
   }
   await refresh();
-  return { validate, refresh };
+  return { validate, refresh, remaining };
 }
 
 export function writerTrust(p: LabPolicy) {

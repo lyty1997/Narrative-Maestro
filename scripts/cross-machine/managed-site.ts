@@ -142,9 +142,9 @@ export async function withManagedSite<T>(
       },
       reserve: (raw) => writer.reserve(raw),
       check: (raw, nonce) => writer.check(raw, nonce),
-      stage: (raw, confirm) => track(writer.stage(raw, confirmation(confirm))),
-      start: (raw, stage, desktop, confirm) =>
-        track(writer.start(raw, stage, desktop, confirmation(confirm))),
+      stage: (raw, confirm, link) => track(writer.stage(raw, confirmation(confirm), link)),
+      start: (raw, stage, desktop, confirm, link) =>
+        track(writer.start(raw, stage, desktop, confirmation(confirm), link)),
       retire: (raw) => track(writer.retire(raw)),
       collect: (raw) => track(writer.collect(raw)),
       finish: (raw, evidence) => writer.finish(raw, evidence)

@@ -123,14 +123,15 @@ export function wireDispatch(routes: Routes, current: () => LabPolicy, gate: Wri
         finish: finish.bind(routes)
       },
       policy,
-      signal
+      signal,
+      window.check
     );
     const confirm: ConfirmDispatch = async (nonce, writer, deadline) => {
       window.check();
       reader.clear();
       await send(encodeWire({ nonce, writer }));
       const response = decodeWire(await reader.line(deadline), controllerAnswer);
-      reader.clear();
+      await reader.confirmOpen(deadline);
       window.check();
       return response;
     };

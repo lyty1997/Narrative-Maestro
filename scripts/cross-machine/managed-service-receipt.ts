@@ -41,7 +41,14 @@ function copy(raw: Uint8Array) {
 
 // 只在受管程序内部装配，不扩展 SSH 单清单入口。核对材料由原有调用方交付，缺一即停止。
 // 状态查回仍走原 query，不能用核对回执宣告完成，也不能续用上一条确认连接。
-export function receiptOperations(routes: Actions, current: () => LabPolicy, link: AbortSignal): Actions {
+export function receiptOperations(
+  routes: Actions,
+  current: () => LabPolicy,
+  link: AbortSignal,
+  deadline: () => void = () => {
+    link.throwIfAborted();
+  }
+): Actions {
   function begin(input: Uint8Array) {
     link.throwIfAborted();
     const raw = copy(input);
@@ -87,7 +94,7 @@ export function receiptOperations(routes: Actions, current: () => LabPolicy, lin
     ) {
       guard(op.action === action && typeof send === "function");
       check();
-      // 已写入意图的工作由 withManagedSite 持有到真正退出，断连只停止确认和回传。
+      // 断线停止回传，并阻止下一次交付。已交付的动作由 withManagedSite 跟踪至实际退出。
       const result = claim.parse(await whileActive(link, execute(confirmation(send))));
       check();
       const signed = verifyLabReceipt(policy, "writer", result.proof, op);
@@ -95,7 +102,7 @@ export function receiptOperations(routes: Actions, current: () => LabPolicy, lin
       guard(confirmed && signed.evidence === candidateId(op.claim) && signed.result === state);
       return result;
     }
-    return { raw, policy, op, check, dispatch };
+    return { raw, policy, op, check, dispatch, delivery: { signal: link, check, deadline } };
   }
   return {
     check(raw, nonce) {
@@ -109,14 +116,16 @@ export function receiptOperations(routes: Actions, current: () => LabPolicy, lin
     },
     async stage(raw, send) {
       const task = begin(raw);
-      return task.dispatch("stage", send, (confirm) => routes.stage(task.raw, confirm));
+      return task.dispatch("stage", send, (confirm) => routes.stage(task.raw, confirm, task.delivery));
     },
     async start(raw, stage, desktop: SignedLabRecord, send) {
       const task = begin(raw);
       const bound = copy(stage);
       const signed = signedLabRecord.parse(desktop);
       verifyDesktopStage(task.policy, task.op, bound, signed);
-      return task.dispatch("start", send, (confirm) => routes.start(task.raw, bound, signed, confirm));
+      return task.dispatch("start", send, (confirm) =>
+        routes.start(task.raw, bound, signed, confirm, task.delivery)
+      );
     },
     finish(raw, evidence: CleanupEvidence) {
       const task = begin(raw);

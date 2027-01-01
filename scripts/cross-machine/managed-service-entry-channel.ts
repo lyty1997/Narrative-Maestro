@@ -101,8 +101,24 @@ export function receiveEntry(
     }
     guard(framed);
     const window = request.op === "supply" ? supply : normal;
-    const result = await framed(request, reader, (frame) => writeWire(socket, frame, window.signal), window);
-    window.check();
+    const peer = request.op === "stage" || request.op === "start" ? reader.watch(window.signal) : undefined;
+    const delivery = peer
+      ? {
+          signal: peer.signal,
+          check() {
+            peer.signal.throwIfAborted();
+            reader.clear();
+            window.check();
+          }
+        }
+      : window;
+    const result = await framed(
+      request,
+      reader,
+      (frame) => writeWire(socket, frame, delivery.signal),
+      delivery
+    ).finally(() => peer?.detach());
+    delivery.check();
     const reply = wireReply(request.op, result);
     guard(!("nonce" in reply));
     if (request.op === "stage" || request.op === "start") {

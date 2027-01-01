@@ -6,6 +6,7 @@
 
 import { uptime } from "node:os";
 import type { Readable, Writable } from "node:stream";
+import { setImmediate } from "node:timers/promises";
 import { guard } from "./lab.ts";
 import { entryInput } from "./managed-service-entry-envelope.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
@@ -54,6 +55,35 @@ export function wireReader(input: Readable) {
   function clear() {
     guard(!tail && !input.readableLength && !input.readableEnded && !input.destroyed && !input.errored);
   }
+  async function confirmOpen(signal: AbortSignal) {
+    // end(最后一个答复) 会先交出完整字节，再在下一轮发出 end。
+    // 在交还交付权前先处理同批结束通知，不消费下一帧，也不延长原有期限。
+    clear();
+    input.read(0);
+    await setImmediate(undefined, { signal });
+    clear();
+  }
+  // 交互阶段可能长时间不读下一帧。暂停的迭代器不会主动耗尽读端，半关闭也不会关闭写端。
+  // 不取走任何协议字节，只促使已到达的 EOF 发出 end。送出末帧后才允许对端结束输入。
+  function watch(parent: AbortSignal) {
+    clear();
+    const lost = new AbortController();
+    const signal = AbortSignal.any([parent, lost.signal]);
+    const cancel = () => {
+      lost.abort();
+    };
+    const observe = () => {
+      if (!input.readableLength) input.read(0);
+    };
+    function detach() {
+      input.off("readable", observe);
+      for (const event of ["end", "error", "close"]) input.off(event, cancel);
+    }
+    input.on("readable", observe);
+    for (const event of ["end", "error", "close"]) input.once(event, cancel);
+    observe();
+    return { signal, detach };
+  }
   async function line(signal: AbortSignal, first = false) {
     const buffer = Buffer.allocUnsafe(controlLimit);
     let count = 0,
@@ -84,7 +114,7 @@ export function wireReader(input: Readable) {
       return { bytes, request: null };
     }
     const request = decodeWire(bytes, wireRequest);
-    if (request.op === "stage" || request.op === "start") clear();
+    if (request.op === "stage" || request.op === "start") await confirmOpen(signal);
     if (request.op === "finish" || request.op === "check") await end(signal);
     return { bytes, request };
   }
@@ -98,7 +128,7 @@ export function wireReader(input: Readable) {
       yield data;
     }
   }
-  return { first, line, clear, end, body };
+  return { first, line, clear, confirmOpen, end, body, watch };
 }
 export type WireReader = ReturnType<typeof wireReader>;
 

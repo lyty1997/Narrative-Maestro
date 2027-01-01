@@ -23,9 +23,10 @@ export async function relayEntry(input: Readable, output: Writable, link: AbortS
     return;
   }
   const window = request.op === "supply" ? windows.supply : windows.normal;
-  await connectEntry(window.signal, async (socket, signal) => {
+  const conversation = request.op === "stage" || request.op === "start";
+  const peer = conversation ? remote.watch(window.signal) : undefined;
+  await connectEntry(peer?.signal ?? window.signal, async (socket, signal) => {
     const local = wireReader(socket);
-    const conversation = request.op === "stage" || request.op === "start";
     window.check();
     await writeWire(socket, bytes, signal);
     if (request.op === "supply") {
@@ -52,6 +53,7 @@ export async function relayEntry(input: Readable, output: Writable, link: AbortS
       }
       remote.clear();
       local.clear();
+      if (!("nonce" in frame)) peer?.detach();
       await writeWire(output, line, signal);
       if (!("nonce" in frame)) {
         await remote.end(signal);
@@ -62,11 +64,11 @@ export async function relayEntry(input: Readable, output: Writable, link: AbortS
       }
       const answer = await remote.line(signal);
       decodeWire(answer, controllerAnswer);
-      remote.clear();
+      await remote.confirmOpen(signal);
       local.clear();
       recheck();
       window.check();
       await writeWire(socket, answer, signal);
     }
-  });
+  }).finally(() => peer?.detach());
 }

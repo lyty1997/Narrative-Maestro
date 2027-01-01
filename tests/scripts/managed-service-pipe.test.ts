@@ -168,6 +168,22 @@ function fixture(processPort?: Pick<LocalPreparation, "open" | "history">, previ
   };
 }
 
+it("首次发送准备指令前读取选择记录耗尽许可，准备端不建库", async () => {
+  const f = fixture();
+  let reads = 0;
+  const selected = f.local.selected.bind(f.local);
+  f.local.selected = () => {
+    reads++;
+    return selected();
+  };
+  f.fence.check = () => {
+    if (reads >= 2) throw Error("读取选择记录时已过期");
+  };
+  await expect(f.steps.prepare(input, f.fence)).rejects.toThrow();
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(f.record.prepares).toBe(0);
+});
+
 it("先准备原任务、禁用回查、封存，再单独核准清卷，原始微秒值和引用一致", async () => {
   const f = fixture();
   await f.seal();

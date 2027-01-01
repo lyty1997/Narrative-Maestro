@@ -128,8 +128,8 @@ export function managedTasks(fixed: FixedTasks): LocalTasks {
         const expected = { ...item.selected, job: digest(JSON.stringify(item.job)) };
         function check() {
           lifetime.throwIfAborted();
-          fence.check();
           guard(same(fixed.selected(), expected));
+          fence.check();
           lifetime.throwIfAborted();
         }
         check();

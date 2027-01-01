@@ -75,7 +75,7 @@ export function initializeManagedWriter(base: string, local: LabPolicy) {
 export function writerJournal(base: string, policy: LabPolicy) {
   const store = openLabStore(base, "ledger");
   const trust = writerTrust(policy);
-  function access<T>(fn: (rows: WriterSelection[]) => T): T {
+  function access<T>(fn: (rows: WriterSelection[]) => T, beforeCommit?: () => void): T {
     return store((db) => {
       const record = db
         .prepare("SELECT body,sha FROM selections WHERE id=1 AND length(CAST(body AS BLOB))<=65536")
@@ -86,10 +86,12 @@ export function writerJournal(base: string, policy: LabPolicy) {
       guard(current.trust === trust);
       const value = fn(current.rows);
       const next = JSON.stringify(journal.parse(current));
-      if (next !== raw)
+      if (next !== raw) {
         guard(
           db.prepare("UPDATE selections SET body=?,sha=? WHERE id=1").run(next, digest(next)).changes === 1
         );
+        beforeCommit?.();
+      }
       return value;
     });
   }
@@ -97,7 +99,7 @@ export function writerJournal(base: string, policy: LabPolicy) {
     inventory: () => access((rows) => ({ count: rows.length, last: rows.at(-1), previous: rows.at(-2) })),
     selected: () => access((rows) => rows.findLast((r) => !r.rollback)),
     get: (run: string) => access((rows) => rows.find((r) => r.run === run)),
-    select: (sequence: number, row: WriterSelection) =>
+    select: (sequence: number, row: WriterSelection, beforeCommit?: () => void) =>
       access((rows) => {
         const saved = rows[sequence - 1];
         if (saved) {
@@ -107,12 +109,17 @@ export function writerJournal(base: string, policy: LabPolicy) {
         guard(rows.length + 1 === sequence);
         rows.push(row);
         return true;
-      }),
-    update: <T>(sequence: number, request: string, change: (row: WriterSelection) => T) =>
+      }, beforeCommit),
+    update: <T>(
+      sequence: number,
+      request: string,
+      change: (row: WriterSelection) => T,
+      beforeCommit?: () => void
+    ) =>
       access((rows) => {
         const row = rows.at(-1);
         guard(rows.length === sequence && row?.request === request && !row.rollback);
         return change(row);
-      })
+      }, beforeCommit)
   };
 }
