@@ -7,6 +7,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createUuidV7 as uuid, type CliBoundGrant } from "@narrative-maestro/shared";
 import { activeGrant, grantOverview } from "../../apps/web/src/features/cli/api.ts";
+import { readClocks } from "../../apps/web/src/features/cli/activity-api.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 
 const project = uuid(),
@@ -46,6 +47,26 @@ const mock = (first: Response, detail = current) => {
 afterEach(async () => {
   vi.unstubAllGlobals();
   await disposeDefaultAuthEpochCoordinator();
+});
+
+it("历史书目核对只调用 v3 只读列表，不上报活动或续签", async () => {
+  const { grant_id, state, created_at, expires_at } = current;
+  const fetch = mock(
+    Response.json({
+      data: [{ grant_id, state, created_at, expires_at, project_ids: [project], binding: null }],
+      meta,
+      page: { cursor: null, next_cursor: null, limit: 20, has_more: false }
+    })
+  );
+  const clocks = await readClocks("catalog", new AbortController().signal);
+  expect(clocks.get(grant_id)).toEqual({ state, expires_at });
+  expect(
+    fetch.mock.calls.map(([url, init]) => [
+      url,
+      init?.method,
+      new Headers(init?.headers).get("x-maestro-version")
+    ])
+  ).toEqual([["/api/v1/cli-catalog-grants?limit=20", "GET", "3"]]);
 });
 
 it("有后页时只按全书活动指针取本人本书详情。页内和空位不额外读取", async () => {

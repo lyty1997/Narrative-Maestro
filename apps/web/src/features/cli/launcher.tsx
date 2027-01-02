@@ -8,34 +8,17 @@
 
 import * as React from "react";
 import { useAuthSession } from "../auth/provider.tsx";
-import { beginCliLifetime, type CliLifetime } from "./lifetime.ts";
-import type { ClockView } from "./grant-activity.ts";
-import type { GrantClock } from "./activity-api.ts";
+import { beginCliLifetime } from "./lifetime.ts";
+import type { GrantOwner } from "./grant-activity.ts";
 import styles from "./assistant.module.css";
-const clocks = React.createContext<ClockView>({ clocks: new Map(), uncertain: false });
-export function useGrantClocks(): {
-  readonly uncertain: boolean;
-  readonly current: <T extends GrantClock & { readonly grant_id: string }>(grant: T) => T;
-} {
-  const view = React.useContext(clocks);
-  return {
-    uncertain: view.uncertain,
-    current(grant) {
-      const latest = view.clocks.get(grant.grant_id);
-      if (grant.state !== "active" || !latest) return grant;
-      if (latest.state === "active" && Date.parse(latest.expires_at) < Date.parse(grant.expires_at))
-        return grant;
-      return { ...grant, ...latest };
-    }
-  };
-}
+
 interface Props {
   readonly scope: string;
   readonly label: string;
-  readonly children: (owner: CliLifetime) => React.ReactNode;
+  readonly children: (owner: GrantOwner) => React.ReactNode;
 }
 function Launcher({ label, children }: Props): React.ReactElement {
-  const [owner, setOwner] = React.useState<CliLifetime | null>(null);
+  const [owner, setOwner] = React.useState<GrantOwner | null>(null);
   const [failed, setFailed] = React.useState(false);
   React.useLayoutEffect(() => {
     if (!owner) return;
