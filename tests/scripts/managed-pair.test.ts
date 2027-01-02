@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { desktopRecovery, restorePair } from "../../scripts/cross-machine/managed-recovery.ts";
 import { openLabStore } from "../../scripts/cross-machine/lab-storage.ts";
-import { keepDesktop, readRetained } from "../../scripts/cross-machine/desktop-retained.ts";
+import * as retainedFiles from "../../scripts/cross-machine/desktop-retained.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -782,6 +782,7 @@ it("持久调度按首轮派发计时，轮间停止后不再领取", { timeout:
   expect(f.ledger.status().rounds).toBe(1);
 });
 
+const { keepDesktop, readRetained } = retainedFiles;
 const failure = vi.hoisted(() => ({ stage: false }));
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof Files>();
@@ -1707,8 +1708,50 @@ it.each([
       ).toThrow("lost");
       expect(other.select).toHaveBeenCalledTimes(1);
       expect(peer.selected(history)).toBeNull();
+      const marker = join(host.privateDir, "lab-desktop", next.claim.run + ".restored");
+      for (const delta of [
+        { active: 1 },
+        { unresolved: 1 },
+        { stopped: false },
+        { running: 1 },
+        { policy: { ...local, enabled: false } }
+      ]) {
+        const prior = { ...state };
+        const read = retainedFiles.readRetained;
+        const moved = vi.spyOn(retainedFiles, "readRetained").mockImplementationOnce((...args) => {
+          const bytes = read(...args);
+          Object.assign(state, delta);
+          return bytes;
+        });
+        try {
+          expect(() => {
+            peer.select(history);
+          }).toThrow();
+          expect(moved).toHaveBeenCalledOnce();
+          expect(existsSync(marker)).toBe(false);
+        } finally {
+          moved.mockRestore();
+          Object.assign(state, prior);
+        }
+        expect(peer.selected(history)).toBeNull();
+      }
       expect(restore()).toBe(candidateId(previous.claim));
       expect(restore()).toBe(restored);
+      expect(other.select).toHaveBeenCalledTimes(1);
+      const original = retainedFiles.readRetained;
+      const busy = vi.spyOn(retainedFiles, "readRetained").mockImplementationOnce((...args) => {
+        const bytes = original(...args);
+        state.running = 1;
+        return bytes;
+      });
+      try {
+        expect(() => peer.selected(history)).toThrow();
+        expect(busy).toHaveBeenCalledOnce();
+      } finally {
+        busy.mockRestore();
+        state.running = 0;
+      }
+      expect(peer.selected(history)).toBe(restored);
       expect(other.select).toHaveBeenCalledTimes(1);
       writeFileSync(join(retained, "packages", "linux", win.client), "changed");
       expect(restore).toThrow();

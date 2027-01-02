@@ -4,6 +4,7 @@
  * 文件摘要：停机后按上轮已结算的双端证据恢复本机选择。没有远程动作，不解锁或重开运行。
  */
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { writeFileSync } from "node:fs";
 import { checkedBytes, directory, inspect } from "../native/files.ts";
 import { guard } from "./lab.ts";
@@ -136,8 +137,8 @@ export function writerRecovery(
 export function desktopRecovery(base: string, observe: Observe): Peer {
   const storage = openLabStore(base, "desktop");
   function read() {
-    const state = observe();
-    return storage((db) => {
+    const state = structuredClone(observe());
+    const result = storage((db) => {
       const identity = db.prepare("SELECT campaign,generation FROM policy WHERE id=1").get();
       guard(
         identity?.["campaign"] === state.policy.campaign && identity["generation"] === state.policy.generation
@@ -159,6 +160,8 @@ export function desktopRecovery(base: string, observe: Observe): Peer {
       guard(typeof request === "string" && typeof previous === "string");
       return { ...state, sequence: rows.length, request, previous, started: false, now, prior };
     });
+    guard(isDeepStrictEqual(state, observe()));
+    return result;
   }
   function check(h: History) {
     const local = read();
@@ -177,19 +180,27 @@ export function desktopRecovery(base: string, observe: Observe): Peer {
       )
     );
     const path = join(dir, v.next.claim.run + ".restored");
-    return { ...local, path, candidate: v.candidate };
+    // 持有本机维护锁。验包、回执或标记读取可能阻塞，提交和交付前比较同一现场及两轮领取记录。
+    const recheck = () => {
+      guard(isDeepStrictEqual(local, read()));
+    };
+    return { path, candidate: v.candidate, recheck };
   }
   return {
     read,
     select(h: History) {
-      const { path } = check(h);
-      if (!inspect(path)) writeFileSync(path, h.stage, { flag: "wx", flush: true, mode: 0o600 });
+      const { path, recheck } = check(h);
+      const present = inspect(path);
+      if (present) guard(checkedBytes(path).equals(h.stage));
+      recheck();
+      if (!present) writeFileSync(path, h.stage, { flag: "wx", flush: true, mode: 0o600 });
     },
     selected(h: History) {
       const state = check(h);
-      if (!inspect(state.path)) return null;
-      guard(checkedBytes(state.path).equals(h.stage));
-      return state.candidate;
+      const present = inspect(state.path);
+      if (present) guard(checkedBytes(state.path).equals(h.stage));
+      state.recheck();
+      return present ? state.candidate : null;
     }
   };
 }
