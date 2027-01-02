@@ -187,6 +187,15 @@ export class SoakQueue {
   inspect() {
     return this.update((s) => snapshot(s));
   }
+  // 计划和等待时间来自同一次持久探活。启动时间只能由首轮实际派发确定。
+  nextTurn() {
+    return this.update((s) => {
+      const state = snapshot(s);
+      const first = s.completed[0];
+      const due = first && state.next ? first.startMs + state.next.dueMs - s.lastMs : 0;
+      return { state, waitMs: Math.min(60000, Math.max(0, due)) };
+    });
+  }
   stop(reason: "manual" | "unknown" = "manual") {
     return this.update((s) => {
       s.stop ??= reason;

@@ -28,6 +28,7 @@ import { initializeDesktopClaims } from "../../scripts/cross-machine/lab-desktop
 import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
 import { confirmRound, runControllerRound } from "../../scripts/cross-machine/controller-round.ts";
+import { runControllerSchedule } from "../../scripts/cross-machine/controller-schedule.ts";
 import { controllerWriter, type WriterLink } from "../../scripts/cross-machine/controller-writer.ts";
 import { dispatchEntry } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
 import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-service-wire-status.ts";
@@ -642,6 +643,7 @@ function coldController(fault: string) {
   }
   return {
     signal,
+    monitor,
     link,
     log,
     policy,
@@ -657,6 +659,88 @@ function coldController(fault: string) {
     }
   };
 }
+
+it("持久调度重开后只读结算原号，不能再次预扣或派发", { timeout: 30000 }, async () => {
+  const f = coldController("lost-finish");
+  await f.init();
+  await expect(runControllerRound(f.dispatch(f.reopen()))).rejects.toThrow("lost");
+  const before = f.log.length;
+  const queue = f.reopen();
+  const pending = queue.inspect().pending;
+  const turn = queue.nextTurn.bind(queue);
+  const parent = new AbortController();
+  vi.spyOn(queue, "nextTurn").mockImplementation(() => {
+    const next = turn();
+    if (next.waitMs)
+      queueMicrotask(() => {
+        parent.abort();
+      });
+    return next;
+  });
+  const resume = vi.fn((request: string) => {
+    expect(request).toBe(pending?.request);
+    return new (class {
+      readonly policy = f.policy;
+      readonly writer = f.link;
+      command(action: Parameters<typeof f.command>[0]) {
+        return f.command(action);
+      }
+    })();
+  });
+  const select = vi.fn(() => f.dispatch(queue));
+  await expect(runControllerSchedule(queue, parent.signal, { resume, select })).rejects.toMatchObject({
+    name: "AbortError"
+  });
+  expect(resume).toHaveBeenCalledTimes(1);
+  expect(select).not.toHaveBeenCalled();
+  expect(queue.inspect().completed).toBe(1);
+  expect(f.log.slice(before)).toEqual(["query", "snapshot"]);
+  expect(f.ledger.status().rounds).toBe(1);
+});
+
+it("持久调度未派发就失联，重开保留原号且不补发", { timeout: 30000 }, async () => {
+  const f = coldController("unready");
+  await f.init();
+  const select = vi.fn(() => f.dispatch(f.reopen()));
+  const resume = vi.fn(() => f.dispatch(f.reopen()));
+  const start = () => runControllerSchedule(f.reopen(), f.signal, { select, resume });
+  await expect(start()).rejects.toThrow();
+  const before = f.log.slice();
+  expect(await start()).toMatchObject({ status: "pending", pending: { run, started: null } });
+  expect(f.log).toEqual(before);
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(resume).not.toHaveBeenCalled();
+  expect(f.ledger.status()).toMatchObject({ rounds: 0, batches: 0 });
+});
+
+it("持久调度按首轮派发计时，轮间停止后不再领取", { timeout: 30000 }, async () => {
+  const f = coldController("complete");
+  await f.init();
+  const queue = f.reopen();
+  const turn = queue.nextTurn.bind(queue);
+  const select = vi.fn(() => f.dispatch(queue));
+  const resume = vi.fn(() => f.dispatch(queue));
+  const waits: number[] = [];
+  vi.spyOn(queue, "nextTurn").mockImplementation(() => {
+    const next = turn();
+    if (!next.waitMs) return next;
+    waits.push(next.waitMs);
+    if (waits.length === 1) {
+      // 测试时只推进注入的探活计时，保留最后一次等待的零头。
+      for (let n = 0; n < 119; n++) {
+        f.monitor.elapsedMs += 60000;
+        queue.inspect();
+      }
+    } else f.reopen().stop();
+    return { ...next, waitMs: 1 };
+  });
+  const result = await runControllerSchedule(queue, f.signal, { select, resume });
+  expect(result).toMatchObject({ status: "stopped", stop: "manual", completed: 1 });
+  expect(waits).toEqual([60000, 59999]);
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(resume).not.toHaveBeenCalled();
+  expect(f.ledger.status().rounds).toBe(1);
+});
 
 it("开批前显示已核验的容量预警，保留原批准流程", { timeout: 30000 }, async () => {
   const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);

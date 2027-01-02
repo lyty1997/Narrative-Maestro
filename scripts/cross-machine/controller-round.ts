@@ -74,7 +74,7 @@ export async function confirmRound(site: Round) {
   const { command, request } = bound(site);
   const { pending, stop, checkpoint } = site.queue.inspect();
   guard(!stop && pending?.request === request && pending.started !== null);
-  const writer = controllerWriter(site.writer, site.policy, site.signal);
+  const writer = controllerWriter(site.writer, () => site.policy(), site.signal);
   const collect = command("collect"),
     query = command("query");
   const receipts = site.queue.receipts(writer.check(), command("reserve"), collect);
@@ -102,7 +102,8 @@ export async function runControllerRound(site: Dispatch) {
   const { queue, key } = site;
   const cancel = new AbortController();
   const signal = AbortSignal.any([site.signal, cancel.signal]);
-  const writer = controllerWriter(site.writer, site.policy, signal);
+  const policy = () => site.policy();
+  const writer = controllerWriter(site.writer, policy, signal);
   const reserve = command("reserve");
   const stage = command("stage");
   const start = command("start");
@@ -266,9 +267,7 @@ export async function runControllerRound(site: Dispatch) {
       // 只用开工前固定的同轮停机命令。父信号可能已取消，独立限时核实，不重发、不代签回收。
       const deadline = AbortSignal.timeout(30000);
       const halted = await Promise.allSettled([
-        Promise.resolve().then(() =>
-          controllerWriter(site.writer, site.policy, deadline).stop(stop, progress)
-        ),
+        Promise.resolve().then(() => controllerWriter(site.writer, policy, deadline).stop(stop, progress)),
         Promise.resolve().then(() => queue.stop("unknown")),
         whileActive(deadline, desktopExit)
       ]);
@@ -280,7 +279,7 @@ export async function runControllerRound(site: Dispatch) {
     // 结算可能已提交。此后的丢包只查回，不能停止下一批或重复退役。
     await writer.finish(collect, settlement);
     pending(true);
-    return await confirmRound({ ...site, command, signal });
+    return await confirmRound({ policy, writer: site.writer, queue, command, signal });
   } finally {
     cancel.abort();
   }

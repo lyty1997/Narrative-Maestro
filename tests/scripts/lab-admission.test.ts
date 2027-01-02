@@ -28,6 +28,7 @@ import {
 } from "../../scripts/cross-machine/lab-admission.ts";
 import { cleanupHash, soakProgress, soakStep } from "../../scripts/cross-machine/lab-soak.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
+import { runControllerSchedule } from "../../scripts/cross-machine/controller-schedule.ts";
 import { initializeDesktopClaims, claimDesktopAction } from "../../scripts/cross-machine/lab-desktop.ts";
 const sha = (n: number) => n.toString(16).padStart(64, "0");
 const id = (n: number) => sha(n).slice(-24);
@@ -631,7 +632,7 @@ it.each(["prepare", "dispatch", "clean", "late"] as const)(
 
 it.each([37, 45])("%i 轮逐次扣账和签名核验，丢预扣回执不重复启动", verifyCampaign, 120000);
 
-function verifyCampaign(length: number) {
+async function verifyCampaign(length: number) {
   const dir = mkdtempSync(join(tmpdir(), "nm-uat-"));
   onTestFinished(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -874,6 +875,15 @@ function verifyCampaign(length: number) {
     pendingRun: null,
     exhausted: !!extend
   });
+  // 无论来宾是否还有剩余额度，重新接手只能服从队列固化的终点。
+  const forbidden = () => {
+    throw Error("计划结束后不得再选版或查回");
+  };
+  const final = await runControllerSchedule(reopen(), new AbortController().signal, {
+    select: forbidden,
+    resume: forbidden
+  });
+  expect(final).toMatchObject({ status: "completed", completed: length, acceptance: accepted });
   expect(reopen().stop().acceptance).toEqual(accepted);
 }
 
