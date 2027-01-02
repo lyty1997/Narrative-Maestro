@@ -444,6 +444,19 @@ describe("DeepSeekProvider streaming", () => {
       retryAfterMs: null
     });
   });
+  it("Retry-After 超长十进制秒数不能按缺省等待处理", async () => {
+    for (const seconds of ["9007199254741", "9".repeat(320)]) {
+      const provider = new DeepSeekProvider({
+        apiKey: "test-key",
+        fetchImpl: () =>
+          Promise.resolve(new Response(null, { status: 429, headers: { "retry-after": seconds } }))
+      });
+      const error: unknown = await provider.call(REQUEST).catch((cause: unknown) => cause);
+      expect(error).toMatchObject({ code: "llm.rate_limited" });
+      if (!(error instanceof LlmProviderError)) throw Error("应拒绝限流响应");
+      expect(error.retryAfterMs).toBeGreaterThan(5000);
+    }
+  });
 });
 
 describe("#417 终帧与证据", () => {
@@ -479,6 +492,92 @@ describe("#417 终帧与证据", () => {
       status: "succeeded",
       usage: { inputTokens: 5, cacheHitTokens: 2, outputTokens: 11 }
     });
+  });
+  it.each(["同帧", "分帧"])("零输出计数必须与已收片段一致 %s", async (mode) => {
+    const zero = { ...usage, completion_tokens: 0, total_tokens: usage.prompt_tokens };
+    const run = (delta: { content?: string; reasoning?: string }, earlier = false) =>
+      replay([
+        ...(earlier ? [data(chunk(delta))] : []),
+        data(chunk({ ...(!earlier && delta), finishReason: "stop", usage: mode === "同帧" ? zero : null })),
+        ...(mode === "分帧" ? [data(chunk({ emptyChoices: true, usage: zero }))] : [])
+      ]);
+    await expect(run({ content: "", reasoning: "" })).resolves.toMatchObject({
+      status: "failed",
+      errorCode: "llm.empty_response",
+      usage: { inputTokens: 5, cacheHitTokens: 2, outputTokens: 0 }
+    });
+    for (const earlier of [false, true])
+      for (const delta of [{ content: "雾" }, { reasoning: "线索" }, { content: " " }])
+        await expect(run(delta, earlier)).rejects.toMatchObject({
+          code: "llm.provider_protocol_error",
+          retryable: false
+        });
+  });
+  it.each(["同帧", "分帧"])("已有思考时拒绝显式零推理计数 %s", async (mode) => {
+    const run = (counts: unknown, reasoning: string, earlier = false) =>
+      replay([
+        ...(earlier ? [data(chunk({ reasoning }))] : []),
+        data(
+          chunk({
+            content: "雾",
+            reasoning: earlier ? null : reasoning,
+            finishReason: "stop",
+            usage: mode === "同帧" ? counts : null
+          })
+        ),
+        ...(mode === "分帧" ? [data(chunk({ emptyChoices: true, usage: counts }))] : [])
+      ]);
+    const zero = { ...usage, completion_tokens_details: { reasoning_tokens: 0 } };
+    const accepted = { status: "succeeded", content: "雾", usage: { outputTokens: 11 } };
+    await expect(run(zero, "")).resolves.toMatchObject(accepted);
+    await expect(run(usage, "线索")).resolves.toMatchObject(accepted);
+    for (const details of [{ safety_tokens: 0 }, { reasoning_tokens: 1 }])
+      await expect(run({ ...usage, completion_tokens_details: details }, "线索")).resolves.toMatchObject(
+        accepted
+      );
+    for (const earlier of [false, true])
+      await expect(run(zero, "线索", earlier)).rejects.toMatchObject({
+        code: "llm.provider_protocol_error",
+        retryable: false
+      });
+  });
+  it("同帧和独立用量均核对输出上限、缓存别名和已知明细", async () => {
+    const limit = REQUEST.maxOutputTokens;
+    const exact = {
+      ...usage,
+      completion_tokens: limit,
+      total_tokens: usage.prompt_tokens + limit,
+      prompt_tokens_details: { cached_tokens: usage.prompt_cache_hit_tokens },
+      completion_tokens_details: { safety_tokens: 1, reasoning_tokens: 10, other: "渠道扩展" }
+    };
+    for (const together of [true, false]) {
+      const run = (counts: unknown) =>
+        replay([
+          ...head,
+          ...(together
+            ? [data(chunk({ finishReason: "stop", usage: counts }))]
+            : [data(chunk({ finishReason: "stop" })), data(chunk({ emptyChoices: true, usage: counts }))])
+        ]);
+      await expect(run(exact)).resolves.toMatchObject({ usage: { outputTokens: limit, cacheHitTokens: 2 } });
+      await expect(run({ ...usage, completion_tokens_details: { safety_tokens: 0 } })).resolves.toMatchObject(
+        {
+          usage: { outputTokens: usage.completion_tokens }
+        }
+      );
+      for (const change of [
+        { completion_tokens: limit + 1, total_tokens: exact.total_tokens + 1 },
+        { prompt_tokens_details: { cached_tokens: 1 } },
+        { completion_tokens_details: { safety_tokens: -1 } },
+        { completion_tokens_details: { safety_tokens: limit + 1 } },
+        { completion_tokens_details: { reasoning_tokens: -1 } },
+        { completion_tokens_details: { reasoning_tokens: limit + 1 } }
+      ]) {
+        await expect(run({ ...exact, ...change })).rejects.toMatchObject({
+          code: "llm.provider_protocol_error",
+          retryable: false
+        });
+      }
+    }
   });
   it.each(["aborted", "length"] as const)(
     "有用量的 %s 保留已输出内容的费用但拒绝交稿",

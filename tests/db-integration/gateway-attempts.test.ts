@@ -24,6 +24,7 @@ const flash: FlashTariff = {
   peak: { inputPerToken: 2, cacheHitPerToken: 0.04, outputPerToken: 8 },
   standard: { inputPerToken: 1, cacheHitPerToken: 0.02, outputPerToken: 4 }
 };
+const maxOutputTokens = 48;
 const usage = {
   prompt_tokens: 7,
   prompt_cache_hit_tokens: 2,
@@ -31,17 +32,18 @@ const usage = {
   completion_tokens: 11,
   total_tokens: 18
 };
-const part = (content: string, end = false, actual = model) =>
-  "data: " +
-  JSON.stringify({
-    model: actual,
-    id: "receipt",
-    choices: [{ index: 0, delta: { content }, finish_reason: end ? "stop" : null }],
-    ...(end ? { usage } : {})
-  }) +
-  "\n\n";
-const reject = (res: ServerResponse) => {
-  res.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
+const zeroOutput = { ...usage, completion_tokens: 0, total_tokens: usage.prompt_tokens };
+const zeroReasoning = { ...usage, completion_tokens_details: { reasoning_tokens: 0 } };
+const event = (choices: unknown[], counts?: typeof usage, actual = model) =>
+  "data: " + JSON.stringify({ model: actual, id: "receipt", choices, usage: counts }) + "\n\n";
+const part = (content: string, end = false, actual = model, counts: typeof usage = usage) =>
+  event(
+    [{ index: 0, delta: { content }, finish_reason: end ? "stop" : null }],
+    end ? counts : undefined,
+    actual
+  );
+const reject = (res: ServerResponse, delay = "0") => {
+  res.writeHead(429, { "content-type": "application/json", "retry-after": delay });
   res.end(JSON.stringify({ error: { type: "rate_limit_error", code: "request_not_accepted" } }));
 };
 const success = (res: ServerResponse) => {
@@ -56,7 +58,7 @@ const request = () => ({
   requestId: uuid(),
   taskKind: "writer_chapter_draft" as const,
   inputTokensEstimate: 7,
-  maxOutputTokens: 48,
+  maxOutputTokens,
   messages: [{ role: "user" as const, content: "只作回放" }],
   model: old
 });
@@ -223,6 +225,57 @@ it("未受理后只重试一次，跨时段按物理调用锁价，重建连接�
   ).toEqual([{ amount: 123 }, { amount: 123 }]);
 });
 
+it.each(["6", "9007199254741"])("已确认未受理但 Retry-After 为 %s 秒时不重发", async (delay) => {
+  const h = await lab((res) => {
+    reject(res, delay);
+  });
+  const r = request();
+  await expect(h.gateway().callStream(ctx(), r, observer)).rejects.toMatchObject({
+    code: "llm.rate_limited",
+    retryable: false,
+    attempts: [{ outcome: "failed" }]
+  });
+  expect(h.count()).toBe(1);
+  expect(await h.read(0)).toMatchObject({ rejection: "429_not_accepted", usageId: null, usage: null });
+  expect(await db.sql`select id from llm_usage_events where task_id=${r.taskId}`).toHaveLength(0);
+  expect(await db.sql`select id from quota_monthly_buckets where user_id=${book.userId}`).toHaveLength(0);
+});
+
+it("无输出且零计数仍结算输入，保留空响应失败", async () => {
+  const h = await lab((res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(part("", true, model, zeroOutput) + "data: [DONE]\n\n");
+  });
+  await expect(h.gateway().callStream(ctx(), request(), observer)).rejects.toMatchObject({
+    code: "llm.empty_response",
+    retryable: false,
+    attempts: [{ outcome: "failed" }]
+  });
+  expect(h.count()).toBe(1);
+  expect(await h.read(0)).toMatchObject({
+    rejection: null,
+    usage: { status: "failed", inputTokens: 5, cacheHitTokens: 2, outputTokens: 0, costMicrounits: 6 }
+  });
+  expect(
+    await db.sql`select cost_consumed_microunits::int as amount from quota_monthly_buckets where user_id=${book.userId}`
+  ).toEqual([{ amount: 6 }, { amount: 6 }]);
+});
+
+const contradictoryUsage = new Map(
+  Object.entries({
+    正文同帧零输出: zeroOutput,
+    思考分帧零输出: zeroOutput,
+    思考同帧零推理计数: zeroReasoning,
+    思考分帧零推理计数: zeroReasoning,
+    输出超过请求上限: {
+      ...usage,
+      completion_tokens: maxOutputTokens + 1,
+      total_tokens: usage.prompt_tokens + maxOutputTokens + 1
+    },
+    安全明细超过输出: { ...usage, completion_tokens_details: { safety_tokens: usage.completion_tokens + 1 } },
+    缓存别名冲突: { ...usage, prompt_tokens_details: { cached_tokens: usage.prompt_cache_hit_tokens - 1 } }
+  })
+);
 it.each([
   "首字前",
   "正文后",
@@ -234,11 +287,13 @@ it.each([
   "反序拒绝",
   "矛盾用量",
   "反序用量",
+  ...contradictoryUsage.keys(),
   "default",
   "injected",
   "wrapper"
 ] as const)("%s保留待核，重连不再外发", async (mode) => {
   const c = new AbortController();
+  const counts = contradictoryUsage.get(mode);
   const h = await lab(
     (res) => {
       if (mode === "首字前") {
@@ -269,7 +324,15 @@ it.each([
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
-      if (mode === "矛盾用量" || mode === "反序用量") {
+      if (mode === "思考分帧零输出" || mode === "思考同帧零推理计数" || mode === "思考分帧零推理计数") {
+        const thought = event([{ index: 0, delta: { reasoning_content: "线索" }, finish_reason: null }]);
+        const delta = mode === "思考分帧零输出" ? {} : { content: "雾" };
+        const end = [{ index: 0, delta, finish_reason: "stop" }];
+        const tail = mode === "思考同帧零推理计数" ? event(end, counts) : event(end) + event([], counts);
+        res.end(thought + tail + "data: [DONE]\n\n");
+      } else if (counts) {
+        res.end(part("雾", true, model, counts) + "data: [DONE]\n\n");
+      } else if (mode === "矛盾用量" || mode === "反序用量") {
         const [first, last] = mode === "矛盾用量" ? ([64, 1] as const) : ([1, 64] as const);
         const frame = part("雾", true)
           .replace(
@@ -287,7 +350,7 @@ it.each([
   const r = request();
   await expect(
     h.gateway().callStream(ctx(), r, observer, { executionSignal: c.signal })
-  ).rejects.toMatchObject({ retryable: false });
+  ).rejects.toMatchObject({ retryable: false, ...(counts && { code: "llm.provider_protocol_error" }) });
   expect(h.count()).toBe(1);
   await db.close();
   db = await openAuthorFixture();
@@ -305,7 +368,9 @@ it.each([
   expect(await db.sql`select id from quota_monthly_buckets where user_id=${book.userId}`).toHaveLength(0);
 });
 it("并发争用同一请求只允许一方派发，明确未受理最多两次", async () => {
-  const h = await lab(reject);
+  const h = await lab((res) => {
+    reject(res);
+  });
   const r = request();
   const outcomes = await Promise.allSettled([
     h.gateway().callStream(ctx(), r, observer),

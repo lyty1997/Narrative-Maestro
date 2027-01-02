@@ -31,6 +31,26 @@ const ChannelUsageSchema = z
   })
   .loose();
 
+// DeepSeek 的缓存别名应与计价字段一致。已知的输出明细均包含在总数中，
+// 不另行加价，也不把这些渠道专有的明细规则套到本机服务。
+const DeepSeekUsageSchema = ChannelUsageSchema.extend({
+  prompt_tokens_details: z.object({ cached_tokens: SafeTokenCountSchema.optional() }).optional(),
+  completion_tokens_details: z
+    .object({
+      reasoning_tokens: SafeTokenCountSchema.optional(),
+      safety_tokens: SafeTokenCountSchema.optional()
+    })
+    .optional()
+}).refine((usage) => {
+  const cached = usage.prompt_tokens_details?.cached_tokens;
+  const details = usage.completion_tokens_details;
+  return (
+    (cached === undefined || cached === usage.prompt_cache_hit_tokens) &&
+    (details?.reasoning_tokens ?? 0) <= usage.completion_tokens &&
+    (details?.safety_tokens ?? 0) <= usage.completion_tokens
+  );
+});
+
 // llama.cpp 的输入总量包含缓存。先拆分，再走与云端相同的守恒检查。
 const LocalUsageSchema = z
   .object({
@@ -78,7 +98,7 @@ const ChatChunkSchema = z
           .loose()
       )
       .max(1),
-    usage: ChannelUsageSchema.nullable().optional()
+    usage: DeepSeekUsageSchema.nullable().optional()
   })
   .loose();
 
@@ -86,7 +106,8 @@ const LocalChunkSchema = ChatChunkSchema.extend({
   usage: LocalUsageSchema.nullable().optional()
 });
 
-type ChannelUsage = z.infer<typeof ChannelUsageSchema>;
+// 本机用量归一化后只有通用计数，DeepSeek 另有可选明细。
+type ChannelUsage = z.infer<typeof DeepSeekUsageSchema>;
 type ChatFinishReason = z.infer<typeof ChatFinishReasonSchema>;
 
 export interface ChatChannel {
@@ -137,10 +158,9 @@ function parseRetryAfterMs(value: string | null): number | null {
   const normalized = value.trim();
   if (normalized.length === 0) return null;
   if (/^[0-9]+$/.test(normalized)) {
-    const seconds = Number(normalized);
-    return Number.isSafeInteger(seconds) && seconds <= Number.MAX_SAFE_INTEGER / 1_000
-      ? seconds * 1_000
-      : null;
+    // RFC 9110 §10.2.3 未限制秒数的位数。超出安全表示范围仍是超长等待，
+    // 不能返回 null 让网关误用未指定时的 1 秒重试。
+    return Math.min(Number(normalized) * 1_000, Number.MAX_SAFE_INTEGER);
   }
   const timestamp = Date.parse(normalized);
   if (!Number.isFinite(timestamp)) return null;
@@ -207,7 +227,29 @@ function providerErrorForHttp(response: Response, providerId: string): LlmProvid
   });
 }
 
-function assertUsageArithmetic(usage: Readonly<ChannelUsage>, providerId: string): void {
+function assertUsageArithmetic(
+  usage: Readonly<ChannelUsage>,
+  providerId: string,
+  maxOutputTokens: number,
+  seen: Readonly<{ content: boolean; thinking: boolean }>
+): void {
+  if (
+    ((seen.content || seen.thinking) && usage.completion_tokens === 0) ||
+    (providerId === "deepseek" && seen.thinking && usage.completion_tokens_details?.reasoning_tokens === 0)
+  ) {
+    throw new LlmProviderError("模型服务已返回的片段与用量中的零计数冲突", {
+      code: "llm.provider_protocol_error",
+      retryable: false,
+      params: { provider_id: providerId }
+    });
+  }
+  if (usage.completion_tokens > maxOutputTokens) {
+    throw new LlmProviderError("模型服务输出计数超过本次请求上限", {
+      code: "llm.provider_protocol_error",
+      retryable: false,
+      params: { provider_id: providerId }
+    });
+  }
   if (usage.prompt_tokens !== usage.prompt_cache_hit_tokens + usage.prompt_cache_miss_tokens) {
     throw new LlmProviderError("模型服务 usage 的 prompt token 拆分不守恒", {
       code: "llm.provider_protocol_error",
@@ -367,6 +409,7 @@ export class ChatCompletionsProvider implements LlmProvider {
       let responseModel: string | undefined;
       let terminalUsage: ChannelUsage | null = null;
       let content = "";
+      const seen = { content: false, thinking: false };
       let sawDone = false;
 
       try {
@@ -436,19 +479,24 @@ export class ChatCompletionsProvider implements LlmProvider {
           }
           providerRequestId = chunk.id;
 
+          // 用量可能随最后一个片段到达，也可能独立到达。只记有无输出，本机思考仍不外传。
+          const choice = chunk.choices[0];
+          const thinking = choice?.delta.reasoning_content;
+          const delta = choice?.delta.content;
+          if (delta) seen.content = true;
+          if (thinking) seen.thinking = true;
           if (chunk.usage !== undefined && chunk.usage !== null) {
-            if (chunk.choices.length !== 0 && chunk.choices[0]?.finish_reason == null) {
+            if (choice && choice.finish_reason == null) {
               throw new LlmProviderError("用量帧不能含未结束的选择", {
                 code: "llm.provider_protocol_error",
                 retryable: false,
                 params: { provider_id: this.providerId }
               });
             }
-            assertUsageArithmetic(chunk.usage, this.providerId);
+            assertUsageArithmetic(chunk.usage, this.providerId, request.maxOutputTokens, seen);
             terminalUsage = chunk.usage;
           }
 
-          const choice = chunk.choices[0];
           if (choice === undefined) {
             if (finishReason === null || terminalUsage === null)
               throw new LlmProviderError("模型用量帧顺序错误", {
@@ -469,11 +517,9 @@ export class ChatCompletionsProvider implements LlmProvider {
               params: { provider_id: this.providerId }
             });
           }
-          const thinking = choice.delta.reasoning_content;
           if (!local && thinking !== undefined && thinking !== null && thinking.length > 0) {
             await observer.onDelta({ type: "thinking", text: thinking, redacted: false });
           }
-          const delta = choice.delta.content;
           if (delta !== undefined && delta !== null && delta.length > 0) {
             content += delta;
             await observer.onDelta({ type: "content", text: delta });

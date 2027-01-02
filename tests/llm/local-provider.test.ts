@@ -167,7 +167,7 @@ describe("本机渠道的选择和预算", () => {
     { LOCAL_LLM_CONTEXT_TOKENS: undefined },
     { LOCAL_LLM_CONTEXT_TOKENS: "8192" },
     { LOCAL_LLM_CONTEXT_TOKENS: "1048577" }
-  ])("缺配置或容量非法直接失败 %j", (diff) => {
+  ])("缺配置或容量非法直接失败 %o", (diff) => {
     expect(() => loadLlmConfigFromEnv({ ...env, ...diff })).toThrow();
   });
   it.each([
@@ -186,6 +186,61 @@ describe("本机渠道的选择和预算", () => {
   });
 });
 describe("真实回环连接", () => {
+  it.each(["同帧", "分帧"])("本机零输出计数核对片段且不泄露思考 %s", async (mode) => {
+    const zero = { ...usage, completion_tokens: 0, total_tokens: usage.prompt_tokens };
+    const tail = mode === "同帧" ? frame([stop], { usage: zero }) : finish + frame([], { usage: zero });
+    const deltas = [{ content: "雾" }, { reasoning_content: "不公开" }, { content: "" }];
+    const host = await listen((res) => {
+      res.end(frame([{ index: 0, delta: deltas.shift(), finish_reason: null }]) + tail + done);
+    });
+    try {
+      const { gateway, store } = setup(host.url);
+      const events: unknown[] = [];
+      const run = () =>
+        gateway.callStream(ctx, input, {
+          onEvent(event) {
+            events.push(event);
+          }
+        });
+      for (let i = 0; i < 2; i++)
+        await expect(run()).rejects.toMatchObject({ code: "llm.provider_protocol_error", retryable: false });
+      expect(JSON.stringify(events)).not.toContain("不公开");
+      expect(store.events).toHaveLength(0);
+      expect(store.buckets.size).toBe(0);
+      await expect(run()).rejects.toMatchObject({ code: "llm.empty_response" });
+      expect(host.calls).toHaveLength(3);
+      expect(store.events).toMatchObject([{ status: "failed", inputTokens: 7, outputTokens: 0 }]);
+      expect(store.buckets.size).toBe(2);
+    } finally {
+      await host.close();
+    }
+  });
+  it("本机核对输出上限并忽略其他渠道的专有用量明细", async () => {
+    const counts = {
+      ...usage,
+      completion_tokens_details: { safety_tokens: "本机扩展", reasoning_tokens: 0 }
+    };
+    const host = await listen((res) => res.end(start + finish + frame([], { usage: counts }) + done));
+    try {
+      const { gateway, store } = setup(host.url);
+      const call = (maxOutputTokens: number) =>
+        gateway.callStream(ctx, { ...input, maxOutputTokens }, observer);
+      await expect(call(usage.completion_tokens - 1)).rejects.toMatchObject({
+        code: "llm.provider_protocol_error",
+        retryable: false
+      });
+      expect(store.events).toHaveLength(0);
+      expect(store.buckets.size).toBe(0);
+      await expect(call(usage.completion_tokens)).resolves.toMatchObject({
+        finalAttempt: { usage: { outputTokens: 4 } }
+      });
+      expect(host.calls).toHaveLength(2);
+      expect(store.events).toHaveLength(1);
+      expect(store.buckets.size).toBe(2);
+    } finally {
+      await host.close();
+    }
+  });
   it("按任务设置结构化输出，忽略思考字段，用量与结束选择同帧或分帧均只记一次", async () => {
     let sent = 0;
     const host = await listen((res) =>
