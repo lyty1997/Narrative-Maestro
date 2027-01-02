@@ -83,6 +83,10 @@ it.each([
   ],
   ["unit", "managed-service-pipe", "受管启动时限，准备端等待超过普通窗口仍可交付一次"],
   ["unit", "managed-service-wire", "受管启动时限 首问 12 秒和建库 19 秒，实际转送和账本按原请求判定"],
+  ["unit", "web/cli-grant-recheck", "失联或查询失败时标为待核实，重连或再次聚焦可恢复"],
+  ["unit", "web/cli-grant-switch", "历史书目核对只调用 v3 只读列表，不上报活动或续签"],
+  ["db", "db-integration/cli-grant-instant", "单书首发偏移纳秒，同号等价截止重放原快照，异参冲突"],
+  ["db", "db-integration/cli-logout-period", "原登录自然到期后，八小时独立委托只结束本书并只认原号回执"],
   ["unit", "managed-pair", "桌面预检逐帧核验原号并拒绝截断、串轮和回放"],
   ["windows", "managed-scheduler", "控制帧独占封存并拒绝占用、错序、混放、链接及重复发布"],
   ["windows", "managed-scheduler", "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止"],
@@ -161,7 +165,7 @@ it.each([
   ["unit", "managed-service-pipe-io", "独立准备端拒绝 抢先回收，不能靠受管端预检替代"]
 ] as const)("无人值守回归 %s / %s / %s 缺文件、跳过或换名都不可签收", (target, file, name) => {
   const report = result(target);
-  const belongs = (row: { name: string }) => row.name.endsWith(file + ".test.ts");
+  const belongs = (row: { name: string }) => row.name.replaceAll("\\", "/").endsWith("/" + file + ".test.ts");
   expect(() =>
     requireMatrix({ ...report, testResults: report.testResults.filter((r) => !belongs(r)) }, target)
   ).toThrow(/文件/);
@@ -204,28 +208,32 @@ it("Linux 必测覆盖受管入口、全周期和长篇评分，不能用 Window
     "scripts/managed-service-pairing": 9,
     "scripts/managed-service-receipt": 44,
     "scripts/managed-service-registry": 22,
-    "scripts/managed-service-round": 13,
+    "scripts/managed-service-round": 15,
     "scripts/managed-service-transfer-expiry": 23,
     "scripts/managed-service-transfer-policy": 49,
     "scripts/managed-service-transfer": 23,
     "scripts/managed-service-unit": 11,
     "scripts/managed-site-linux": 2,
     "scripts/managed-site-lock": 3,
-    "scripts/managed-site": 20,
+    "scripts/managed-site": 22,
     "scripts/managed-writer-capacity": 13,
-    "scripts/managed-writer": 74,
+    "scripts/managed-writer": 77,
     "core/long-story": 6,
     "core/long-story-scope": 5,
     "core/long-story-acceptance": 25,
-    "scripts/managed-pair": 91,
+    "scripts/managed-pair": 101,
+    "scripts/native-auth-recovery": 3,
+    "scripts/native-package": 29,
+    "scripts/native-mcp-hosts": 3,
+    "web/cli-grant-recheck": 24,
     "scripts/managed-writer-space": 5,
     "scripts/managed-writer-volume": 12,
-    "scripts/managed-service-registry-lock": 11,
+    "scripts/managed-service-registry-lock": 13,
     "scripts/managed-writer-archive": 10,
-    "scripts/required-matrix": 71,
+    "scripts/required-matrix": 75,
     "scripts/managed-service-host": 25,
     "scripts/managed-service-pipe": 73,
-    "scripts/managed-service-runner": 46,
+    "scripts/managed-service-runner": 51,
     "scripts/controller-channel": 47,
     "scripts/managed-service-wire-format": 46,
     "scripts/managed-service-wire": 72

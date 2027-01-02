@@ -369,6 +369,14 @@ jobs:
           google-chrome --version
           pnpm test:e2e:m1
 
+      - name: Verify grant reconciliation and author handoff in Chrome
+        timeout-minutes: 8
+        run: pnpm test:cli:m1
+
+      - name: Verify historical grants and the absence of activity renewal
+        timeout-minutes: 5
+        run: bash scripts/test-db.sh --runtime cli-activity
+
       - name: Stop local dev services
         if: always()
         run: docker compose --env-file .env -f deploy/docker-compose.dev.yml down -v --remove-orphans
