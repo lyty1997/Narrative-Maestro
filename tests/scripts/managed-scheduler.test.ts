@@ -5,6 +5,9 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { confirmTask, taskSlot } from "../../scripts/cross-machine/managed-scheduler.ts";
@@ -16,6 +19,39 @@ const b = "8f012c8e-374f-4407-a832-1a39f963c5c7";
 const boot = "READY A\r\n";
 const open = boot + "RUNNING A " + a + "\r\n";
 const done = open + "DONE A " + a + "\r\n";
+it.runIf(process.platform === "win32")(
+  "控制帧独占封存并拒绝占用、错序、混放、链接及重复发布",
+  { timeout: 30000 },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "nm-frame-"));
+    try {
+      const exe = join(dir, "fixture.exe");
+      const built = spawnSync(
+        String.raw`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`,
+        [
+          "/nologo",
+          "/noconfig",
+          "/warnaserror+",
+          "/platform:x64",
+          "/reference:System.dll,System.Core.dll",
+          "/out:" + exe,
+          ...[
+            "scripts/cross-machine/LabControl.cs",
+            "scripts/cross-machine/LabControlFolders.cs",
+            "tests/scripts/LabControlCheck.cs"
+          ].map((file) => join(process.cwd(), file))
+        ],
+        { windowsHide: true, encoding: "utf8", timeout: 12000 }
+      );
+      expect(built.status, built.stdout + built.stderr).toBe(0);
+      const run = spawnSync(exe, [], { cwd: dir, encoding: "utf8", windowsHide: true, timeout: 10000 });
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout.trim()).toBe("FRAME_OK");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+);
 function launch(frames: string[], code: number | null = 0, check: () => void = () => undefined) {
   const allow = vi.fn();
   const stopped = vi.fn();

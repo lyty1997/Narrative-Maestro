@@ -12,6 +12,7 @@ import { verifyDesktopBuilds } from "./desktop-packages.ts";
 import { receivePackages, type DesktopTransfer } from "./desktop-intake.ts";
 import { windowsInbox } from "./desktop-inbox.ts";
 import { guard, type Owner } from "./lab.ts";
+import { labClock } from "./lab-window.ts";
 import {
   candidateId,
   signedLabRecord,
@@ -81,6 +82,7 @@ export function stageDesktop(
   task: Prepared,
   source: DesktopTransfer | "sealed" = windowsInbox
 ) {
+  const clock = labClock();
   const { local, op, candidate, root } = stageContext(host, task);
   const permit = takeDesktopAction(
     host.privateDir,
@@ -88,19 +90,22 @@ export function stageDesktop(
     task.reserve,
     task.reserved,
     host.observe,
-    host.refresh
+    host.refresh,
+    clock
   );
   if (!permit) return readDesktopStage(host, task);
   guard(!inspect(root));
   mkdirSync(root);
   const packages = join(root, "packages");
   // 已封存的本机夹具和传送区分别接收，缺件或失联也不能退回另一种来源。
+  let release: (() => void) | undefined;
   if (source === "sealed")
     verifyDesktopBuilds(directory(join(host.base, "incoming", candidate)), op.claim.slot, packages);
-  else receivePackages(host.base, op.claim.run, packages, source);
+  else release = receivePackages(host.base, op.claim.run, packages, source);
   verifyDesktopBuilds(packages, op.claim.slot);
   permit(() => {
     verifyDesktopBuilds(packages, op.claim.slot);
+    release?.();
   });
   const write = (name: string, value: unknown) => {
     writeFileSync(join(root, name), JSON.stringify(value), { flag: "wx", flush: true });
@@ -136,6 +141,7 @@ export function startDesktop(
   writerStage: SignedLabRecord,
   launch: (job: DesktopStart, recheck: () => void) => void
 ) {
+  const clock = labClock();
   const { local, op } = stageContext(host, task);
   const command = verifyLabOperation(local, start);
   guard(command.action === "start" && command.requestHash === op.requestHash);
@@ -147,7 +153,8 @@ export function startDesktop(
     task.reserve,
     task.reserved,
     host.observe,
-    host.refresh
+    host.refresh,
+    clock
   );
   if (!permit) return false;
   const recheck = () => {

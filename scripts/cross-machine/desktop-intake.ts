@@ -12,6 +12,7 @@ import {
   openSync,
   readdirSync,
   readSync,
+  unlinkSync,
   writeSync,
   type Stats
 } from "node:fs";
@@ -81,7 +82,13 @@ export function receivePackages(base: string, run: string, dest: string, transfe
   owner.shape.run.parse(run);
   const inbox = directory(join(base, "transfer", "inbox"));
   const holder = inspect(inbox);
-  guard(holder?.isDirectory());
+  guard(holder);
+  guard(holder.isDirectory());
+  const { dev, ino } = holder;
+  const sameInbox = () => {
+    const current = inspect(directory(inbox));
+    guard(current?.dev === dev && current.ino === ino);
+  };
   const remaining = new Set(readdirSync(inbox));
   const files: { source: string; build: (typeof builds)[number]; name: string; info: Stats }[] = [];
   let total = 0;
@@ -99,8 +106,7 @@ export function receivePackages(base: string, run: string, dest: string, transfe
   guard(files.length > 0 && !remaining.size);
   function recheck() {
     guard(transfer.owners(inbox) === true);
-    const current = inspect(directory(inbox));
-    guard(current?.dev === holder?.dev && current?.ino === holder?.ino);
+    sameInbox();
     guard(readdirSync(inbox).length === files.length);
     for (const item of files) unchanged(item.info, inspect(item.source));
   }
@@ -110,4 +116,15 @@ export function receivePackages(base: string, run: string, dest: string, transfe
   const buffer = Buffer.allocUnsafe(256 * 1024);
   for (const item of files) copyOne(item.source, join(dest, item.build, item.name), item.info, buffer);
   recheck();
+  // 只有受管副本已核验、双方仍允许选版时才可移除。先完整复查，绝不按目录通删。
+  return () => {
+    recheck();
+    for (const item of files) {
+      sameInbox();
+      unchanged(item.info, inspect(item.source));
+      unlinkSync(item.source);
+    }
+    sameInbox();
+    guard(readdirSync(inbox).length === 0);
+  };
 }

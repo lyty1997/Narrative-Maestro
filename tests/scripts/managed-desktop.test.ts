@@ -286,12 +286,39 @@ it("只从本轮平铺收件区接纳双包，原件丢失后原号只能读回�
   const f = transferred();
   renameSync(f.dir, f.dir + "-offline");
   const receipt = f.receive();
-  expect(f.owners).toHaveBeenCalledTimes(2);
+  expect(readdirSync(f.inbox)).toEqual([]);
+  expect(f.owners).toHaveBeenCalledTimes(3);
   renameSync(f.inbox, f.inbox + "-removed");
   expect(f.receive()).toEqual(receipt);
-  expect(f.owners).toHaveBeenCalledTimes(2);
+  expect(f.owners).toHaveBeenCalledTimes(3);
   expect(f.issue()).toBe(true);
   expect(f.launch).toHaveBeenCalledTimes(1);
+});
+
+it("双包核验后传送原件换成同名副本，保留现场且不交付选版", () => {
+  const f = transferred();
+  const source = join(f.inbox, f.op.claim.run + ".linux." + win.setup);
+  const old = join(f.root, "old");
+  const host = f.host(f.task.stage);
+  let calls = 0;
+  const delayed = {
+    ...host,
+    refresh(nonce: string) {
+      const answer = host.refresh(nonce);
+      if (++calls === 2) {
+        renameSync(source, old);
+        copyFileSync(old, source);
+      }
+      return answer;
+    }
+  };
+  const files = readdirSync(f.inbox);
+  expect(() => stageDesktop(delayed, f.task, { owners: f.owners })).toThrow();
+  expect(calls).toBe(2);
+  expect(readdirSync(f.inbox)).toEqual(files);
+  expect(existsSync(join(f.selected, "stage.json"))).toBe(false);
+  expect(f.receive).toThrow();
+  expect(f.launch).not.toHaveBeenCalled();
 });
 
 it.each([
