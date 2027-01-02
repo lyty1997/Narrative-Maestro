@@ -51,6 +51,25 @@ export function hasPendingAnswer(row: Registration) {
   return !!inspect(pendingFile(row));
 }
 
+// 与图形向导复用同一份原答复。只有本人选择“核实原申请”才能切换到待核实目标。
+async function pendingChoice(row: Registration, raw: Buffer, signal: AbortSignal) {
+  const { target } = matchAnswer(row, raw);
+  const terminal = createInterface({ input: process.stdin, output: process.stdout, historySize: 0 });
+  try {
+    const answer = await terminal.question(
+      "待核实的写作机为" +
+        target.name +
+        "（" +
+        target.host +
+        "）。输入 1 核实原申请，成功后切换。仅在确认原申请失效时输入 2 改用新码。其他输入取消。",
+      { signal }
+    );
+    return answer.trim();
+  } finally {
+    terminal.close();
+  }
+}
+
 export async function authenticate(
   row: Registration,
   parent: AbortSignal,
@@ -60,6 +79,8 @@ export async function authenticate(
   const { target } = row.entry;
   const limit = (ms: number) => AbortSignal.any([parent, AbortSignal.timeout(ms)]);
   if (!replace && target?.kind === "ssh" && sharedDevice(row)) {
+    if (hasPendingAnswer(row))
+      console.log("另有待核实的配对。本次只检查当前连接。请用 remote add 核实原申请。");
     try {
       await verifyConnection(row, limit(CLI_REQUEST_MS));
       console.log(
@@ -104,12 +125,22 @@ export async function authenticate(
   try {
     requireCurrent(row);
     const old = inspect(pending);
-    if (old && (!replace || dialog === "recover")) {
+    const signal = limit(300000);
+    if (old && (!replace || !dialog || dialog === "recover")) {
       registered = true;
-      return await complete(checkedBytes(pending, DEVICE_BYTES));
+      const raw = checkedBytes(pending, DEVICE_BYTES);
+      const choice = replace && !dialog ? await pendingChoice(row, raw, signal) : "1";
+      signal.throwIfAborted();
+      if (!sameFile(old, inspect(pending)) || !checkedBytes(pending, DEVICE_BYTES).equals(raw))
+        throw new Error("原申请已变化");
+      if (choice === "1") return await complete(raw);
+      if (choice !== "2") {
+        console.error("已取消，原申请和目标未改变。");
+        return 1;
+      }
+      registered = false;
     }
     if (dialog === "recover") return 1;
-    const signal = limit(300000);
     const address = dialog?.address ?? (await select(signal));
     if (!address) {
       console.error("请核对写作机提供的私网地址和端口。");
@@ -164,7 +195,9 @@ export async function authenticate(
   } catch {
     console.error(
       registered
-        ? "连接核对未完成，原目标未改变。请用 auth 重试原登记。确认已失效后可用 remote add 重新连接。"
+        ? replace && target?.kind === "ssh"
+          ? "连接核对未完成，原目标未改变。请用 remote add 核实原申请，成功后再切换。"
+          : "连接核对未完成，原目标未改变。请用 auth 重试原登记。确认已失效后可用 remote add 重新连接。"
         : issue + "原目标未改变。"
     );
     return 1;

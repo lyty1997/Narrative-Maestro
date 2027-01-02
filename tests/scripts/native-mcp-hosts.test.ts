@@ -5,7 +5,7 @@
  */
 
 import { it, expect } from "vitest";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { hostState, hosts, planHosts } from "../../scripts/native/mcp-hosts.ts";
@@ -65,6 +65,14 @@ it("两个宿主共享一个带空格的中文路径，失败回退、更新及�
     writeFileSync(c, readFileSync(c, "utf8").replace("narrative-maestro.exe", "personal.exe"));
     expect(hostState(solo, "codex", home)).toBe("同名配置不同");
     expect(() => planHosts(solo, { ...solo }, ["codex"], home)).toThrow("冲突");
+    const customized = Buffer.concat([unchanged, Buffer.from("\nstartup_timeout_sec = 20\n")]);
+    writeFileSync(c, customized);
+    const maintenance = { ...solo };
+    planHosts(solo, maintenance, "preserve", home)(stageFile, noop);
+    expect(maintenance.mcp_hosts).toEqual(["codex"]);
+    expect(readFileSync(c)).toEqual(customized);
+    expect(() => planHosts(maintenance, { ...row }, "preserve", home)).toThrow("仍引用原程序");
+    writeFileSync(c, readFileSync(c, "utf8").replace("narrative-maestro.exe", "personal.exe"));
     planHosts(solo, undefined, [], home)(stageFile, noop);
     expect(readFileSync(c, "utf8")).toContain("personal.exe");
     writeFileSync(c, unchanged);
@@ -75,6 +83,44 @@ it("两个宿主共享一个带空格的中文路径，失败回退、更新及�
     planHosts(agOnly, undefined, [], home)(stageFile, noop);
     expect(JSON.parse(readFileSync(a, "utf8"))).toEqual(JSON.parse(oldA));
     expect(readFileSync(c, "utf8")).toBe(oldC + "# later\n");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it.each(hosts)("取消登记后仍保护自定义入口依赖的旧程序 %s", (host) => {
+  const home = mkdtempSync(join(tmpdir(), "nm-mcp-custom-"));
+  try {
+    const config =
+      host === "codex"
+        ? join(home, ".codex", "config.toml")
+        : join(home, ".gemini", "config", "mcp_config.json");
+    mkdirSync(dirname(config), { recursive: true });
+    const old = { path: join(home, "旧版", "narrative-maestro.exe") } as Registration;
+    const next = { path: join(home, "新版", "narrative-maestro.exe") } as Registration;
+    const commit = () => undefined;
+    planHosts(undefined, old, [host], home)(stageFile, commit);
+    const original = readFileSync(config, "utf8");
+    const custom =
+      host === "codex"
+        ? original + "startup_timeout_sec = 20\n"
+        : original.replace('"command"', '"disabled":false,"command"');
+    writeFileSync(config, custom);
+    const cancelled = { ...old };
+    planHosts(old, cancelled, [], home)(stageFile, commit);
+    expect(readFileSync(config, "utf8")).toBe(custom);
+    expect(() => planHosts(cancelled, next, "preserve", home)).toThrow("仍引用原程序");
+    const maintenance = { ...cancelled };
+    planHosts(cancelled, maintenance, "preserve", home)(stageFile, commit);
+    expect(maintenance.mcp_hosts).toEqual([host]);
+    expect(() => planHosts(maintenance, next, "detect", home)).toThrow("仍引用原程序");
+    expect(readFileSync(config, "utf8")).toBe(custom);
+
+    const personal = custom.replace("narrative-maestro.exe", "personal.exe");
+    writeFileSync(config, personal);
+    planHosts(maintenance, next, "preserve", home)(stageFile, commit);
+    expect(next.mcp_hosts).toBeUndefined();
+    expect(readFileSync(config, "utf8")).toBe(personal);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

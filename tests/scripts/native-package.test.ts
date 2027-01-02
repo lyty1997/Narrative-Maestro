@@ -246,6 +246,58 @@ it("图形首装按现有配置自动登记，升级不扩展，重新检测才�
   expect(readFileSync(ag, "utf8")).toBe("{}");
 });
 
+it.each(["codex", "antigravity"] as const)(
+  "升级保留仍指向旧版的个人 MCP 配置和可运行原件 %s",
+  async (host) => {
+    const a = area();
+    const codex = host === "codex";
+    const config = codex
+      ? join(a.base, ".codex", "config.toml")
+      : join(a.base, ".gemini", "config", "mcp_config.json");
+    const personal = (command: string) =>
+      codex
+        ? "[mcp_servers.narrative-maestro]\ncommand = " +
+          JSON.stringify(command) +
+          '\nargs = ["mcp"]\nstartup_timeout_sec = 20\n'
+        : JSON.stringify({
+            mcpServers: { "narrative-maestro": { command, args: ["mcp"], disabled: false } }
+          });
+    mkdirSync(dirname(config), { recursive: true });
+    const original = encode({ ...a.old, mcp_hosts: [host] });
+    writeFileSync(a.record, original);
+    writeFileSync(config, personal(a.old.path));
+    versionCheck.path = installPath(a.root, a.next.version);
+    writeFileSync(join(a.source, client), "已有程序");
+    writeFileSync(join(a.source, notice), "许可");
+    const dialog = installer(a.source, a.next, a.base);
+    const act = (...fields: string[]) => dialog(fields, new AbortController().signal);
+    const selected = codex ? "2" : "1";
+    await act("inspect", a.root);
+    for (const action of ["preview", "rescan"]) {
+      await expect(act(action, a.root, selected)).rejects.toThrow("仍使用当前程序");
+      await expect(act("commit")).rejects.toThrow();
+    }
+    expect(readFileSync(a.record, "utf8")).toBe(original);
+    expect(readFileSync(a.old.path, "utf8")).toBe("已有程序");
+    expect(readFileSync(config, "utf8")).toBe(personal(a.old.path));
+    expect(existsSync(versionCheck.path)).toBe(false);
+
+    // 预览时已改指向别处，提交前恢复对旧版的依赖，不能按旧预览清理。
+    writeFileSync(config, personal("personal"));
+    await act("preview", a.root, selected);
+    writeFileSync(config, personal(a.old.path));
+    await expect(act("commit")).rejects.toThrow("新版本未启用");
+    expect(readFileSync(a.record, "utf8")).toBe(original);
+    expect(readFileSync(a.old.path, "utf8")).toBe("已有程序");
+    expect(readFileSync(config, "utf8")).toBe(personal(a.old.path));
+    writeFileSync(config, personal("personal"));
+    await act("preview", a.root, selected);
+    expect((await act("commit"))[0]).toBe("done");
+    expect(readRegistration(a.root)?.path).toBe(versionCheck.path);
+    expect(readFileSync(config, "utf8")).toBe(personal("personal"));
+  }
+);
+
 it("冲突、损坏的配置逐项跳过，不写未初始化的助手，预览后更改则拒绝提交", async () => {
   const a = area();
   const root = join(a.base, "新安装");

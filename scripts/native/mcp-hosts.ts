@@ -7,7 +7,7 @@
 import { randomUUID } from "node:crypto";
 import { renameSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, isAbsolute, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "smol-toml";
 import { modify, applyEdits } from "jsonc-parser";
@@ -19,6 +19,7 @@ import type { stageFile } from "./install.ts";
 
 export const hosts = ["antigravity", "codex"] as const;
 export type Host = (typeof hosts)[number];
+export class HostStillUsesClient extends Error {}
 const name = "narrative-maestro";
 const entry = (path: string) => ({ command: path, args: ["mcp"] });
 const object = z.record(z.string(), z.unknown());
@@ -69,6 +70,8 @@ export function planHosts(
   describe?: (host: Host, effect: string) => void
 ): CommitHosts {
   const edits: Edit[] = [];
+  // 即使预览时没有要写的字段，切换登记也会让旧路径失效。提交前再核对原宿主。
+  const expected = new Map<string, Buffer | undefined>();
   const managed: Host[] = [];
   const automatic = typeof selected === "string";
   function prepare(host: Host) {
@@ -80,11 +83,13 @@ export function planHosts(
     }
     const path = location(host, home);
     if (automatic && !inspect(path)) {
+      if (owned && next) expected.set(path, undefined);
       describe?.(host, "未找到配置，已跳过");
       return;
     }
     directory(dirname(path));
     const before = inspect(path) ? checkedBytes(path, limit) : undefined;
+    if (owned && next) expected.set(path, before);
     if (automatic && !before) throw new Error("配置已变化");
     // Antigravity 首次启动会留下零字节文件。只接纳确实为空的初始状态，回退时还原零字节。
     const source = before?.length ? decode(before) : host === "codex" ? "" : "{}";
@@ -95,6 +100,16 @@ export function planHosts(
     }
     if (actual !== undefined && (!owned || !prior || !isDeepStrictEqual(actual, entry(prior.path)))) {
       console.error(host, "同名 MCP 已存在或已修改，保留用户配置。");
+      // 用户只增加超时等参数时，不能丢弃归属再删除仍被引用的程序。
+      // 仅比较路径，不打开用户配置中给出的命令或解析外部链接。
+      if (owned && prior && next) {
+        const command = object.parse(actual)["command"];
+        if (typeof command === "string" && isAbsolute(command) && relative(prior.path, command) === "") {
+          if (prior.path !== next.path) throw new HostStillUsesClient("个人 MCP 配置仍引用原程序");
+          // 同版补装或取消登记都保留这份个人配置。下次升级仍须核对它对原程序的依赖。
+          managed.push(host);
+        }
+      }
       if (wanted && !automatic) throw new Error("同名 MCP 冲突");
       describe?.(host, "保留个人配置");
       return;
@@ -121,6 +136,7 @@ export function planHosts(
     describe?.(host, !wanted ? "移除入口" : actual === undefined ? "新增入口" : "更新入口");
     console.log(host, path, wanted ? "将登记 " + next.path + " mcp" : "将移除所属 MCP");
     edits.push({ path, before, after });
+    expected.set(path, after);
   }
   for (const host of hosts) {
     try {
@@ -138,6 +154,10 @@ export function planHosts(
       for (const edit of edits) {
         replace(edit.path, edit.before, edit.after, stage);
         applied.push(edit);
+      }
+      for (const [path, bytes] of expected) {
+        if (bytes ? !checkedBytes(path, limit).equals(bytes) : inspect(path))
+          throw new Error("宿主配置已变化");
       }
       commit();
     } catch (cause) {

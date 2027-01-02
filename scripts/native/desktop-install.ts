@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { apply, plan, migrationPreview } from "./install.ts";
-import { hosts, planHosts, hostState } from "./mcp-hosts.ts";
+import { hosts, planHosts, hostState, HostStillUsesClient } from "./mcp-hosts.ts";
 import { skillTargets, skillView, planSkills } from "./skill-choice.ts";
 import { localPath, readRegistration, installed } from "./files.ts";
 import { previewCommandPath } from "./command-path.ts";
@@ -88,8 +88,12 @@ export function installer(source: string, release: Manifest, home = homedir()): 
       job.hosts = planHosts(prior, job.next, mode, home, (host, effect) => {
         changes.push(label(host) + " · " + effect);
       });
-    } catch {
+    } catch (error) {
       const host = hosts[changes.length];
+      if (host && error instanceof HostStillUsesClient)
+        throw new DisplayError(
+          label(host) + " 的 MCP 配置已自定义，仍使用当前程序。请先核对该入口再升级。已保留原安装和个人配置。"
+        );
       throw new DisplayError(
         "无法核对 " + (host ? label(host) : "助手") + " 的原配置。请检查配置文件和权限，已保留原安装。"
       );
