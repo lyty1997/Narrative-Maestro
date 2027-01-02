@@ -81,7 +81,7 @@ async function usingPeer<T>(socket: Socket, signal: AbortSignal, work: (active: 
 export type FramedEntry = (
   request: WireRequest,
   reader: WireReader,
-  send: (bytes: Buffer) => Promise<void>,
+  send: (bytes: Buffer, deadline?: AbortSignal) => Promise<void>,
   window: ReturnType<typeof wireBudget>["normal"]
 ) => Promise<Buffer>;
 
@@ -93,7 +93,8 @@ export function receiveEntry(
   framed?: FramedEntry
 ) {
   return usingPeer(socket, signal, async (active) => {
-    const { normal, supply } = wireBudget(active);
+    const windows = wireBudget(active);
+    const { normal } = windows;
     guard(uid > 0 && (await whileActive(normal.signal, peerUid(socket))) === uid);
     const reader = wireReader(socket);
     const { bytes, request } = await reader.first(normal.signal);
@@ -106,7 +107,7 @@ export function receiveEntry(
       return;
     }
     guard(framed);
-    const window = request.op === "supply" ? supply : normal;
+    const window = windows.request(request);
     const next = wireSequence(request.op);
     const peer = wireInteractive(request.op) ? reader.watch(window.signal) : undefined;
     let receiving = false;
@@ -124,13 +125,14 @@ export function receiveEntry(
     const result = await framed(
       request,
       reader,
-      async (frame) => {
+      async (frame, deadline) => {
         const turn = next(frame);
+        const sending = deadline ? AbortSignal.any([delivery.signal, deadline]) : delivery.signal;
         guard(peer && turn !== "final");
-        await reader.confirmOpen(delivery.signal);
+        await reader.confirmOpen(sending);
         window.check();
         receiving = turn === "body";
-        await writeWire(socket, frame, delivery.signal);
+        await writeWire(socket, frame, sending);
       },
       delivery
     ).finally(() => peer?.detach());

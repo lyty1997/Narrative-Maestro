@@ -107,6 +107,11 @@ export type SignedLabRecord = z.infer<typeof signed>;
 const evidence = z.strictObject({ native: signed, cross: signed, controller: signed, command: signed });
 export type LabEvidence = z.infer<typeof evidence>;
 
+// 转送器只按清单声明分配等待时间。命令归属和签名仍由 verifyLabOperation 核实。
+export function declaredAction(command: SignedLabRecord) {
+  return parseLabRecord(Buffer.from(command.payload), instruction).action;
+}
+
 function bytes(kind: Kind, payload: string): Buffer {
   return Buffer.from("nm348-lab/v1/" + kind + "\n" + payload, "utf8");
 }

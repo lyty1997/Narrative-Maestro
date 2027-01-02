@@ -12,6 +12,7 @@ import { enrollmentFrame } from "../../packages/core/src/pairing/endpoint.ts";
 import { inspect } from "../native/files.ts";
 import { owner } from "../remote/system.ts";
 import { guard } from "./lab.ts";
+import { whileActive } from "./managed-service-pipe-io.ts";
 import { verifiedRegistry, type LocalCheck } from "./managed-service-registry.ts";
 
 type Registry = Awaited<ReturnType<typeof verifiedRegistry>>;
@@ -43,7 +44,7 @@ async function enroll(socket: Socket, registry: Registry, fence: LocalCheck) {
 export async function openWriterRegistrar(
   pins: Parameters<typeof verifiedRegistry>[0],
   run: string,
-  fence: Parameters<typeof verifiedRegistry>[2],
+  fence: Parameters<typeof verifiedRegistry>[2] & { confirmRegistration(): Promise<void> },
   hold: () => void
 ) {
   const registry = await verifiedRegistry(pins, run, fence);
@@ -111,8 +112,15 @@ export async function openWriterRegistrar(
   try {
     signal.throwIfAborted();
     fence.check();
+    // 原站就绪、设备现状查询和监听均可能等待。复核前始终拒绝连接，只有本次
+    // 挑战通过且仍是原套接字才交给登记账号。
     const original = lstatSync(pairingSocket);
     guard(original.isSocket() && original.uid === 0);
+    await whileActive(signal, fence.confirmRegistration());
+    signal.throwIfAborted();
+    fence.check();
+    const observed = lstatSync(pairingSocket);
+    guard(server.listening && observed.dev === original.dev && observed.ino === original.ino);
     chownSync(pairingSocket, 0, registry.uid);
     chmodSync(pairingSocket, 0o660);
     const file = lstatSync(pairingSocket);

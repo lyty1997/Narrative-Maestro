@@ -67,7 +67,12 @@ function fixture() {
   const freeze = vi.fn().mockResolvedValue(undefined);
   const registry = { uid: process.getuid?.(), accept, freeze };
   ctl.start.mockResolvedValue(registry);
-  const gate = { signal: cancel.signal, check: vi.fn(), checkPending: vi.fn() };
+  const gate = {
+    signal: cancel.signal,
+    check: vi.fn(),
+    checkPending: vi.fn(),
+    confirmRegistration: vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+  };
   let ref: Awaited<ReturnType<typeof openWriterRegistrar>> | undefined;
   async function start() {
     ctl.group = Number(registry.uid);
@@ -82,6 +87,42 @@ function fixture() {
   return { cancel, hold, accept, registry, freeze, gate, start, send, held: () => ref };
 }
 describe.runIf(process.platform === "linux")("仅开放本轮的本机登记入口", () => {
+  test.each(["允许", "拒绝", "停用"] as const)("受管启动时限，监听后核验%s才决定登记可用性", async (mode) => {
+    await lab(async (f) => {
+      const blocked = deferred<undefined>();
+      const waiting = deferred<undefined>();
+      f.gate.confirmRegistration.mockImplementationOnce(async () => {
+        waiting.resolve(undefined);
+        await blocked.promise;
+        if (mode === "拒绝") throw Error("失效");
+      });
+      const task = f.start();
+      const outcome = task.then(
+        () => true,
+        () => false
+      );
+      try {
+        expect(await Promise.race([waiting.promise, outcome])).toBeUndefined();
+        expect(existsSync(ctl.path)).toBe(true);
+        await expect(f.send()).rejects.toThrow();
+        expect(f.accept).not.toHaveBeenCalled();
+        if (mode === "停用") f.cancel.abort();
+        blocked.resolve(undefined);
+        expect(await outcome).toBe(mode === "允许");
+        expect(f.gate.confirmRegistration).toHaveBeenCalledOnce();
+        if (mode === "允许") {
+          await expect(f.send()).resolves.toEqual({ answer: "ok" });
+          expect(f.accept).toHaveBeenCalledOnce();
+        } else {
+          expect(f.accept).not.toHaveBeenCalled();
+          expect(existsSync(ctl.path)).toBe(false);
+        }
+      } finally {
+        blocked.resolve(undefined);
+        await outcome;
+      }
+    });
+  });
   test("真实内核 UID 与受许可写作服务一致才交付，两次后关闭，退役独立核验", async () => {
     await lab(async (f) => {
       const port = await f.start();

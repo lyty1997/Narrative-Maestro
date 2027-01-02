@@ -7,7 +7,7 @@ import { getAsset } from "node:sea";
 import { pins } from "./batch-policy.ts";
 import { parseLabRecord } from "./dedicated.ts";
 import { guard } from "./lab.ts";
-import { runWriterManager } from "./managed-service.ts";
+import { runWriterManager, withStoppedWriter, type WriterMaintenance } from "./managed-service.ts";
 import { entryPins, inspectEntry } from "./managed-service-entry-binding.ts";
 import { serveEntry } from "./managed-service-entry-listener.ts";
 import { serviceHistory } from "./managed-service-registry.ts";
@@ -43,6 +43,24 @@ function assemble(binding: Binding, processes: Processes, consoleMode: boolean) 
     }
   });
   return { access: inspectEntry(entry, consoleMode ? "disabled" : "active"), tasks };
+}
+
+// 维护只在本机复核服务已停、传送被禁用、无任务或业务残留后选择原件。无远程路由。
+export function withWriterMaintenance<T>(
+  binding: Binding,
+  processes: Processes,
+  use: (site: WriterMaintenance) => Promise<T>
+) {
+  guard(process.stdin.isTTY);
+  const { access, tasks } = assemble(binding, processes, true);
+  return withStoppedWriter(
+    access.binding,
+    (expected) => {
+      access.quiet(expected);
+      return tasks.idle();
+    },
+    use
+  );
 }
 
 export async function runWriterHost(binding: Binding, processes: Processes): Promise<void> {

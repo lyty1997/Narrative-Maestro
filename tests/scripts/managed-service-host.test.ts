@@ -20,9 +20,11 @@ import type * as Binding from "../../scripts/cross-machine/managed-service-entry
 import { connectEntry, submitEntry } from "../../scripts/cross-machine/managed-service-entry-channel.ts";
 import { exchangeWriterBytes } from "../../scripts/cross-machine/controller-channel.ts";
 import { controllerWriter } from "../../scripts/cross-machine/controller-writer.ts";
+import type * as Dedicated from "../../scripts/cross-machine/dedicated.ts";
 import { writerInstance } from "../../scripts/cross-machine/dedicated.ts";
 import {
   labPolicy,
+  verifyLabOperation,
   proofHash,
   signLabRecord,
   type LabAction
@@ -32,7 +34,12 @@ import {
   inspectFirstApproval,
   sealFirstApproval
 } from "../../scripts/cross-machine/managed-service-approval.ts";
-import { runWriterHost } from "../../scripts/cross-machine/managed-service-host.ts";
+import * as releases from "../../scripts/cross-machine/managed-writer-release.ts";
+import { reservationFor } from "../../scripts/cross-machine/lab-reservation.ts";
+import { writerJournal } from "../../scripts/cross-machine/managed-writer-journal.ts";
+import { baseline } from "../../scripts/cross-machine/managed-writer-retirement.ts";
+import { approvedWriter } from "../../scripts/cross-machine/managed-service-approval.ts";
+import { runWriterHost, withWriterMaintenance } from "../../scripts/cross-machine/managed-service-host.ts";
 import { managedTasks } from "../../scripts/cross-machine/managed-service-runner.ts";
 import { withSiteLock } from "../../scripts/cross-machine/managed-site-lock.ts";
 
@@ -52,9 +59,29 @@ const machine = vi.hoisted(() => ({
   unit: vi.fn(),
   stop: vi.fn(),
   history: vi.fn(),
+  quiet: vi.fn(),
+  activity: vi.fn(),
   prompt: vi.fn(),
   uid: 911
 }));
+// 仅替换专机公钥的实物，保留固定实例、账号、来源和签名校验。
+const keyText = vi.hoisted(() => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA" + "S".repeat(42));
+vi.mock("../../scripts/cross-machine/dedicated.ts", async (load) => {
+  const d = await load<typeof Dedicated>();
+  const { inventory } = await import("../../scripts/cross-machine/lab.ts");
+  const { digest } = await import("../../scripts/native/package.ts");
+  return {
+    ...d,
+    dedicatedSlot: inventory.refine(
+      (s) =>
+        s.hostKey === digest(keyText) &&
+        d.dedicatedSlot.safeParse({
+          ...s,
+          hostKey: "a80cd622338b5ecedf8b1a137196f5132555015cbdbec8f8a44f013286d1fe51"
+        }).success
+    )
+  };
+});
 vi.mock("node:sea", () => ({ getAsset: machine.asset }));
 vi.mock("node:readline/promises", () => ({
   createInterface: () => ({
@@ -80,7 +107,7 @@ vi.mock("../../scripts/cross-machine/managed-linux-inspect.ts", async (load) => 
 }));
 vi.mock("../../scripts/cross-machine/managed-site-linux.ts", () => ({ installedSite: machine.installed }));
 vi.mock("../../scripts/cross-machine/managed-service-registry.ts", () => ({
-  idleActivity: () => ({ history: undefined, pending: [], disabled: [], expired: 0 }),
+  idleActivity: machine.activity,
   serviceHistory: machine.history
 }));
 vi.mock("../../scripts/cross-machine/batch-lifetime.ts", () => ({
@@ -150,7 +177,7 @@ const slot = {
   linux: { instance: writerInstance, user: "nm-lab-writer" },
   windows: { instance, user: "nm-lab-a" },
   windowsB: { instance, user: "nm-lab-b" },
-  hostKey: "a80cd622338b5ecedf8b1a137196f5132555015cbdbec8f8a44f013286d1fe51",
+  hostKey: digest(keyText),
   version: "1.5.15",
   packages: { windows: sha(1), linux: sha(2) }
 };
@@ -189,7 +216,7 @@ const native = signLabRecord(
 );
 const cross = signLabRecord(
   "cross",
-  { ...common, source, tools: sha(11), package: sha(2), workbench: sha(12) },
+  { ...common, source, tools: sha(11), package: sha(2), workbench: digest("old-web") },
   roles.cross.privateKey
 );
 const controller = signLabRecord(
@@ -273,7 +300,11 @@ function fixture(tty = false) {
     fingerprint: transfer.pins.fingerprint
   });
   machine.binding.mockReturnValue(actual.transfer);
-  machine.check.mockReturnValue({ scope: machine.scope, binding: machine.binding });
+  machine.activity.mockReturnValue({ history: undefined, pending: [], disabled: [], expired: 0 });
+  machine.quiet.mockImplementation((expected: string) => {
+    expect(expected).toBe(actual.transfer);
+  });
+  machine.check.mockReturnValue({ scope: machine.scope, binding: machine.binding, quiet: machine.quiet });
   machine.asset.mockImplementation((key: string) => {
     expect(key).toBe("pins");
     return new TextEncoder().encode(
@@ -334,6 +365,205 @@ function fixture(tty = false) {
   );
   return { base, config, client, ports, approve, start: () => runWriterHost(transfer, ports) };
 }
+
+// 在独立授权目录中重建已结算的一轮和下一次尚未启动的换版，不开业务或传送服务。
+async function maintenance() {
+  const f = fixture(true);
+  await f.approve();
+  const raw = command("stage");
+  const op = verifyLabOperation(policy, raw);
+  const a = reservationFor(op);
+  const b = {
+    ...a,
+    run: sha(40).slice(-24),
+    batch: sha(42).slice(-24),
+    candidate: sha(44),
+    request: sha(45)
+  };
+  const ledger = new LabLedger(f.base, policy.generation);
+  const journal = writerJournal(f.base, policy);
+  const removed = ["A", "E"].map((letter, i) => ({
+    deviceId: "0195aaf0-5a4c-7101-9090-55555555555" + String(i),
+    fingerprint: "SHA256:" + letter.repeat(43)
+  }));
+  const body = {
+    machine: writerInstance,
+    run,
+    rows: removed.map((item) => ({
+      ...item,
+      created: "2026-01-01T00:00:00.000001Z",
+      disabled: "2026-01-01T01:00:00.000002Z"
+    }))
+  };
+  const history = { ...body, sha256: digest(JSON.stringify(body)) };
+  const registration = {
+    registry: { transportUid: 1002, devices: [], removed },
+    keys: "",
+    hostKey: keyText,
+    port: 22
+  };
+  const activity = { history, pending: [], disabled: [], expired: 0 };
+  const archive = baseline({ ...registration, ...activity });
+  machine.activity.mockReturnValue(activity);
+  const initial = machine.installed() as { identity: () => unknown };
+  const site = { ...initial, idle: vi.fn(() => true), registration: () => structuredClone(registration) };
+  machine.installed.mockReturnValue(site);
+  const folder = join(f.base, "candidates", a.candidate);
+  mkdirSync(folder, { mode: 0o700 });
+  for (const [file, content] of [
+    ["cross.json", JSON.stringify(cross)],
+    ["native.json", JSON.stringify(native)],
+    ["workbench", "old-web"]
+  ] as const)
+    writeFileSync(join(folder, file), content, { mode: 0o400, flag: "wx" });
+  ledger.openBatch(a);
+  ledger.reserve(a);
+  journal.select(1, {
+    run,
+    request: a.request,
+    candidate: a.candidate,
+    stage: op.commandHash,
+    staged: true,
+    baseline: sha(21),
+    start: sha(22),
+    job: sha(23),
+    running: true,
+    retire: sha(24),
+    devices: [sha(25), sha(26)],
+    archive,
+    collect: sha(27),
+    cleared: true,
+    rollback: false
+  });
+  ledger.finish(a, "passed");
+  ledger.closeBatch({ batch: a.batch, candidate: a.candidate });
+  ledger.openBatch(b);
+  ledger.reserve(b);
+  journal.select(2, {
+    run: b.run,
+    request: b.request,
+    candidate: b.candidate,
+    stage: sha(29),
+    staged: true,
+    baseline: archive,
+    start: null,
+    job: null,
+    running: false,
+    retire: null,
+    devices: null,
+    archive: null,
+    collect: null,
+    cleared: false,
+    rollback: false
+  });
+  const use = (visit: Parameters<typeof withWriterMaintenance>[2]) =>
+    withWriterMaintenance(transfer, f.ports, visit);
+  const restore = () => use(({ manager }) => Promise.resolve(manager.restoreSelection(raw)));
+  return { f, a, b, raw, ledger, journal, site, folder, registration, use, restore };
+}
+
+describe.runIf(process.platform === "linux")("停用维护", () => {
+  it.each(["登记", "归档", "撤销"] as const)("原件读完%s变化必须回滚选择且保持停机", async (cause) => {
+    const { ledger, journal, b, restore, registration, f } = await maintenance();
+    const status = ledger.stop();
+    const verify = releases.verifyWriterRelease;
+    const change = vi.spyOn(releases, "verifyWriterRelease").mockImplementationOnce((...args) => {
+      const id = verify(...args);
+      if (cause === "登记") registration.keys = "extra";
+      if (cause === "归档")
+        machine.activity.mockReturnValueOnce({ history: undefined, pending: [], disabled: [], expired: 0 });
+      if (cause === "撤销") mkdirSync(join(f.config, "STOPPED"));
+      return id;
+    });
+    await expect(restore()).rejects.toThrow();
+    expect(change).toHaveBeenCalledOnce();
+    expect(journal.selected()?.candidate).toBe(b.candidate);
+    expect(journal.get(b.run)?.rollback).toBe(false);
+    expect(ledger.status()).toEqual(status);
+    expect(f.ports.start).not.toHaveBeenCalled();
+  });
+  it("原件读完现场重新忙碌，不能提交回退再报错", async () => {
+    const { ledger, site, journal, b, restore } = await maintenance();
+    const status = ledger.stop();
+    const verify = releases.verifyWriterRelease;
+    const change = vi.spyOn(releases, "verifyWriterRelease").mockImplementationOnce((...args) => {
+      const id = verify(...args);
+      site.idle.mockReturnValue(false);
+      return id;
+    });
+    await expect(restore()).rejects.toThrow();
+    expect(change).toHaveBeenCalledOnce();
+    expect(journal.selected()?.candidate).toBe(b.candidate);
+    expect(journal.get(b.run)?.rollback).toBe(false);
+    expect(ledger.status()).toEqual(status);
+  });
+  it("明确停止后持锁复核并幂等选回上轮原件，原运行入口仍被拒绝", async () => {
+    const { a, b, ledger, journal, raw, f, use, restore } = await maintenance();
+    await expect(restore()).rejects.toThrow();
+    expect(journal.selected()?.candidate).toBe(b.candidate);
+    const status = ledger.stop();
+    let stale: (() => string) | undefined;
+    let oldFile: (() => number) | undefined;
+    await use(async ({ manager, observe, host }) => {
+      expect(Object.keys(manager)).toEqual(["restoreSelection"]);
+      expect(Object.keys(host)).toEqual(["measure"]);
+      expect(observe()).toMatchObject({ stopped: true, running: 0, active: 0, unresolved: 0 });
+      await expect(withSiteLock(f.base, () => Promise.resolve())).rejects.toThrow();
+      const release = host.measure(a.candidate);
+      oldFile = () => release.openWorkbench();
+      stale = () => manager.restoreSelection(raw);
+      expect(stale()).toBe(a.candidate);
+    });
+    expect(stale).toBeDefined();
+    expect(stale).toThrow();
+    expect(oldFile).toThrow();
+    expect(await restore()).toBe(a.candidate);
+    expect(journal.selected()?.candidate).toBe(a.candidate);
+    expect(journal.get(b.run)?.rollback).toBe(true);
+    expect(ledger.status()).toEqual(status);
+    expect(ledger.lookup(b.run)?.outcome).toBeNull();
+    expect(() => approvedWriter(machine.site, measure)).toThrow();
+    expect(machine.check).toHaveBeenCalledWith(transfer, "disabled");
+    expect(machine.quiet).toHaveBeenCalledWith(actual.transfer);
+    expect(machine.unit).toHaveBeenCalledWith("approval");
+    expect(machine.scope).not.toHaveBeenCalled();
+    expect(f.ports.start).not.toHaveBeenCalled();
+    expect(f.ports.open).not.toHaveBeenCalled();
+    expect(existsSync(machine.socket)).toBe(false);
+    await withSiteLock(f.base, () => Promise.resolve());
+  });
+  it.each(["占锁", "进程", "现场", "传送", "撤销", "登记", "旧件", "已启动", "归档", "断代"] as const)(
+    "遇到%s异常保留失败选择和原用量",
+    async (cause) => {
+      const { f, b, ledger, journal, registration, site, folder, restore } = await maintenance();
+      const status = ledger.stop();
+      if (cause === "进程") f.ports.idle.mockReturnValue(false);
+      if (cause === "现场") site.idle.mockReturnValue(false);
+      if (cause === "传送") machine.quiet.mockImplementationOnce(unsupported);
+      if (cause === "撤销") mkdirSync(join(f.config, "STOPPED"));
+      if (cause === "登记") registration.keys = "unexpected";
+      if (cause === "旧件") rmSync(join(folder, "workbench"));
+      if (cause === "已启动")
+        journal.update(2, b.request, (row) => {
+          row.start = sha(50);
+        });
+      if (cause === "归档")
+        machine.activity.mockReturnValueOnce({ history: undefined, pending: [], disabled: [], expired: 0 });
+      if (cause === "断代") machine.unit.mockReturnValueOnce(sha(60));
+      if (cause === "占锁")
+        await withSiteLock(f.base, async () => {
+          await expect(restore()).rejects.toThrow();
+        });
+      else await expect(restore()).rejects.toThrow();
+      expect(journal.selected()?.candidate).toBe(b.candidate);
+      expect(journal.get(b.run)?.rollback).toBe(false);
+      expect(ledger.status()).toEqual(status);
+      expect(f.ports.open).not.toHaveBeenCalled();
+      expect(f.ports.start).not.toHaveBeenCalled();
+      await withSiteLock(f.base, () => Promise.resolve());
+    }
+  );
+});
 
 type Fixture = ReturnType<typeof fixture>;
 

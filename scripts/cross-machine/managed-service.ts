@@ -13,15 +13,19 @@ import { parseLabRecord } from "./dedicated.ts";
 import { guard } from "./lab.ts";
 import { LabLedger } from "./lab-ledger.ts";
 import { preparedWriterIdentity } from "./managed-linux-identity.ts";
-import { approvedWriter, checkSeals, localStopPresent } from "./managed-service-approval.ts";
+import { approvedWriter, checkSeals, localStopPresent, stoppedWriter } from "./managed-service-approval.ts";
 import { serviceMeasurement, writerConsole } from "./managed-service-console.ts";
 import { idleActivity } from "./managed-service-registry.ts";
 import { writerDrivers, type LocalTasks } from "./managed-service-round.ts";
 import { requireServiceUnit, servicePaths } from "./managed-service-unit.ts";
 import { withManagedSite } from "./managed-site.ts";
+import { withSiteLock } from "./managed-site-lock.ts";
+import { readSiteRelease } from "./managed-site-files.ts";
+import { restoreWriterSelection, type ManagedWriter, type WriterHost } from "./managed-writer.ts";
+import type { LabPolicy } from "./lab-admission.ts";
 import { writerJournal } from "./managed-writer-journal.ts";
 import { installedSite } from "./managed-site-linux.ts";
-import { inspectWriter } from "./managed-writer-release.ts";
+import { inspectWriter, writerTrust } from "./managed-writer-release.ts";
 import { assertRegistration, baseline } from "./managed-writer-retirement.ts";
 import { writerAdmission, type WriterAdmission } from "./managed-service-wire-admission.ts";
 import { ledgerSnapshotReader } from "./managed-service-wire-status.ts";
@@ -49,6 +53,122 @@ function localKey(expected: string) {
   } finally {
     bytes.fill(0);
   }
+}
+
+export interface WriterMaintenance {
+  readonly base: string;
+  readonly manager: Pick<ManagedWriter, "restoreSelection">;
+  readonly host: Pick<WriterHost, "measure">;
+  readonly observe: () => {
+    policy: LabPolicy;
+    stopped: boolean;
+    active: number;
+    unresolved: number;
+    running: number;
+  };
+}
+
+// 只由固定程序在本机控制台静态装配。重验旧核准和停机事实，不重新启动服务，
+// 也不复用此前已取消的运行驱动。回调结束即失效，绝不把运行或签发能力交给回调。
+export async function withStoppedWriter<T>(
+  binding: () => string,
+  quiet: (expected: string) => boolean,
+  use: (site: WriterMaintenance) => Promise<T>
+) {
+  const { base } = servicePaths;
+  const measure = serviceMeasurement("approval", binding);
+  return withSiteLock(base, async (locked) => {
+    const approved = stoppedWriter(servicePaths, measure);
+    const { policy, status } = approved;
+    const key = localKey(policy.keys.writer);
+    const ledger = new LabLedger(base, policy.generation);
+    const journal = writerJournal(base, policy);
+    const trust = writerTrust(policy);
+    const installed = installedSite(base);
+    const { gate } = parseLabRecord(new Uint8Array(getAsset("pins")), pins);
+    function idle() {
+      locked();
+      checkSeals(servicePaths, approved);
+      guard(requireServiceUnit("approval") === approved.unit);
+      guard(Object.is(quiet(approved.transfer), true) && Object.is(installed.idle(), true));
+      guard(!localStopPresent(servicePaths));
+      locked();
+      return true;
+    }
+    function read() {
+      return { ...installed.registration(policy), ...idleActivity(gate) };
+    }
+    function observe() {
+      idle();
+      const current = ledger.status();
+      const { last, previous, count } = journal.inventory();
+      guard(
+        current.stopped === "manual" &&
+          current.activeBatch === null &&
+          current.checkpoint === status.checkpoint &&
+          count === current.rounds &&
+          last &&
+          !last.start &&
+          last.run === current.pendingRun &&
+          previous?.cleared
+      );
+      const state = read();
+      guard(
+        state.history?.run === previous.run &&
+          previous.archive === last.baseline &&
+          baseline(state) === previous.archive
+      );
+      guard(
+        state.keys === "" &&
+          state.registry.devices.length === 0 &&
+          state.pending.length === 0 &&
+          state.disabled.length === 0 &&
+          state.expired === 0
+      );
+      locked();
+      return {
+        policy: structuredClone(policy),
+        stopped: true,
+        active: state.registry.devices.length,
+        unresolved: state.pending.length,
+        running: 0
+      };
+    }
+    const host = {
+      idle,
+      read,
+      site() {
+        idle();
+        return { ...installed.identity(policy), local: policy, stopped: true };
+      },
+      measure(candidate: string) {
+        locked();
+        const sealed = readSiteRelease(base, policy, candidate);
+        return {
+          ...sealed,
+          openWorkbench() {
+            locked();
+            return sealed.openWorkbench();
+          }
+        };
+      }
+    };
+    const manager = {
+      restoreSelection(raw: Uint8Array) {
+        observe();
+        return restoreWriterSelection({ host, ledger, journal, key, trust }, raw);
+      }
+    };
+    observe();
+    const result = await use({
+      base,
+      observe,
+      manager,
+      host: { measure: (candidate) => host.measure(candidate) }
+    });
+    observe();
+    return result;
+  });
 }
 
 export async function runWriterManager(fixed: FixedService) {

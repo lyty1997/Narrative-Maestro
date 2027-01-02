@@ -12,6 +12,17 @@ import { wireReader } from "../../scripts/cross-machine/managed-service-wire-io.
 
 const proof = { payload: "{}", signature: "a".repeat(86) };
 const raw = { native: proof, cross: proof, controller: proof, command: proof };
+// 此处只测传送时序。签名真伪由受管入口的完整组合另验。
+function questionFrame(action: "check" | "stage" | "start") {
+  const payload = JSON.stringify({
+    campaign: "a".repeat(24),
+    generation: 1,
+    run: "b".repeat(24),
+    request: "c".repeat(64),
+    action
+  });
+  return encodeWire({ op: "check", raw: { ...raw, command: { ...proof, payload } }, nonce: "b".repeat(64) });
+}
 const claim = { fresh: true, proof };
 const writer = {
   proof,
@@ -93,6 +104,41 @@ it.each(["stage", "start"])("控制端 %s 必须逐次答复且只在末帧后�
   await reader.end(signal);
   input.end();
   expect(await result).toEqual(encodeWire(claim));
+});
+
+it.each([
+  ["stage", 31_000, false],
+  ["start", 119_000, true],
+  ["start", 120_000, false],
+  ["start", 121_000, false]
+] as const)("受管启动时限 %s 单次问答 %i 毫秒，过期答复不写出", async (op, ms, allowed) => {
+  const { input, signal, channel, reader } = setup();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const frame = encodeWire(op === "stage" ? { op, raw } : { op, raw, stage: raw, desktop: proof });
+  const reply = encodeWire({ remainingMs: 600_000, proof });
+  const answer = vi.fn(() => {
+    clock.mockReturnValue(ms);
+    return reply;
+  });
+  const task = exchangeWriterBytes(channel, frame, signal, answer).catch(() => null);
+  try {
+    await reader.first(signal);
+    input.write(encodeWire({ nonce: "4".repeat(64), writer }));
+    const outgoing = await Promise.race([reader.line(signal), task]);
+    if (allowed) {
+      expect(outgoing).toEqual(reply);
+      input.write(encodeWire(claim));
+      await reader.end(signal);
+      input.end();
+      expect(await task).toEqual(encodeWire(claim));
+    } else {
+      expect(outgoing).toBeNull();
+      expect(channel.output.readableLength).toBe(0);
+    }
+    expect(answer).toHaveBeenCalledOnce();
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it("普通单清单先结束写入，再读取一份完整响应", async () => {
@@ -248,11 +294,38 @@ it("当次停机单帧先结束请求，确认回执不可夹带后续帧", asyn
   }
 });
 
+it.each([
+  ["check", 29_000, true],
+  ["check", 30_000, false],
+  ["stage", 30_000, false],
+  ["start", 119_000, true],
+  ["start", 120_000, false]
+] as const)("受管启动时限，转交 %s 挑战等待 %i 毫秒", async (action, ms, allowed) => {
+  const { input, signal, channel, reader } = setup();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const reply = encodeWire(writer);
+  const task = exchangeWriterBytes(channel, questionFrame(action), signal).catch(() => null);
+  try {
+    await reader.first(signal);
+    await reader.end(signal);
+    await turn();
+    clock.mockReturnValue(ms);
+    input.end(reply);
+    expect(await task).toEqual(allowed ? reply : null);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it.each(["legacy", "stop", "check"])("非交互 %s 回执随 EOF 先于写端完成到达，仍可完整读回", async (op) => {
   const input = new PassThrough();
   const abort = new AbortController();
   const frame =
-    op === "legacy" ? Buffer.from(JSON.stringify(raw)) : encodeWire({ op, raw, nonce: "b".repeat(64) });
+    op === "legacy"
+      ? Buffer.from(JSON.stringify(raw))
+      : op === "check"
+        ? questionFrame("check")
+        : encodeWire({ op, raw, nonce: "b".repeat(64) });
   const receipt =
     op === "legacy"
       ? Buffer.from(JSON.stringify(claim))

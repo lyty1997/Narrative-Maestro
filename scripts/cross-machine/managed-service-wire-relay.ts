@@ -22,7 +22,7 @@ export async function relayEntry(input: Readable, output: Writable, link: AbortS
     await writeWire(output, result, windows.normal.signal);
     return;
   }
-  const window = request.op === "supply" ? windows.supply : windows.normal;
+  const window = windows.request(request);
   const conversation = wireInteractive(request.op);
   const next = wireSequence(request.op);
   const peer = conversation ? remote.watch(window.signal) : undefined;
@@ -44,7 +44,7 @@ export async function relayEntry(input: Readable, output: Writable, link: AbortS
     for (;;) {
       const line = await local.line(signal);
       const turn = next(line);
-      const challenge = turn === "answer" ? wireBudget(signal).normal : undefined;
+      const challenge = turn === "answer" ? wireBudget(signal).challenge(request.op) : undefined;
       recheck();
       window.check();
       if (!conversation) {

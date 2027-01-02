@@ -47,9 +47,12 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
     parent.throwIfAborted();
     return local;
   }
-  async function send(request: WireRequest, answer?: (frame: Buffer) => Buffer) {
+  async function send(
+    request: WireRequest,
+    answer?: (frame: Buffer) => Buffer,
+    budget = wireBudget(parent).request(request)
+  ) {
     const frame = encodeWire(wireRequest.parse(request));
-    const budget = wireBudget(parent)[request.op === "supply" ? "supply" : "normal"];
     let active = true;
     function valid() {
       guard(active);
@@ -65,9 +68,11 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
           budget.signal,
           answer &&
             ((line) => {
+              const turn = wireBudget(budget.signal).challenge(request.op);
               valid();
               const result = answer(line);
               valid();
+              turn.check();
               return result;
             })
         )
@@ -133,24 +138,29 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
     key: KeyObject,
     start?: { stage: Uint8Array; desktop: SignedLabRecord }
   ) {
+    const windows = wireBudget(parent);
     const op = verifyLabOperation(check(), raw);
     const action = start ? "start" : "stage";
     guard(op.action === action);
     const seen = new Set<string>();
+    const frame: WireRequest = start
+      ? { op: "start", raw: body(raw), stage: body(start.stage), desktop: start.desktop }
+      : { op: "stage", raw: body(raw) };
+    const budget = windows.request(frame);
     const response = await send(
-      start
-        ? { op: "start", raw: body(raw), stage: body(start.stage), desktop: start.desktop }
-        : { op: "stage", raw: body(raw) },
+      frame,
       (line) => {
         const question = wireReply(action, line);
         guard("nonce" in question && !seen.has(question.nonce));
         seen.add(question.nonce);
         return encodeWire(queue.confirm(raw, question.nonce, question.writer, key));
-      }
+      },
+      budget
     );
     guard(seen.size > 0 && "fresh" in response && "proof" in response && response.fresh);
     const signed = verifyLabReceipt(check(), "writer", response.proof, op);
     guard(signed.result === (start ? "accepted" : "done") && signed.evidence === candidateId(op.claim));
+    budget.check();
     return response.proof;
   }
   return {
@@ -163,9 +173,13 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
       key: KeyObject,
       execute: (respond: DesktopChallenge) => Promise<T>
     ) {
+      const windows = wireBudget(parent);
       const raw = Buffer.from(input);
       const op = verifyLabOperation(check(), raw);
       guard(op.action === "stage" || op.action === "start");
+      const action = op.action;
+      // 桌面入口还等待本轮业务退出。启动时限只约束最后一次启动核对，不能截断已就绪的业务。
+      const lifetime = windows.dispatch(action);
       const seen = new Set<string>();
       let active = true,
         ready = true,
@@ -184,13 +198,15 @@ export function controllerWriter(link: WriterLink, policy: () => LabPolicy, pare
             }
             ready = false;
             seen.add(nonce);
-            const budget = wireBudget(parent).normal;
-            const writer = await send({ op: "check", raw: body(raw), nonce });
+            lifetime.check();
+            const budget = wireBudget(lifetime.signal).challenge(action);
+            const writer = await send({ op: "check", raw: body(raw), nonce }, undefined, budget);
             validate(false);
             guard("status" in writer);
             const controller = queue.confirm(raw, nonce, writer, key);
             check();
             budget.check();
+            lifetime.check();
             ready = true;
             return { writer, controller };
           })

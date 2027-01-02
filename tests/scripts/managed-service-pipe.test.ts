@@ -78,6 +78,7 @@ function fixture(processPort?: Pick<LocalPreparation, "open" | "history">, previ
   };
   const controller = new AbortController();
   const fence = {
+    confirmRegistration: vi.fn().mockResolvedValue(undefined),
     check: () => {
       controller.signal.throwIfAborted();
     },
@@ -437,6 +438,36 @@ it.each(["stop", "intent", "unresolved", "cost", "aborted"] as const)(
   }
 );
 
+it("受管启动时限，准备端等待超过普通窗口仍可交付一次", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const f = fixture();
+    let entered!: () => void;
+    let complete!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    const provision = f.source.provision.bind(f.source);
+    f.source.provision = async (...args) => {
+      entered();
+      await gate;
+      return provision(...args);
+    };
+    const task = f.steps.prepare(input, f.fence).catch(() => null);
+    await ready;
+    await vi.advanceTimersByTimeAsync(31_000);
+    complete();
+    expect(await task).toEqual(job);
+    expect(f.record.prepares).toBe(1);
+    expect(f.record.releases).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("未完成的准备触发原窗口停止，晚到结果不能签收或清卷", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
@@ -453,7 +484,7 @@ it("未完成的准备触发原窗口停止，晚到结果不能签收或清卷"
       });
     const task = expect(f.steps.prepare(input, f.fence)).rejects.toThrow();
     await entered;
-    await vi.advanceTimersByTimeAsync(30000);
+    await vi.advanceTimersByTimeAsync(300_000);
     late(job);
     await task;
     expect(f.record.releases).toBe(0);

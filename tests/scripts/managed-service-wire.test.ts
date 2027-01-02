@@ -1445,41 +1445,114 @@ describe.runIf(linux)("受管入口逐次核对写入", () => {
   );
 });
 
+async function stagedController() {
+  const site = rig();
+  const { errors } = await channel(site);
+  const control = realpathSync.native(mkdtempSync(join(tmpdir(), "wire-ctl-")));
+  onTestFinished(() => {
+    rmSync(control, { recursive: true, force: true });
+  });
+  const policy = () => local;
+  const signal = site.link.signal;
+  const monitor = { clock: slot.slot, elapsedMs: 1, healthy: true, humanActions: 0 };
+  const reopen = () => new SoakQueue(control, policy, () => monitor);
+  const link = controllerLink(site);
+  const client = controllerWriter(link, policy, signal);
+  const check = command("check"),
+    reserve = command("reserve");
+  initializeSoakQueue(control, local, await client.status(check), monitor);
+  const queue = reopen();
+  const expected = await client.status(check);
+  expect(queue.prepare(reserve, expected)).toBe(true);
+  await client.supply(stage, permit(stage, { queue, expected }));
+  await client.preflight(check);
+  const open = command("open");
+  await client.reserve(open, permit(open, { queue, expected }));
+  const debit = await client.reserve(
+    reserve,
+    permit(reserve, { queue, expected: await client.status(check) })
+  );
+  const receipts = queue.receipts(local, reserve, collect);
+  const checkpoint = receipts.reserve(debit.signed);
+  expect(queue.dispatch(reserve, debit.signed, await client.status(check))).toBe(true);
+  const key = roles.controller.privateKey;
+  await client.interactive(stage, queue, key);
+  return { site, errors, policy, signal, monitor, reopen, link, client, queue, receipts, checkpoint, key };
+}
+
+describe.runIf(linux)("受管启动时限", () => {
+  it.each([
+    ["首问 12 秒和建库 19 秒", 12000, 19000, 0, true],
+    ["单问 119 秒", 119000, 0, 0, true],
+    ["单问 121 秒", 121000, 0, 0, false],
+    ["已用 270 秒再等 29 秒", 0, 270000, 29000, true],
+    ["已用 270 秒再等 30 秒", 0, 270000, 30000, false]
+  ] as const)(
+    "%s，实际转送和账本按原请求判定",
+    { timeout: 15000 },
+    async (_, first, preparing, last, allowed) => {
+      const { site, queue, client, key } = await stagedController();
+      const received = vi.spyOn(site.writer, "start");
+      let elapsed = 0;
+      site.launch.mockImplementationOnce(async (_input, fence) => {
+        await fence.confirmRegistration();
+        fence.check();
+      });
+      const original = site.prepare.getMockImplementation();
+      guard(original);
+      site.prepare.mockImplementationOnce(async () => {
+        const result = await original();
+        elapsed += preparing;
+        return result;
+      });
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+      const sign = queue.confirm.bind(queue);
+      const nonces = new Set<string>();
+      vi.spyOn(queue, "confirm").mockImplementation((...args) => {
+        const response = sign(...args);
+        guard(!nonces.has(args[1]));
+        nonces.add(args[1]);
+        if (nonces.size === 1) elapsed += first;
+        if (nonces.size === 3) elapsed += last;
+        return response;
+      });
+      try {
+        const outcome = client.interactive(start, queue, key, { stage, desktop: desktop("stage") });
+        if (allowed) {
+          const proof = await outcome;
+          expect(verifyLabReceipt(local, "writer", proof, verifyLabOperation(local, start)).result).toBe(
+            "accepted"
+          );
+        } else {
+          await expect(outcome).rejects.toThrow();
+          // 发端可能先到期。等原服务退出本次启动，再核查真实账本和收尾。
+          const pending: unknown = received.mock.results[0]?.value;
+          await expect(pending).rejects.toThrow();
+        }
+      } finally {
+        clock.mockRestore();
+      }
+      expect(elapsed).toBe(first + preparing + last);
+      expect(nonces.size).toBe(first === 121000 ? 1 : allowed ? 4 : 3);
+      expect(site.prepare).toHaveBeenCalledTimes(first === 121000 ? 0 : 1);
+      expect(site.launch).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      expect(site.journal.selected()?.running).toBe(allowed);
+      expect(site.ledger.status()).toMatchObject({ batches: 1, rounds: 1, pendingRun: slot.slot });
+      expect(site.ledger.lookup(slot.slot)?.outcome).toBeNull();
+      if (!allowed && preparing) {
+        expect(site.contain).toHaveBeenCalledOnce();
+        expect(site.ledger.status().stopped).toBe("manual");
+      }
+    }
+  );
+});
+
 it.runIf(linux)(
   "控制端经逐帧转送与本机套接字结算，末次回执丢失后只读原号和新状态",
   { timeout: 30000 },
   async () => {
-    const site = rig();
-    const { errors } = await channel(site);
-    const control = realpathSync.native(mkdtempSync(join(tmpdir(), "wire-ctl-")));
-    onTestFinished(() => {
-      rmSync(control, { recursive: true, force: true });
-    });
-    const policy = () => local;
-    const signal = site.link.signal;
-    const monitor = { clock: slot.slot, elapsedMs: 1, healthy: true, humanActions: 0 };
-    const reopen = () => new SoakQueue(control, policy, () => monitor);
-    const link = controllerLink(site);
-    const client = controllerWriter(link, policy, signal);
-    const check = command("check"),
-      reserve = command("reserve");
-    initializeSoakQueue(control, local, await client.status(check), monitor);
-    const queue = reopen();
-    const expected = await client.status(check);
-    expect(queue.prepare(reserve, expected)).toBe(true);
-    await client.supply(stage, permit(stage, { queue, expected }));
-    await client.preflight(check);
-    const open = command("open");
-    await client.reserve(open, permit(open, { queue, expected }));
-    const debit = await client.reserve(
-      reserve,
-      permit(reserve, { queue, expected: await client.status(check) })
-    );
-    const receipts = queue.receipts(local, reserve, collect);
-    const checkpoint = receipts.reserve(debit.signed);
-    expect(queue.dispatch(reserve, debit.signed, await client.status(check))).toBe(true);
-    const key = roles.controller.privateKey;
-    await client.interactive(stage, queue, key);
+    const { site, errors, policy, signal, monitor, reopen, link, client, queue, receipts, checkpoint, key } =
+      await stagedController();
     await client.interactive(start, queue, key, { stage, desktop: desktop("stage") });
     // 双机业务、退役与清理仍用受控夹具。结算真正落盘后仅丢掉最后一条响应。
     const proof = site.retired();

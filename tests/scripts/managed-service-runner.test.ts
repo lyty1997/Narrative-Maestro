@@ -136,6 +136,7 @@ function fixture(mode = "normal") {
   };
   const controller = new AbortController();
   const fence = {
+    confirmRegistration: vi.fn().mockResolvedValue(undefined),
     check: () => {
       controller.signal.throwIfAborted();
     },

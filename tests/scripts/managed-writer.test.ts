@@ -797,7 +797,7 @@ describe("164 受管写作机", () => {
     try {
       f.host.prepare = async (...args) => {
         const job = await prepare(...args);
-        offset = 30001;
+        offset = 300_001;
         return job;
       };
       await expect(f.start()).rejects.toThrow();
@@ -977,7 +977,7 @@ describe("164 受管写作机", () => {
         register = () => {
           fence.check();
         };
-        if (when === "就绪前") offset = 30001;
+        if (when === "就绪前") offset = 300_001;
         register();
         f.trace.push("registration");
       };
@@ -987,7 +987,7 @@ describe("164 受管写作机", () => {
         expect(f.journal.selected()?.running).toBe(false);
       } else {
         await f.start();
-        offset = 30001;
+        offset = 300_001;
         if (!register) throw Error("未启动登记");
         expect(register).not.toThrow();
         expect(f.trace).toEqual(["prepare", "launch", "registration"]);
@@ -1013,12 +1013,12 @@ describe("164 受管写作机", () => {
         sql: string
       ) {
         if (sql.startsWith("UPDATE selections SET ") && ++writes === (phase === "选版" ? 2 : 3))
-          offset = 30001;
+          offset = phase === "启动" ? 300_001 : 30_001;
         return prepare.call(this, sql);
       });
       try {
         await expect(phase === "选版" ? f.stage() : f.start()).rejects.toThrow();
-        expect(offset).toBe(30001);
+        expect(offset).toBe(phase === "启动" ? 300_001 : 30_001);
         const saved = f.journal.selected();
         expect(saved?.staged).toBe(phase === "启动");
         expect(saved?.running).toBe(false);
@@ -1043,7 +1043,7 @@ describe("164 受管写作机", () => {
       let injected = false;
       function deliver(fence: { check(): void }) {
         injected = true;
-        if (fault === "准备超时") offset = 30001;
+        if (fault === "准备超时") offset = 300_001;
         else f.host.measure = () => measure(task(0, 2).candidate);
         fence.check();
         delivered = true;
@@ -1080,7 +1080,7 @@ describe("164 受管写作机", () => {
     try {
       f.host.launch = async (...args) => {
         await launch(...args);
-        offset = 30001;
+        offset = 300_001;
       };
       await expect(f.start()).rejects.toThrow();
       expect(f.trace).toEqual(["prepare", "launch", "contain"]);

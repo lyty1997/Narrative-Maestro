@@ -6,6 +6,7 @@
 import type { KeyObject } from "node:crypto";
 import { digest } from "../native/package.ts";
 import { guard } from "./lab.ts";
+import { labClock } from "./lab-window.ts";
 import { candidateId, type SignedLabRecord, type VerifiedLabOperation } from "./lab-admission.ts";
 import {
   LabLedger,
@@ -86,7 +87,7 @@ export interface WriterHost extends WriterRetirement {
   measure(candidate: string): WriterRelease;
   exclusive<T>(task: () => Promise<T>): Promise<T>;
   prepare(input: Launch, fence: Fence): Promise<unknown>;
-  launch(input: Launch, fence: Fence): Promise<void>;
+  launch(input: Launch, fence: Fence & { readonly confirmRegistration: () => Promise<void> }): Promise<void>;
   freeze(run: string, signal: AbortSignal): Promise<void>;
   audit(run: string): {
     run: string;
@@ -97,6 +98,72 @@ export interface WriterHost extends WriterRetirement {
   };
   release(run: string, fence: Fence): Promise<void>;
   contain(): void;
+}
+
+// 只供本机固定服务在换版失败、双方停止后使用，不是可派发的新动作。
+// 只能选回紧邻的、已清退且仍受信的上一份制品。保留失败轮次与停止标记，不恢复旧库。
+export function restoreWriterSelection(
+  context: {
+    ledger: LabLedger;
+    journal: ReturnType<typeof writerJournal>;
+    trust: string;
+    key: KeyObject;
+    host: Pick<WriterHost, "site" | "idle" | "read" | "measure">;
+  },
+  previousStage: Uint8Array
+) {
+  const { ledger, journal, trust, key, host } = context;
+  const raw = Buffer.from(previousStage);
+  const { last, previous, count } = journal.inventory();
+  guard(last && !last.start && previous?.cleared && previous.candidate !== last.candidate);
+  // 现场检查不打开账本连接。在读取大文件前、持写锁提交时和回读时使用同一组条件。
+  const verifySite = () => {
+    const site = host.site();
+    const { policy, op } = inspectWriter(site, key, raw);
+    guard(writerTrust(policy) === trust && Object.is(site.stopped, true) && Object.is(host.idle(), true));
+    guard(op.action === "stage" && previous.stage === op.commandHash && previous.request === op.requestHash);
+    const current = host.read();
+    verifyArchive(current, op);
+    guard(baseline(current) === previous.archive && previous.archive === last.baseline);
+    return policy;
+  };
+  const verify = () => {
+    const policy = verifySite();
+    const prior = ledger.lookup(previous.run),
+      pending = ledger.lookup(last.run);
+    guard(
+      prior?.outcome === "passed" &&
+        prior.sequence === count - 1 &&
+        prior.request === previous.request &&
+        prior.candidate === previous.candidate
+    );
+    guard(
+      pending?.outcome === null &&
+        pending.sequence === count &&
+        pending.request === last.request &&
+        pending.candidate === last.candidate
+    );
+    const status = ledger.status();
+    guard(status.stopped && status.pendingRun === last.run && status.rounds === count);
+    guard(verifyWriterRelease(policy, raw, host.measure(previous.candidate)) === previous.candidate);
+  };
+  verify();
+  if (!last.rollback)
+    journal.update(
+      count,
+      last.request,
+      (row) => {
+        guard(!row.start);
+        row.rollback = true;
+      },
+      () => {
+        // 读完原件后、实际落盘前再核实现场。此时已持有账本写锁，不能再开连接读账。
+        verifySite();
+      }
+    );
+  verify();
+  guard(journal.selected()?.request === previous.request);
+  return previous.candidate;
 }
 
 export class ManagedWriter {
@@ -124,40 +191,9 @@ export class ManagedWriter {
     return status;
   }
 
-  // 只供本机固定服务在换版失败、双方停止后使用，不是可派发的新动作。
-  // 只能选回紧邻的、已清退且仍受信的上一份制品。保留失败轮次与停止标记，不恢复旧库。
   restoreSelection(previousStage: Uint8Array) {
-    const raw = Buffer.from(previousStage);
-    const { last, previous, count } = this.journal.inventory();
-    guard(last && !last.start && previous?.cleared && previous.candidate !== last.candidate);
-    const verify = () => {
-      const site = this.host.site();
-      const { policy, op } = inspectWriter(site, this.key, raw);
-      guard(
-        writerTrust(policy) === this.trust &&
-          Object.is(site.stopped, true) &&
-          Object.is(this.host.idle(), true)
-      );
-      guard(
-        op.action === "stage" && previous.stage === op.commandHash && previous.request === op.requestHash
-      );
-      guard(this.ledger.lookup(previous.run)?.outcome === "passed");
-      const status = this.ledger.status();
-      guard(status.stopped && status.pendingRun === last.run && status.rounds === count);
-      const current = this.host.read();
-      verifyArchive(current, op);
-      guard(baseline(current) === previous.archive && previous.archive === last.baseline);
-      guard(verifyWriterRelease(policy, raw, this.host.measure(previous.candidate)) === previous.candidate);
-    };
-    verify();
-    if (!last.rollback)
-      this.journal.update(count, last.request, (row) => {
-        guard(!row.start);
-        row.rollback = true;
-      });
-    verify();
-    guard(this.journal.selected()?.request === previous.request);
-    return previous.candidate;
+    const { ledger, journal, trust, key, host } = this;
+    return restoreWriterSelection({ ledger, journal, trust, key, host }, previousStage);
   }
 
   private contain() {
@@ -374,6 +410,7 @@ export class ManagedWriter {
     confirm: ConfirmDispatch,
     delivery?: Delivery
   ) {
+    const clock = labClock();
     const raw = Buffer.from(input);
     const { policy, op, sequence } = this.active(raw);
     const { run, build, round, scenario, slot } = op.claim;
@@ -385,7 +422,9 @@ export class ManagedWriter {
       this.key,
       this.ledger,
       confirm,
-      this.cancellation.signal
+      this.cancellation.signal,
+      clock,
+      delivery?.signal
     );
     const selected = this.journal.selected();
     guard(
@@ -418,7 +457,19 @@ export class ManagedWriter {
     );
     if (!fresh) return { fresh, proof: writerReceipt(policy, op, this.key, "hold", candidate) };
     const launch = Object.freeze({ run, build, round, scenario, candidate, pack: slot.packages[build] });
-    const signal = this.cancellation.signal;
+    // 已派发的准备和子进程必须真正退出后才能释放本机锁。就绪后解除请求计时与连接监听，
+    // 保留整轮停用信号，避免正常收完启动回执时误关后续登记。
+    const startup = new AbortController();
+    const cancel = () => {
+      startup.abort();
+    };
+    const signal = AbortSignal.any([this.cancellation.signal, startup.signal]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      signal.throwIfAborted();
+      clearTimeout(timer);
+      timer = setTimeout(cancel, Math.ceil(approved.remaining()));
+    };
     // 准备后站点已经不空闲，仅重验同一件制品和该轮选择，不能再调用 empty。
     const confirmRelease = () => {
       verifyWriterRelease(this.inspect(raw).policy, raw, this.host.measure(candidate));
@@ -426,11 +477,13 @@ export class ManagedWriter {
       approved.validate();
     };
     const beforeDelivery = () => {
+      signal.throwIfAborted();
       delivery?.signal.throwIfAborted();
       confirmRelease();
       delivery?.check();
       approved.remaining();
     };
+    delivery?.signal.addEventListener("abort", cancel, { once: true });
     try {
       guard(this.empty(raw).baseline === selected.baseline);
       await approved.refresh();
@@ -438,7 +491,7 @@ export class ManagedWriter {
       check();
       approved.validate();
       delivery?.check();
-      approved.remaining();
+      arm();
       const job = writerJob(op, await this.host.prepare(launch, { check: beforeDelivery, signal }));
       check();
       this.journal.update(sequence, op.requestHash, (row) => {
@@ -456,7 +509,17 @@ export class ManagedWriter {
         if (starting) beforeDelivery();
         else check();
       };
-      await this.host.launch(launch, { check: checkLaunch, signal });
+      let asked = false;
+      const confirmRegistration = async () => {
+        guard(starting && !asked);
+        asked = true;
+        beforeDelivery();
+        await approved.refresh();
+        beforeDelivery();
+        arm();
+      };
+      arm();
+      await this.host.launch(launch, { check: checkLaunch, signal, confirmRegistration });
       confirmRelease();
       this.journal.update(
         sequence,
@@ -473,6 +536,9 @@ export class ManagedWriter {
       return { fresh, proof: writerReceipt(policy, op, this.key, "accepted", candidate) };
     } catch {
       return this.hold();
+    } finally {
+      clearTimeout(timer);
+      delivery?.signal.removeEventListener("abort", cancel);
     }
   }
 

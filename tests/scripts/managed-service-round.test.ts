@@ -43,6 +43,7 @@ function fixture() {
   const gate = new AbortController();
   const stopping = new AbortController();
   const fence = {
+    confirmRegistration: vi.fn().mockResolvedValue(undefined),
     signal: gate.signal,
     check: () => {
       gate.signal.throwIfAborted();

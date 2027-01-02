@@ -4,7 +4,8 @@
  * 文件摘要：约束每帧方向、阶段和长度。区分原件文件结束与仍需双向复核的传送连接。
  */
 
-import { uptime } from "node:os";
+import { declaredAction } from "./lab-admission.ts";
+import { labClock, normalMs, startCheckMs, startMs } from "./lab-window.ts";
 import type { Readable, Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { guard } from "./lab.ts";
@@ -59,19 +60,40 @@ export function wireSequence(op: WireRequest["op"]) {
 
 // 读首帧也占用接收预算。单调时钟约束事件循环停顿，uptime 另计休眠。
 export function wireBudget(parent: AbortSignal) {
-  const begin = performance.now(),
-    boot = uptime();
-  function window(ms: number) {
-    const signal = AbortSignal.any([parent, AbortSignal.timeout(ms)]);
+  const clock = labClock();
+  function window(ms: number, margin = 0) {
+    const deadline = clock.window(ms, margin);
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(Math.ceil(deadline.remaining()))]);
     function check() {
       signal.throwIfAborted();
-      const elapsed = performance.now() - begin,
-        suspended = (uptime() - boot) * 1000;
-      guard(elapsed >= 0 && suspended >= 0 && elapsed < ms && suspended + 1000 < ms);
+      deadline.remaining();
     }
     return { check, signal };
   }
-  return { normal: window(30000), supply: window(300000) };
+  const normal = window(normalMs, 1000);
+  function challenge(op: WireRequest["op"]) {
+    return op === "start" ? window(startCheckMs) : normal;
+  }
+  const dispatch = (action: "stage" | "start") => (action === "start" ? window(startMs) : normal);
+  function supply() {
+    return window(300_000, 1000);
+  }
+  return {
+    normal,
+    get supply() {
+      return supply();
+    },
+    challenge,
+    dispatch,
+    request(input: WireRequest) {
+      if (input.op === "supply") return supply();
+      if (input.op === "start") return dispatch(input.op);
+      // 168 转交的启动挑战与独立查账共用 check 帧。独立查账仍为普通时限。
+      if (input.op === "check")
+        return challenge(declaredAction(input.raw.command) === "start" ? "start" : "check");
+      return normal;
+    }
+  };
 }
 
 export function wireReader(input: Readable) {

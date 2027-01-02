@@ -29,7 +29,11 @@ import {
 import { cleanupHash, soakProgress, soakStep } from "../../scripts/cross-machine/lab-soak.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
 import { runControllerSchedule } from "../../scripts/cross-machine/controller-schedule.ts";
-import { initializeDesktopClaims, claimDesktopAction } from "../../scripts/cross-machine/lab-desktop.ts";
+import {
+  initializeDesktopClaims,
+  claimDesktopAction,
+  takeDesktopAction
+} from "../../scripts/cross-machine/lab-desktop.ts";
 const sha = (n: number) => n.toString(16).padStart(64, "0");
 const id = (n: number) => sha(n).slice(-24);
 const pack = (v: unknown) => Buffer.from(JSON.stringify(v));
@@ -341,6 +345,74 @@ it.each(["stopped", "exhausted", "failures"] as const)("写作机状态缺 %s �
   Reflect.deleteProperty(incomplete, field);
   expect(() => queue.prepare(pack(create().proof), incomplete)).toThrow();
   expect(queue.inspect().pending).toBeNull();
+});
+
+it.each([
+  ["首次核验 12 秒后等待 19 秒", 12_000, 19_000, 0, true],
+  ["两次各 119 秒", 119_000, 0, 119_000, true],
+  ["首次核验 121 秒", 121_000, 0, 0, false],
+  ["第二次核验 120 秒", 0, 0, 120_000, false],
+  ["累计 299 秒", 0, 270_000, 29_000, true],
+  ["累计 300 秒", 0, 270_000, 30_000, false]
+] as const)("受管启动时限，执行端领取后%s", (_, first, before, last, allowed) => {
+  const { dir, ledger, send } = isolated();
+  const monitor = { clock: id(60), elapsedMs: 0, healthy: true, humanActions: 0 };
+  initializeSoakQueue(dir, local, ledger.status(), monitor);
+  initializeDesktopClaims(dir, local);
+  const queue = new SoakQueue(
+    dir,
+    () => local,
+    () => monitor
+  );
+  const raw = pack(create().proof);
+  expect(queue.prepare(raw, ledger.status())).toBe(true);
+  send("open");
+  const reserved = send("reserve");
+  expect(queue.dispatch(raw, reserved.proof, ledger.status())).toBe(true);
+  const observe = () => ({
+    local,
+    observed: {
+      manager: local.desktopManager,
+      runner: local.desktopRunner,
+      windowsA: local.windowsA,
+      windowsB: local.windowsB,
+      checkpoint: ledger.status().checkpoint,
+      stopped: false,
+      pack: slot.packages.windows
+    }
+  });
+  const issued = new Set<string>();
+  let elapsed = 0;
+  const take = (action: "stage" | "start") => {
+    const input = pack(create(action).proof);
+    return takeDesktopAction(dir, input, raw, reserved.proof, observe, (nonce) => {
+      const writer = checkWriterAction(local, input, nonce, ledger, identity.writer.privateKey);
+      const controller = queue.confirm(input, nonce, writer, identity.controller.privateKey);
+      if (action === "start") {
+        issued.add(nonce);
+        elapsed += issued.size === 1 ? first : last;
+      }
+      return { writer, controller };
+    });
+  };
+  expect(take("stage")).toBeTypeOf("function");
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  const enabled = vi.fn();
+  const apply = () => {
+    const permit = take("start");
+    if (!permit) throw Error("未取得当次启动许可");
+    elapsed += before;
+    permit(enabled);
+  };
+  try {
+    if (allowed) apply();
+    else expect(apply).toThrow();
+  } finally {
+    clock.mockRestore();
+  }
+  expect(issued.size).toBe(first === 121_000 ? 1 : 2);
+  expect(enabled).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  expect(ledger.status()).toMatchObject({ pendingRun: request.run, rounds: 1 });
 });
 
 it.each(["before-dispatch", "after-stop", "stop-at-commit"] as const)(

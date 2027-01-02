@@ -5,7 +5,8 @@
  */
 import { createHash, createPublicKey, randomBytes, type KeyObject } from "node:crypto";
 import { closeSync, fstatSync, readSync } from "node:fs";
-import { uptime } from "node:os";
+import { dispatchBudget, labClock } from "./lab-window.ts";
+import { whileActive } from "./managed-service-pipe-io.ts";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { parseUniqueJson } from "@narrative-maestro/shared";
@@ -176,22 +177,20 @@ export async function dispatchWindow(
   key: KeyObject,
   ledger: LabLedger,
   confirm: ConfirmDispatch,
-  signal: AbortSignal
+  signal: AbortSignal,
+  clock = labClock(),
+  link?: AbortSignal
 ) {
   const op = verifyLabOperation(policy, raw);
-  const boot = uptime();
-  const since = performance.now();
+  guard(op.action === "stage" || op.action === "start");
+  const budget = dispatchBudget(op.action, clock);
   let checkpoint: string | undefined;
-  let limit = 30000;
 
   // 每次重新问询都在同一个窗口内。签名、磁盘读写和等锁只会消耗预算。
   // 写入选版日志时与账本共用 SQLite，事务内只能读取时钟和取消状态，不能再次取锁。
   function remaining() {
-    const duration = performance.now() - since;
-    const elapsed = uptime() - boot;
     signal.throwIfAborted();
-    guard(elapsed >= 0 && elapsed < 30 && duration >= 0 && duration < limit && (elapsed + 1) * 1000 < limit);
-    return limit - duration;
+    return budget.remaining();
   }
   function validate() {
     const current = ledger.status();
@@ -206,32 +205,28 @@ export async function dispatchWindow(
   }
 
   async function refresh() {
+    signal.throwIfAborted();
+    link?.throwIfAborted();
+    const question = budget.challenge();
     const nonce = randomBytes(32).toString("hex");
     const writer = checkWriterAction(policy, raw, nonce, ledger, key);
     const { status, request } = currentCheck(policy, op, nonce, writer);
     checkpoint ??= status.checkpoint;
-    limit = Math.min(limit, status.remainingMs);
-    const remaining = validate();
+    question.bind(status.remainingMs);
     const deadline = new AbortController();
+    const waiting = AbortSignal.any([deadline.signal, signal, ...(link ? [link] : [])]);
+    const wait = Math.min(validate(), question.remaining());
     const timer = setTimeout(() => {
       deadline.abort();
-    }, remaining);
-    const waiting = AbortSignal.any([deadline.signal, signal]);
-    let abort: (() => void) | undefined;
+    }, Math.ceil(wait));
     try {
-      const reply = await new Promise<ControllerCheck>((resolve, reject) => {
-        abort = () => {
-          reject(new Error("控制端确认已中断"));
-        };
-        waiting.addEventListener("abort", abort, { once: true });
-        void confirm(nonce, writer, waiting).then(resolve, reject);
-      });
-      const { proof, remainingMs } = reply;
+      waiting.throwIfAborted();
+      const { proof, remainingMs } = await whileActive(waiting, confirm(nonce, writer, waiting));
+      waiting.throwIfAborted();
       verifyControllerCheck(policy, proof, op.claim.run, checkedWindow(request, remainingMs));
-      limit = Math.min(limit, remainingMs);
+      question.bind(remainingMs);
       validate();
     } finally {
-      if (abort) waiting.removeEventListener("abort", abort);
       clearTimeout(timer);
     }
   }

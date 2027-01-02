@@ -91,9 +91,14 @@ export function writerDrivers(tasks: LocalTasks, local: LocalChecks): SiteDriver
           guard(!round.freezing && !local.halted() && checked() === round);
           launch.signal.throwIfAborted();
         };
-        round.starting = openWriterRegistrar(local.pins, input.run, { ...launch, checkPending }, () => {
-          local.hold();
-        });
+        round.starting = openWriterRegistrar(
+          local.pins,
+          input.run,
+          { ...launch, checkPending, confirmRegistration: fence.confirmRegistration },
+          () => {
+            local.hold();
+          }
+        );
         round.registrar = await round.starting;
         guard(checked() === round);
       });

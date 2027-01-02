@@ -66,7 +66,7 @@ export function wireDispatch(routes: Routes, current: () => LabPolicy, gate: Wri
         async (nonce, writer, limit) => {
           deadline.check();
           reader.clear();
-          await send(encodeWire({ nonce, phase, writer }));
+          await send(encodeWire({ nonce, phase, writer }), limit);
           const response = decodeWire(await reader.line(limit), controllerAnswer);
           await reader.confirmOpen(limit);
           deadline.check();
@@ -190,7 +190,7 @@ export function wireDispatch(routes: Routes, current: () => LabPolicy, gate: Wri
     const confirm: ConfirmDispatch = async (nonce, writer, deadline) => {
       window.check();
       reader.clear();
-      await send(encodeWire({ nonce, writer }));
+      await send(encodeWire({ nonce, writer }), deadline);
       const response = decodeWire(await reader.line(deadline), controllerAnswer);
       await reader.confirmOpen(deadline);
       window.check();

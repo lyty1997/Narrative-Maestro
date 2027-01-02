@@ -6,6 +6,7 @@
 import { isDeepStrictEqual as same } from "node:util";
 import { digest } from "../native/package.ts";
 import { guard } from "./lab.ts";
+import { normalMs, startMs, labClock } from "./lab-window.ts";
 import { privateFrames, whileActive, type PrivatePipes } from "./managed-service-pipe-io.ts";
 import {
   audit,
@@ -111,11 +112,12 @@ function round(local: LocalPreparation, initial: WriterSelection, stop: AbortCon
     return result.value;
   }
 
-  async function step<T>(work: () => Promise<T>, signal?: AbortSignal) {
+  async function step<T>(work: () => Promise<T>, signal?: AbortSignal, ms = normalMs) {
+    const deadline = labClock().window(ms);
     const abort = () => {
       stop.abort();
     };
-    const timer = setTimeout(abort, 30000);
+    const timer = setTimeout(abort, ms);
     signal?.addEventListener("abort", abort, { once: true });
     try {
       guard(!busy && !idle);
@@ -123,6 +125,7 @@ function round(local: LocalPreparation, initial: WriterSelection, stop: AbortCon
       signal?.throwIfAborted();
       const result = await work();
       stop.signal.throwIfAborted();
+      deadline.remaining();
       return result;
     } catch {
       stop.abort();
@@ -138,26 +141,30 @@ function round(local: LocalPreparation, initial: WriterSelection, stop: AbortCon
     closed,
     idle: () => idle,
     prepare(input, fence) {
-      return step(async () => {
-        guard(!job && n === 0 && prior?.run !== run);
-        const value = launch.parse(input);
-        guard(value.run === run && value.candidate === initial.candidate);
-        const result = await exchange(
-          {
-            ...common,
-            phase: "prepare",
-            launch: value,
-            previous: prior?.sha256 ?? null
-          },
-          () => {
-            fence.check();
-          }
-        );
-        const verified = verifyJob(value, result);
-        fence.check();
-        job = digest(JSON.stringify(verified));
-        return verified;
-      }, fence.signal);
+      return step(
+        async () => {
+          guard(!job && n === 0 && prior?.run !== run);
+          const value = launch.parse(input);
+          guard(value.run === run && value.candidate === initial.candidate);
+          const result = await exchange(
+            {
+              ...common,
+              phase: "prepare",
+              launch: value,
+              previous: prior?.sha256 ?? null
+            },
+            () => {
+              fence.check();
+            }
+          );
+          const verified = verifyJob(value, result);
+          fence.check();
+          job = digest(JSON.stringify(verified));
+          return verified;
+        },
+        fence.signal,
+        startMs
+      );
     },
     disabledRows() {
       return step(async () => {

@@ -101,7 +101,12 @@ export async function withManagedSite<T>(
       exclusive,
       capacity: measuredWriterCapacity,
       prepare: (job, fence) => drivers.prepare(job, { check: fence.check, signal: limit(fence.signal) }),
-      launch: (job, fence) => drivers.launch(job, { check: fence.check, signal: limit(fence.signal) }),
+      launch: (job, fence) =>
+        drivers.launch(job, {
+          check: fence.check,
+          signal: limit(fence.signal),
+          confirmRegistration: fence.confirmRegistration
+        }),
       freeze: (run, signal) => drivers.freeze(run, limit(signal)),
       stopped: () => drivers.stopped(),
       remove: (id, signal) => drivers.remove(id, limit(signal)),

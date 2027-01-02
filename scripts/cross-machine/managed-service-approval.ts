@@ -178,7 +178,7 @@ export function checkSeals(site: LocalAuthority, approval: ReturnType<typeof bin
 }
 
 // 用量只认独立建成的本机原件。不重放核准，不凭缺失的文件推断空库。
-export function approvedWriter(site: LocalAuthority, measure: (local: LabPolicy) => LocalMeasurement) {
+function sealedWriter(site: LocalAuthority, measure: (local: LabPolicy) => LocalMeasurement) {
   const { base } = site;
   stateRoot(base);
   const measured = authority(site, measure);
@@ -189,6 +189,20 @@ export function approvedWriter(site: LocalAuthority, measure: (local: LabPolicy)
   checkSeals(site, approval);
   writerJournal(base, policy).inventory();
   const status = new LabLedger(base, policy.generation).status();
-  guard(!status.stopped && !localStopPresent(site));
+  guard(!localStopPresent(site));
   return { ...approval, status };
+}
+
+export function approvedWriter(site: LocalAuthority, measure: (local: LabPolicy) => LocalMeasurement) {
+  const approved = sealedWriter(site, measure);
+  guard(!approved.status.stopped);
+  return approved;
+}
+
+// 仅允许本轮已明确停机、尚未启动的换版恢复。管理者撤销本机许可时，封存核验仍直接拒绝。
+export function stoppedWriter(site: LocalAuthority, measure: (local: LabPolicy) => LocalMeasurement) {
+  const approved = sealedWriter(site, measure);
+  const { status } = approved;
+  guard(status.stopped === "manual" && status.activeBatch === null && status.pendingRun !== null);
+  return approved;
 }

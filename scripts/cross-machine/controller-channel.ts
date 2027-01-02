@@ -35,10 +35,13 @@ interface Channel {
 
 // 非交互请求须先结束写入。写入许可与选版、启动都要保留双向连接到末帧。
 export async function exchangeWriterBytes(channel: Channel, ...args: Parameters<WriterLink["exchange"]>) {
-  const [frame, signal, answer] = args;
+  const [frame, parent, answer] = args;
+  const windows = wireBudget(parent);
   const { input, output } = channel;
   const parsed = frame.subarray(0, header.length).equals(header) ? decodeWire(frame, wireRequest) : null;
   if (!parsed) entryInput(frame);
+  const window = parsed ? windows.request(parsed) : windows.normal;
+  const { signal } = window;
   const interactive = !!parsed && wireInteractive(parsed.op);
   guard(interactive === (typeof answer === "function"));
   const source = wireReader(input);
@@ -48,27 +51,32 @@ export async function exchangeWriterBytes(channel: Channel, ...args: Parameters<
     await closed;
     guard(output.writableFinished);
   }
+  windows.normal.check();
   await source.beforeReply(
-    signal,
+    windows.normal.signal,
     async (active) => {
       await writeWire(output, frame, active);
       if (!interactive) await close(active);
     },
     interactive ? signal : undefined
   );
+  windows.normal.check();
   if (!parsed) {
     const result = await source.line(signal, true);
     await source.end(signal);
     entryOutput(result);
+    window.check();
     return result;
   }
   const next = wireSequence(parsed.op);
   for (;;) {
     const line = await source.line(signal);
     const turn = next(line);
+    window.check();
     if (turn === "final") {
       if (interactive) await close(signal);
       await source.end(signal);
+      window.check();
       return line;
     }
     if (turn === "body") {
@@ -87,12 +95,13 @@ export async function exchangeWriterBytes(channel: Channel, ...args: Parameters<
     }
     guard(answer);
     // 接收与发布各用本次挑战的窗口。签名和同步查询可能阻塞事件循环，不能只依赖定时器。
-    const challenge = wireBudget(signal).normal;
+    const challenge = wireBudget(signal).challenge(parsed.op);
     await source.confirmOpen(challenge.signal);
     challenge.check();
     const value = answer(line);
     decodeWire(value, controllerAnswer);
     challenge.check();
+    window.check();
     await source.beforeReply(challenge.signal, (active) => writeWire(output, value, active), signal);
     challenge.check();
   }
