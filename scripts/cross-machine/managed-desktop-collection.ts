@@ -10,6 +10,7 @@ import { digest, packageFor } from "../native/package.ts";
 import { checkedBytes, directory, inspect, sameFile } from "../native/files.ts";
 import { builds, guard, owner } from "./lab.ts";
 import { parseLabRecord } from "./dedicated.ts";
+import { keepDesktop, readRetained } from "./desktop-retained.ts";
 import {
   signedLabRecord,
   signLabRecord,
@@ -81,6 +82,11 @@ export async function collectDesktop(host: DesktopManager, task: CollectInput, a
   const receipt = join(directory(join(host.privateDir, "lab-desktop")), run + ".collected");
   const intent = join(directory(join(host.privateDir, "lab-desktop")), run + ".collecting");
   const assertLocal = (mode: "inspect" | "take" | "held" = "held") => {
+    const transfer = join(host.base, "transfer");
+    if (inspect(transfer) || host.base.toLowerCase() === String.raw`c:\programdata\narrativemaestrolab`) {
+      const inbox = directory(join(directory(transfer), "inbox"));
+      guard(readdirSync(inbox).length === 0);
+    }
     const { local: policy, observed } = host.observe();
     guard(verifyLabOperation(policy, task.collect).commandHash === op.commandHash);
     guard(Object.is(observed.stopped, false));
@@ -202,8 +208,13 @@ export async function collectDesktop(host: DesktopManager, task: CollectInput, a
   assertClientsRemoved();
   ready();
   assertRetirement();
+  keepDesktop(host.privateDir, host.observe().local, task.stage, join(root, "packages"));
+  assertClientsRemoved();
+  ready();
+  assertRetirement();
   clear();
   assertRemoved();
+  guard(readRetained(host.privateDir, host.observe().local).equals(task.stage));
   const signed = signLabRecord(
     "desktop",
     {

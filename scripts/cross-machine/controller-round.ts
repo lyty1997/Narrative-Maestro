@@ -5,6 +5,7 @@
  */
 import type { KeyObject } from "node:crypto";
 import { guard } from "./lab.ts";
+import { checkDesktop, type DesktopProbe } from "./desktop-preflight.ts";
 import {
   candidateId,
   verifyLabOperation,
@@ -21,7 +22,7 @@ import type { stageDesktop } from "./managed-desktop.ts";
 import type { collectManagedTasks, startManagedTasks } from "./managed-dispatch.ts";
 
 interface DesktopLink {
-  preflight(signal: AbortSignal): Promise<boolean>;
+  preflight: DesktopProbe;
   stage(
     input: Parameters<typeof stageDesktop>[1],
     signal: AbortSignal,
@@ -178,7 +179,9 @@ export async function runControllerRound(site: Dispatch) {
       if (warnings.length)
         console.warn("WRITER_CAPACITY_80 " + warnings.map((k) => k + "=" + String(sizes[k])).join(" "));
       pending(false);
-      guard(Object.is(await whileActive(signal, trackDesktop(site.desktop.preflight(signal))), true));
+      await checkDesktop(policy, command("check"), signal, (...args) =>
+        trackDesktop(site.desktop.preflight(...args))
+      );
       if (before.activeBatch === null) {
         pending(false);
         batchPossible = true;

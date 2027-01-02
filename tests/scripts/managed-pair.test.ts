@@ -4,7 +4,20 @@
  * 文件摘要：组合独立账本、双包目录和两端签名，核对交叉放行、停止与同号清退。
  */
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type * as Files from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { desktopRecovery, restorePair } from "../../scripts/cross-machine/managed-recovery.ts";
+import { openLabStore } from "../../scripts/cross-machine/lab-storage.ts";
+import { keepDesktop, readRetained } from "../../scripts/cross-machine/desktop-retained.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -29,6 +42,12 @@ import { LabLedger } from "../../scripts/cross-machine/lab-ledger.ts";
 import { initializeSoakQueue, SoakQueue } from "../../scripts/cross-machine/lab-controller.ts";
 import { confirmRound, runControllerRound } from "../../scripts/cross-machine/controller-round.ts";
 import { runControllerSchedule } from "../../scripts/cross-machine/controller-schedule.ts";
+import {
+  checkDesktop,
+  desktopPreflight,
+  frameProbe,
+  preflightReply
+} from "../../scripts/cross-machine/desktop-preflight.ts";
 import { controllerWriter, type WriterLink } from "../../scripts/cross-machine/controller-writer.ts";
 import { dispatchEntry } from "../../scripts/cross-machine/managed-service-entry-envelope.ts";
 import { ledgerSnapshotReader } from "../../scripts/cross-machine/managed-service-wire-status.ts";
@@ -128,7 +147,7 @@ function image(dir: string, build: string) {
   return digest(write(win.setup, build) + ":" + manifest);
 }
 
-function candidate(root: string) {
+function candidate(root: string, id = run, commit = "a".repeat(40)) {
   const incoming = join(root, "incoming");
   mkdirSync(incoming);
   const temp = join(root, "input");
@@ -137,7 +156,7 @@ function candidate(root: string) {
   const source = {
     repository: "lyty1997/Narrative-Maestro",
     version,
-    commit: "a".repeat(40),
+    commit,
     lock: digest("lock"),
     migrations: digest("59"),
     adapter: digest("one")
@@ -150,7 +169,7 @@ function candidate(root: string) {
   const cross = signLabRecord("cross", { ...binding, ...release.cross }, keys.cross.privateKey);
   const windows = { user: "nm-lab-a", instance: "35d23f71-14f3-4621-a6ff-ec6451273084" };
   const slot = {
-    slot: run,
+    slot: id,
     version,
     packages,
     writer: writerAddress,
@@ -165,7 +184,7 @@ function candidate(root: string) {
     slot,
     nativeProof: proofHash(native),
     crossProof: proofHash(cross),
-    run,
+    run: id,
     batch: "3".repeat(24),
     scenario: "workbench",
     build: "windows",
@@ -180,7 +199,7 @@ function candidate(root: string) {
         controller,
         command: signLabRecord(
           "command",
-          { ...binding, run, action, request: proofHash(controller) },
+          { ...binding, run: id, action, request: proofHash(controller) },
           keys.controller.privateKey
         )
       })
@@ -550,9 +569,30 @@ function coldController(fault: string) {
       key,
       writer: link,
       desktop: {
-        preflight: () => {
+        preflight: (active, raw, nonce) => {
+          active.throwIfAborted();
           log.push("windows-check");
-          return Promise.resolve(fault !== "unready");
+          let reads = 0;
+          const receipt = desktopPreflight(
+            {
+              key: keys.desktop.privateKey,
+              policy: () => ({ ...local, enabled: fault !== "授权撤销" || reads === 0 }),
+              observe: () => ({
+                instance: slot.windows.instance,
+                manager: local.desktopManager,
+                runner: local.desktopRunner,
+                windowsA: local.windowsA,
+                windowsB: local.windowsB,
+                permissions: ++reads === 1 || fault !== "归属变化",
+                stopped: false,
+                clean: fault !== "unready"
+              }),
+              tasks: { idle: (user) => fault !== "任务忙" || user === "nm-lab-a" }
+            },
+            raw,
+            fault === "旧随机数" ? digest(nonce) : nonce
+          );
+          return Promise.resolve(fault === "错误签名" ? { ...receipt, signature: "a".repeat(86) } : receipt);
         },
         stage: async (input, active, confirm) => {
           log.push("windows-stage");
@@ -742,6 +782,99 @@ it("持久调度按首轮派发计时，轮间停止后不再领取", { timeout:
   expect(f.ledger.status().rounds).toBe(1);
 });
 
+const failure = vi.hoisted(() => ({ stage: false }));
+vi.mock("node:fs", async (load) => {
+  const fs = await load<typeof Files>();
+  return {
+    ...fs,
+    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+      if (failure.stage && typeof args[0] === "string" && args[0].endsWith(join("", "stage")))
+        throw Error("stage EIO");
+      fs.writeFileSync(...args);
+    }
+  };
+});
+it("保留物换版写入失败时上一份双包仍可回读", () => {
+  const f = emptyPair();
+  const other = join(f.base, "replacement");
+  mkdirSync(other);
+  const next = candidate(other, "9".repeat(24), "b".repeat(40));
+  const stage = f.command("stage");
+  keepDesktop(f.base, local, stage, f.input.path);
+  failure.stage = true;
+  try {
+    expect(() => {
+      keepDesktop(f.base, local, next.command("stage"), next.path);
+    }).toThrow("stage EIO");
+  } finally {
+    failure.stage = false;
+  }
+  expect(readRetained(f.base, local)).toEqual(stage);
+  const normal = emptyPair();
+  keepDesktop(normal.base, local, stage, normal.input.path);
+  const replacement = next.command("stage");
+  keepDesktop(normal.base, local, replacement, next.path);
+  expect(readRetained(normal.base, local)).toEqual(replacement);
+  for (const pending of ["copying", "retiring"])
+    expect(existsSync(join(normal.base, "lab-desktop", pending))).toBe(false);
+});
+it("桌面预检逐帧核验原号并拒绝截断、串轮和回放", async () => {
+  const f = emptyPair();
+  const observe = vi.fn(() => ({
+    instance: f.slot.windows.instance,
+    manager: local.desktopManager,
+    runner: local.desktopRunner,
+    windowsA: local.windowsA,
+    windowsB: local.windowsB,
+    permissions: true,
+    clean: true,
+    stopped: false
+  }));
+  const host = { key: keys.desktop.privateKey, policy: () => local, observe, tasks: { idle: () => true } };
+  const signal = new AbortController().signal;
+  const raw = f.command("check");
+  let saved: Buffer | undefined;
+  const send = frameProbe(
+    () => local,
+    (_signal, id, frame) => {
+      if (saved) return Promise.resolve(saved);
+      expect(() => preflightReply(host, id, frame.subarray(0, -1))).toThrow();
+      expect(() => preflightReply(host, id, Buffer.concat([frame, frame]))).toThrow();
+      expect(() => preflightReply(host, "f".repeat(24), frame)).toThrow();
+      expect(observe).not.toHaveBeenCalled();
+      saved = preflightReply(host, id, frame);
+      return Promise.resolve(saved);
+    }
+  );
+  await checkDesktop(() => local, raw, signal, send);
+  await expect(checkDesktop(() => local, raw, signal, send)).rejects.toThrow();
+  await expect(checkDesktop(() => local, f.command("start"), signal, send)).rejects.toThrow();
+  expect(f.ledger.status().rounds).toBe(0);
+  expect(f.effects.trace).toEqual([]);
+});
+it("桌面预检只回布尔值不能开批或启动", { timeout: 30000 }, async () => {
+  const f = coldController("complete");
+  await f.init();
+  const site = f.dispatch(f.reopen());
+  site.desktop.preflight = () => Promise.resolve(true);
+  await expect(runControllerRound(site)).rejects.toThrow();
+  expect(f.ledger.status()).toMatchObject({ batches: 0, rounds: 0 });
+  expect(f.log).not.toContain("windows-stage");
+});
+
+it.each(["旧随机数", "错误签名", "任务忙", "归属变化", "授权撤销"])(
+  "桌面预检拒绝%s并保留零扣次",
+  { timeout: 30000 },
+  async (fault) => {
+    const f = coldController(fault);
+    await f.init();
+    await expect(runControllerRound(f.dispatch(f.reopen()))).rejects.toThrow();
+    expect(f.log).toContain("windows-check");
+    expect(f.ledger.status()).toMatchObject({ batches: 0, rounds: 0 });
+    expect(f.log).not.toContain("open");
+  }
+);
+
 it("开批前显示已核验的容量预警，保留原批准流程", { timeout: 30000 }, async () => {
   const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
   try {
@@ -749,10 +882,10 @@ it("开批前显示已核验的容量预警，保留原批准流程", { timeout:
     await f.init();
     const site = f.dispatch(f.reopen());
     const before = site.desktop.preflight.bind(site.desktop);
-    site.desktop.preflight = (signal) => {
+    site.desktop.preflight = (...args) => {
       expect(warning).toHaveBeenCalledWith("WRITER_CAPACITY_80 registry=838861 archive=1677722");
       expect(f.ledger.status().rounds).toBe(0);
-      return before(signal);
+      return before(...args);
     };
     expect(await runControllerRound(site)).toBe(true);
     expect(warning).toHaveBeenCalledTimes(1);
@@ -789,9 +922,9 @@ it.each(["supply", "check", "desktop", "open", "reserve", "stage"])(
       };
       if (point === "desktop") {
         const preflight = site.desktop.preflight.bind(site.desktop);
-        site.desktop.preflight = async (signal) => {
+        site.desktop.preflight = async (signal, ...args) => {
           pause(signal);
-          return preflight(signal);
+          return preflight(signal, ...args);
         };
       }
       await expect(runControllerRound(site)).rejects.not.toThrow("停机未核实");
@@ -1492,9 +1625,135 @@ it.each([
     expect(f.queue.complete(collect, settled, f.ledger.status())).toBe(true);
     expect(f.queue.complete(collect, settled, f.ledger.status())).toBe(false);
     expect(f.queue.inspect().completed).toBe(1);
+    const retained = join(host.privateDir, "lab-desktop", "retained");
+    expect(readFileSync(join(retained, "stage"))).toEqual(f.prepared.stage);
+    for (const build of ["windows", "linux"])
+      expect(existsSync(join(retained, "packages", build, "manifest.json"))).toBe(true);
+    if (scenario === "desktop") {
+      const dir = join(host.privateDir, "next");
+      mkdirSync(dir);
+      const failed = candidate(dir, "9".repeat(24), "b".repeat(40)).command("stage");
+      const history = {
+        stage: f.prepared.stage,
+        collect,
+        query,
+        cleanup: evidence,
+        outcome: settled.outcome,
+        failed
+      };
+      const next = verifyLabOperation(local, failed);
+      const previous = verifyLabOperation(local, f.prepared.stage);
+      const state = { policy: local, stopped: true, active: 0, running: 0, unresolved: 0 };
+      const peer = desktopRecovery(host.privateDir, () => state);
+      const seen = {
+        ...state,
+        sequence: 2,
+        request: next.requestHash,
+        previous: previous.requestHash,
+        started: false
+      };
+      let restored: string | null = null;
+      const other = {
+        read: () => seen,
+        selected: () => restored,
+        select: vi.fn(() => {
+          restored = candidateId(previous.claim);
+        })
+      };
+      const restore = () => restorePair(history, other, peer);
+      expect(restore).toThrow();
+      openLabStore(
+        host.privateDir,
+        "desktop"
+      )((db) => {
+        db.prepare("INSERT INTO claims VALUES(?,?,?,?,NULL,NULL)").run(
+          next.claim.run,
+          next.requestHash,
+          digest("new"),
+          next.commandHash
+        );
+      });
+      for (const change of [
+        { started: true },
+        { stopped: false },
+        { active: 1 },
+        { unresolved: 1 },
+        { running: 1 },
+        { sequence: 1 },
+        { sequence: 3 },
+        { previous: next.requestHash },
+        { policy: { ...local, enabled: false } }
+      ]) {
+        expect(() =>
+          restorePair(history, { ...other, read: () => ({ ...seen, ...change }) }, peer)
+        ).toThrow();
+      }
+      expect(() => restorePair({ ...history, outcome: receipt }, other, peer)).toThrow();
+      expect(() =>
+        restorePair(
+          { ...history, cleanup: { ...evidence, desktop: { report, receipt: retired } } },
+          other,
+          peer
+        )
+      ).toThrow();
+      expect(other.select).not.toHaveBeenCalled();
+      expect(() =>
+        restorePair(history, other, {
+          ...peer,
+          select() {
+            throw new Error("lost");
+          }
+        })
+      ).toThrow("lost");
+      expect(other.select).toHaveBeenCalledTimes(1);
+      expect(peer.selected(history)).toBeNull();
+      expect(restore()).toBe(candidateId(previous.claim));
+      expect(restore()).toBe(restored);
+      expect(other.select).toHaveBeenCalledTimes(1);
+      writeFileSync(join(retained, "packages", "linux", win.client), "changed");
+      expect(restore).toThrow();
+    }
     expect(f.trace).toEqual(steps);
   }
 );
+
+it.each([
+  [0, 30, true],
+  [270, 29, true],
+  [270, 30, false],
+  [295, 10, false]
+] as const)("启动总窗口计入桌面首检 %i 秒和后续核验 %i 秒", async (pre, post, allowed) => {
+  const f = pair(),
+    proof = await f.selectWriter();
+  f.selectDesktop();
+  const raw = f.command("start"),
+    client = f.client(raw);
+  let elapsed = 0,
+    observations = 0,
+    answered = 0;
+  const delayed = {
+    ...client,
+    observe: () => {
+      if (observations++ === 0) elapsed += pre * 1000;
+      return client.observe();
+    },
+    refresh: (nonce: string) => {
+      const response = client.refresh(nonce);
+      if (++answered === 2) elapsed += post * 1000;
+      return response;
+    }
+  };
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  const action = () => startDesktop(delayed, f.prepared, raw, proof, f.launch);
+  try {
+    if (allowed) expect(action()).toBe(true);
+    else expect(action).toThrow();
+  } finally {
+    clock.mockRestore();
+  }
+  expect(elapsed).toBe((pre + post) * 1000);
+  expect(f.launch).toHaveBeenCalledTimes(allowed ? 1 : 0);
+});
 
 it("未选中的交叉包损坏，不能用本机证明替代对端选版回执", async () => {
   const f = pair(),
