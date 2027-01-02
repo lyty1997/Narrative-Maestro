@@ -196,7 +196,7 @@ node scripts/native/build.ts <全新输出目录的绝对路径> 1.3.1 --target=
 
 ### 在 Linux 写作机上准备连接
 
-在写作机的项目列表打开“设置 → 外部助手 → 添加电脑”。网页只提供步骤，电脑管理需要本人在写作机的本机终端操作。添加电脑后还需要在网页单独分享作品。
+在写作机的项目列表打开「设置」，查看「连接新电脑」。本人在写作机本机终端启动登记服务后，才能通过网页打开配对窗口。连接电脑后还需要在具体作品的「外部助手」中单独分享。
 
 1. 使用来自可信来源的 Linux x64 写作机包。核对独立取得的校验值，在只供本人使用的 `writer` 目录中运行 `sha256sum -c SHA256SUMS`。请勿以管理员身份运行来源不明的程序。
 2. 运行 `./maestro-writer inspect` 做只读检查。缺少 OpenSSH 服务端或未运行时，请管理员参照[系统文档](https://documentation.ubuntu.com/server/how-to/security/openssh-server/)单独处理。程序不安装、启动或启用 SSH 服务。
@@ -308,14 +308,14 @@ gemini skills list
 
 编写工具时可加 `--jsonl`，按 [API §10.7](docs/backend/api/m1-api-contract.md#107-本机外部协作348接口已确认) 逐行从标准输入传入命令。每次新交稿都要生成独立的 UUIDv7 操作号，正文、配对密钥和登录信息均不得写进启动参数或诊断。
 
-工具模式下，`project.list` 和 `project.search` 可带 `limit` 与 `cursor`，搜索还需 `q`。沿用原查询并原样回传 `next_cursor` 翻页，空值表示已读完。`project.show` 只附 `project_id`。只配对单书时，以上命令只能查到这本书。
+工具模式下，`project.list` 和 `project.search` 可带 `limit` 与 `cursor`，搜索还需 `q`。沿用原查询并原样回传 `next_cursor` 翻页，空值表示已读完。`project.show` 只附 `project_id`。旧版仓库命令只能查到本次获准的单书。「历史书目许可」仅供本人核对或收回旧记录，不能继续查书或申请新许可。
 
 本机数据库、Valkey、Gitea 和 Chrome 就绪后，可用临时作者和虚构样书做两种检查。运行器会自行启动隔离网页与 API，结束后回收本次资源。
 
 - 先运行 `pnpm test:cli:m1`，用固定输入检查授权、交回、断开、换账号和重登。另一本样书会实测两份候选、跨窗口冲突、采纳和撤销。
-- 再在真实终端运行 `pnpm test:cli:m1 --interactive`。选 `1` 亲自读稿、交稿和核对回执。选 `2` 验证 Director 换人和撤权。选 `3` 从搜书开始，换端追问，再对照两版工作稿。每次只运行一个场景。演练不会启动 Codex 或代写回答。后两项完整验收需要已获准的独立助手，按[交接要求](docs/backend/services/agent-tools-spec.md#34-作者主动调用的本机-clim1348)另核实际执行方。没有隔离条件时按提示停止委派。
+- 再在真实终端运行 `pnpm test:cli:m1 --interactive`。选 `1` 亲自读稿、交稿和核对回执。选 `2` 验证 Director 换人和撤权。选 `3` 先分享单书并按书名和编号核对，换端追问，再对照两版工作稿。每次只运行一个场景。演练不会启动 Codex 或代写回答。后两项完整验收需要已获准的独立助手，按[交接要求](docs/backend/services/agent-tools-spec.md#34-作者主动调用的本机-clim1348)另核实际执行方。没有隔离条件时按提示停止委派。
 
-要单独排查网页，在 `bash scripts/runtime-dev-check.sh` 后加 `cli-catalog`、`cli-pair`、`cli-history` 或 `cli-results`，分别检查书目、授权、问答与建议回看。
+要单独排查网页，在 `bash scripts/runtime-dev-check.sh` 后加 `cli-catalog`、`cli-pair`、`cli-history`、`cli-results` 或 `cli-activity`，分别检查单书查找与历史许可、授权、问答、建议回看及旧版授权不再随操作续期。
 
 ### Gitea 初始化与开发环境重置
 

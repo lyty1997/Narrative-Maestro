@@ -1,17 +1,17 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：按同一偏移展示样书中的授权时间，过期、延长与操作重放仍由实际 API 判定。
+ * 文件摘要：核对浏览器时钟快进与连续写作不改变服务端授权截止，旧上报重放只返回未更新。
  */
 
 import assert from "node:assert/strict";
-import type { BrowserContext, Page } from "playwright-core";
+import type { APIRequestContext, BrowserContext, Page } from "playwright-core";
 import { z } from "zod";
 import {
   CLI_GRANT_ACTIVITY_PATH,
-  CliGrantActivitySchema,
+  type CliGrantActivity,
+  createUuidV7,
   CliGrantSchema,
-  CliBoundGrantSchema,
   CliStatusSchema
 } from "@narrative-maestro/shared";
 import { button } from "./chapter-fixture.ts";
@@ -21,7 +21,19 @@ import { withTerminal } from "./cli-terminal.ts";
 
 const pathOf = (r: { url(): string }) => new URL(r.url()).pathname;
 const isActivity = (r: { url(): string }) => pathOf(r) === CLI_GRANT_ACTIVITY_PATH;
-const list = z.looseObject({ data: z.array(CliBoundGrantSchema) });
+// 兼容上报用独立请求模拟旧客户端。当前页面正常操作不应自己发出任何上报。
+export async function compatibilityActivity(request: APIRequestContext, data: CliGrantActivity) {
+  const csrf = await request.get("/api/auth/csrf");
+  const {
+    data: { csrf_token }
+  } = z.object({ data: z.object({ csrf_token: z.string().min(1) }) }).parse(await csrf.json());
+  const headers = { "X-CSRF-Token": csrf_token, "Idempotency-Key": "cli.grant.activity:" + createUuidV7() };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await request.post(CLI_GRANT_ACTIVITY_PATH, { headers, data, maxRedirects: 0 });
+    assert.equal(response.status(), 200);
+    z.object({ data: z.strictObject({ updated: z.literal(false) }) }).parse(await response.json());
+  }
+}
 
 async function source(page: Page, id: string, chapter: string) {
   await page.goto("/projects/" + id + "/chapters/" + chapter);
@@ -55,93 +67,49 @@ export async function longWriting(context: BrowserContext, width: number): Promi
         );
         const read = async () => CliStatusSchema.parse(await t.send({ op: "status" }));
         assert.equal((await read()).grant_id, current.grant_id);
-        let offset = 0;
-        // 只有这个样书列表需要换算到浏览器的时间轴。保留真实状态、回执和所有 POST。
-        await page.route(
-          (url) => url.pathname === path,
-          async (route) => {
-            assert.equal(route.request().method(), "GET");
-            assert.equal(route.request().headers()["x-maestro-version"], "2");
-            const response = await route.fetch();
-            const body = list.parse(await response.json());
-            for (const row of body.data) {
-              assert.equal(row.grant_id, current.grant_id);
-              assert.equal(row.binding, null);
-              row.created_at = new Date(Date.parse(row.created_at) + offset).toISOString();
-              row.expires_at = new Date(Date.parse(row.expires_at) + offset).toISOString();
-            }
-            await route.fulfill({ response, json: body });
-          }
-        );
-        const advance = async (minutes: number) => {
-          await book.ageGrant(current.grant_id, minutes);
-          offset += minutes * 60000;
-          await page.clock.fastForward(minutes * 60000);
-        };
         let writes = 0;
         page.on("request", (r) => {
           if (isActivity(r)) writes++;
         });
-        const visible = page.waitForEvent("requestfinished", (r) => pathOf(r) === path);
-        await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
-        await visible;
-        await advance(45);
-        for (const minute of [45, 90, 135]) {
-          const before = await read();
-          const text = "雾渐渐散了。第" + String(minute) + "分钟。";
-          const [saved, response] = await Promise.all([
+        // 只推进浏览器。写作机仍使用自己的授权截止，页面不能凭本地时间续期。
+        async function save(text: string) {
+          const [saved] = await Promise.all([
             page.waitForResponse(
               (r) => pathOf(r) === book.url + "/draft" && r.request().method() === "PATCH"
             ),
-            page.waitForResponse(isActivity),
-            page.waitForEvent("requestfinished", (r) => pathOf(r) === path),
             field.fill(text)
           ]);
-          assert.ok(response.ok() && saved.ok());
-          // 编辑器收到 PATCH 后还要读回依据，再允许下一次保存。跳时前等写作端确认。
+          assert.ok(saved.ok());
           await page.getByText(/草稿已保存到作品/u).waitFor();
           assert.ok((await book.draft()).draft_content_temp === text, "输入未自动保存");
-          const after = await read();
-          assert.ok(Date.parse(after.expires_at) - Date.parse(before.expires_at) > 44 * 60000);
-          const request = response.request();
-          const replay = await page.request.post(CLI_GRANT_ACTIVITY_PATH, {
-            headers: {
-              "X-CSRF-Token": z.string().parse(request.headers()["x-csrf-token"]),
-              "Idempotency-Key": z.string().parse(request.headers()["idempotency-key"])
-            },
-            data: CliGrantActivitySchema.parse(request.postDataJSON())
-          });
-          assert.ok(replay.ok());
-          assert.equal((await read()).expires_at, after.expires_at);
-          console.log("授权年龄、上报、自动保存、原请求重放均已核对", width, minute);
-          if (minute < 135) await advance(45);
+          assert.equal((await read()).expires_at, current.expires_at);
+          assert.equal(writes, 0);
         }
-        assert.equal(writes, 3);
-        await advance(1);
-        const previous = await read();
+        for (const minute of [45, 90, 135]) {
+          await page.clock.fastForward(45 * 60000);
+          await save("雾渐渐散了。第" + String(minute) + "分钟。");
+          await compatibilityActivity(page.request, {
+            scope: "project",
+            project_id: book.id,
+            grant_id: current.grant_id
+          });
+          assert.equal((await read()).expires_at, current.expires_at);
+        }
         await page.route(
           (url) => url.pathname === CLI_GRANT_ACTIVITY_PATH,
-          (route) => route.abort(),
-          { times: 1 }
+          (route) => route.abort()
         );
-        const lastLine = "后来，远处又下起雨来。";
-        const [draft] = await Promise.all([
-          page.waitForResponse((r) => pathOf(r) === book.url + "/draft" && r.request().method() === "PATCH"),
-          page.waitForEvent("requestfailed", isActivity),
-          field.fill(lastLine)
-        ]);
-        await page.getByText(/草稿已保存到作品/u).waitFor();
-        assert.ok(draft.ok() && (await book.draft()).draft_content_temp === lastLine);
-        assert.equal((await read()).expires_at, previous.expires_at);
-        assert.equal(writes, 4);
-        await advance(61);
+        await page.clock.fastForward(60000);
+        await save("后来，远处又下起雨来。");
+        // 只在归属已核实的临时库中让这一份旧授权越过一小时，仍由写作机裁决。
+        await book.ageGrant(current.grant_id, 61);
         const ended = await t.send({ op: "status" });
         assert.deepEqual(ended, { error_code: "cli.grant_invalid" });
         const dialog = await open(page);
         await dialog.getByRole("heading", { name: /已自动收回/u }).waitFor();
         assert.equal(await button(page, "收回授权").count(), 0);
-        assert.equal(writes, 4);
-        console.log("样书 135 分钟三次写作，故障时仍自动保存，空闲 61 分钟收回，重放和查询不续期", width);
+        assert.equal(writes, 0);
+        console.log("浏览器快进 135 分钟仍能自动保存，服务端到期后拒绝，旧上报、重放和查询均不续期", width);
       },
       "isolated"
     );

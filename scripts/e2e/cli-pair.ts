@@ -26,6 +26,7 @@ import { prepareChapter, button, observe } from "./chapter-fixture.ts";
 import { env, api, peerApi, open, checkBrowsers } from "./cli-browser.ts";
 import { generate } from "./chapter-actions.ts";
 import { addLowerVolume } from "./plan-choice.ts";
+import { missFirstGrant } from "./cli-registration.ts";
 import { withTerminal, type Terminal } from "./cli-terminal.ts";
 
 const artifacts = await mkdtemp(join(tmpdir(), "nm-cli-pair-"));
@@ -261,25 +262,17 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await dialog.getByText("第三人称", { exact: true }).waitFor();
       assert.doesNotMatch(await dialog.innerText(), /第2卷|下卷只写退潮/u);
       await cleanShot(dialog, String(width) + "-review");
-      // 后端已经提交，浏览器却丢失回执。重试同一份已核对的内容应取回同一个授权。
-      await page.route(
-        env.web + grants,
-        async (route) => {
-          const committed = await route.fetch();
-          assert.equal(committed.status(), 201);
-          await committed.dispose();
-          await route.abort("failed");
-        },
-        { times: 1 }
-      );
-      await button(page, "确认授权").click();
-      await dialog.getByRole("alert").waitFor();
+      const missed = await missFirstGrant(page, env.web + grants, button(page, "确认授权"), "failed");
+      assert.ok(missed.binding === null, "旧版申请不能被显示为已核实的设备");
+      await missed.verifyRetry(dialog, "外部助手");
+      assert.equal(writes, 2);
       const before = CliStatusSchema.parse(await first.send({ op: "status" }));
+      assert.equal(before.grant_id, missed.id);
       const retried = page.waitForResponse(
         (r) => r.url() === env.web + grants && r.request().method() === "POST"
       );
       await button(page, "确认授权").click();
-      assert.equal((await retried).status(), 201);
+      await missed.verifyReplay(await retried);
       assert.ok(keys[1] && keys[1] === keys[2]);
       await button(page, "收回授权").waitFor();
       const read = CliStatusSchema.parse(await first.send({ op: "status" }));

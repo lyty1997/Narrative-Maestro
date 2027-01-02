@@ -41,9 +41,9 @@ async function main(): Promise<number> {
         ? JSON.stringify({ pair_code: pairCode })
         : [
             `本次作品分享码：${pairCode}`,
-            "在作品列表点「允许查找书名」，或打开一本书，点「外部助手」。仅在本人网页粘贴该码，再勾选「使用旧版本机前台」。",
+            "打开要分享的作品，点「外部助手」。已有授权记录时点「新增授权」。仅在本人网页粘贴该码，再勾选「使用旧版本机前台」。",
             "查看授权  status    结束连接  exit",
-            "查找作品  project list ｜ project search 书名 ｜ project show 作品编号",
+            "核对本书  project list ｜ project search 书名 ｜ project show 作品编号",
             "阅读材料  context    查看问答  director history",
             "继续对话  director chat 问题 ｜ director reply 回答",
             "提交内容  submit 候选稿 ｜ submit 讨论建议 ｜ submit 审阅意见",

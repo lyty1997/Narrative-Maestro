@@ -42,16 +42,21 @@ export async function author(request: APIRequestContext, title: string, peer = f
     assert.ok(response.ok(), operation + " HTTP " + String(response.status()));
     return z.object({ data: z.unknown() }).parse(await response.json()).data;
   }
-  const project = ProjectResourceSchema.parse(
-    await post("/api/v1/projects", "project.create", {
-      title,
-      template_id: "xuanhuan",
-      guidance_level: "balanced",
-      auto_advance: true
-    })
-  );
+  const project = await createBook(post, title);
   const path = "/api/v1/projects/" + project.id;
   return { project, path, post, headers };
+}
+
+export function createBook(
+  post: (path: string, operation: OperationType, body: object) => Promise<unknown>,
+  title: string
+) {
+  return post("/api/v1/projects", "project.create", {
+    title,
+    template_id: "xuanhuan",
+    guidance_level: "balanced",
+    auto_advance: true
+  }).then((value) => ProjectResourceSchema.parse(value));
 }
 
 export async function signOut(page: Page) {

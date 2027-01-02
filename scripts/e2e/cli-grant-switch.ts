@@ -20,7 +20,7 @@ import { z } from "zod";
 import { button } from "./chapter-fixture.ts";
 import { api, env, open } from "./cli-browser.ts";
 import { author, login } from "./cli-author.ts";
-import { pending } from "./cli-registration.ts";
+import { missFirstGrant, pending } from "./cli-registration.ts";
 import { withTerminal } from "./cli-terminal.ts";
 
 const text = "在远处添一盏渔火。";
@@ -123,21 +123,21 @@ async function switchBook(context: BrowserContext, other: BrowserContext, width:
   for (const c of [context, other]) c.on("weberror", (e) => errors.push(e.error().name));
   const original = await prepare(await context.newPage(), project.id, "codex", "Codex");
   const url = env.web + path + "/cli-grants";
-  // 浏览器错过首次成功响应。先保留原确认页，等其他窗口完成交接再重试原键。
-  let initial = "";
-  await original.page.route(
-    url,
-    async (route) => {
-      const reply = await route.fetch();
-      assert.equal(reply.status(), 201);
-      assert.equal(CliGrantRequestSchema.parse(route.request().postDataJSON()).expected_grant_id, null);
-      initial = created.parse(await reply.json()).data.grant_id;
-      await route.abort("connectionclosed");
-    },
-    { times: 1 }
+  // 首次提交虽丢回，先通过原书读到结果。保持原确认，等其他窗口完成交接后再查原键。
+  const missed = await missFirstGrant(original.page, url, original.confirm, "connectionclosed");
+  const initial = missed.id;
+  const { binding } = missed;
+  assert.ok(
+    binding &&
+      "assistant" in binding &&
+      binding.session_id === original.tool.session_id &&
+      binding.assistant === "codex" &&
+      binding.mode === "foreground" &&
+      binding.device_name === "本机",
+    "原书回读必须对应这次申请的助手和设备"
   );
-  await original.confirm.click();
-  await original.dialog.getByText(/还不能确定授权是否已更新/u).waitFor();
+  await missed.verifyRetry(original.dialog, "外部助手 · Codex · 本机");
+  assert.equal([...original.keys].length, 1);
   const { old, submit } = await record(original.tool);
   assert.equal(old.grant_id, initial);
   await withTerminal(
@@ -197,8 +197,7 @@ async function switchBook(context: BrowserContext, other: BrowserContext, width:
   assert.deepEqual(await original.tool.status(), invalid);
 
   const replay = await original.grant(null);
-  assert.equal(replay.status(), 201);
-  assert.equal(created.parse(await replay.json()).data.grant_id, initial);
+  await missed.verifyReplay(replay);
   assert.ok(original.keys[0] && original.keys.length === 2 && original.keys[0] === original.keys[1]);
   const current = await winner.tool.send({ op: "status" });
   assert.ok("scope" in current && current.scope === "project" && current.grant_id === won.grant_id);
