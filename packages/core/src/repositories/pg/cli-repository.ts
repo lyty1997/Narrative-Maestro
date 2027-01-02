@@ -19,6 +19,7 @@ import {
 import type { Page, PageQuery } from "../../context.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import { cliGrants as grants, cliContributions as contributions, projects } from "../../db/schema.ts";
+import { grantInstant } from "../../domain/cli-grant-instant.ts";
 import { DomainError } from "../../errors.ts";
 import type {
   CliGrantInsert,
@@ -57,9 +58,6 @@ const Target = z.strictObject({
   hasDraft: z.boolean()
 });
 const owner = and(eq(grants.tenantId, tenantId), eq(grants.userId, userId));
-// 使用与授权回读相同的 UTC 毫秒。不能先交给 PG 解析后再截断，
-// 超过六位的小数可能已经被数据库舍入到了下一毫秒。
-const wireInstant = (value: string): string => new Date(value).toISOString();
 const receiptFields = {
   id: contributions.id,
   operationId: contributions.operationId,
@@ -215,7 +213,7 @@ export class PgCliRepository implements CliRepository {
           expiresAt:
             "hours" in period
               ? sql`${issued}::timestamptz + make_interval(hours => ${period.hours}::integer)`
-              : sql`${wireInstant(period.until)}::timestamptz`
+              : sql`${grantInstant(period.until)}::timestamptz`
         }),
         projectId: input.projectId,
         chapterId: input.chapterId,
@@ -245,11 +243,11 @@ export class PgCliRepository implements CliRepository {
           owner,
           eq(grants.projectId, projectId),
           eq(grants.id, id),
-          sql`date_trunc('milliseconds',${grants.expiresAt}) = ${wireInstant(expected)}::timestamptz`
+          sql`date_trunc('milliseconds',${grants.expiresAt}) = ${grantInstant(expected)}::timestamptz`
         )
       );
     const [row] = await this.tx.execute(sql`SELECT public.cli_extend_period(
-      ${projectId}::uuid,${id}::uuid,(${original}),${wireInstant(expires)}::timestamptz) AS updated`);
+      ${projectId}::uuid,${id}::uuid,(${original}),${grantInstant(expires)}::timestamptz) AS updated`);
     return row?.["updated"] === true;
   }
   private byCode(pairCode: string) {

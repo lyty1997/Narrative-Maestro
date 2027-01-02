@@ -14,6 +14,7 @@ import type {
   WithSystemTransaction,
   WithTenantTransaction
 } from "../db/transaction.ts";
+import { grantInstant } from "../domain/cli-grant-instant.ts";
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type {
   CliGrantInput,
@@ -186,6 +187,14 @@ async function readContext(
   return { question: original.question, basis_id: original.basis_id, materials };
 }
 
+// 旧行可能按原时区和小数位记账。只兼容本次完整命令的原表示，不凭授权号或响应推算旧输入。
+function grantHashes(ctx: CommandContext, original: object, normalized: object) {
+  const requestHash = computeRequestHash(ctx.operationType, normalized);
+  if (normalized === original) return { requestHash };
+  const previous = computeRequestHash(ctx.operationType, original);
+  return previous === requestHash ? { requestHash } : { requestHash, compatibleRequestHashes: [previous] };
+}
+
 export function createCliService(deps: CliServiceDeps): CliService {
   const shutdown = new AbortController();
   const reads = new Set<Promise<CliContext>>();
@@ -223,11 +232,14 @@ export function createCliService(deps: CliServiceDeps): CliService {
     },
     async create(ctx, sessionDigest, input, opts) {
       const grant = structuredClone(input);
+      const { period } = grant;
+      const normalized =
+        period && "until" in period ? { ...grant, period: { until: grantInstant(period.until) } } : grant;
       return deps.withIdempotentUnitOfWork<CliGrantRecord>(
         ctx,
         {
           ...opts,
-          requestHash: computeRequestHash(opts.operationType, grant),
+          ...grantHashes(opts, grant, normalized),
           successStatus: 201,
           resourceType: "cli_grant",
           resourceIdOf: (g) => g.id,
@@ -261,11 +273,16 @@ export function createCliService(deps: CliServiceDeps): CliService {
       });
     },
     extend(ctx, projectId, id, expected, expires, opts) {
+      const command = { projectId, id, expected, expires };
       return deps.withIdempotentUnitOfWork<CliGrantRecord>(
         ctx,
         {
           ...opts,
-          requestHash: computeRequestHash(opts.operationType, { projectId, id, expected, expires }),
+          ...grantHashes(opts, command, {
+            ...command,
+            expected: grantInstant(expected),
+            expires: grantInstant(expires)
+          }),
           successStatus: 200,
           resourceType: "cli_grant",
           resourceIdOf: (g) => g.id,
