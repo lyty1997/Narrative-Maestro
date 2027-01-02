@@ -31,9 +31,10 @@ export function authorSetupRoutes({
     const unavailable = () => new AppError("auth.author_setup_unavailable");
     if (
       c.get("webBinding") ||
+      (config.isProduction && !config.selfHostedOrigin) ||
+      config.authorSetupAdmin !== account + ":" + tenant ||
       !authService.authorSetup ||
-      !valkeyClient ||
-      config.authorSetupAdmin !== account + ":" + tenant
+      !valkeyClient
     )
       throw unavailable();
     strictQuery(c);

@@ -153,8 +153,8 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
     app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService));
     app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));
   }
-  if (deps.config.authorSetupAdmin && (!deps.config.isProduction || deps.config.selfHostedOrigin))
-    app.route("/api/v1/account/author-setup", authorSetupRoutes(deps));
+  // 未配置的原站也返回同一不可用信封，网页据此隐藏入口，不能把裸 404 当成断线。
+  app.route("/api/v1/account/author-setup", authorSetupRoutes(deps));
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
   app.route("/api/v1/projects", createMaterialRoutes(deps.materialService));
