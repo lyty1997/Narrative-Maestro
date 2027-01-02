@@ -73,6 +73,18 @@ it("同名文件各有 30 条无关的成功冒烟也不能顶替真实 PG 组�
 });
 
 it.each([
+  ["unit", "managed-service-host", "停用维护 原件读完现场重新忙碌，不能提交回退再报错"],
+  ["unit", "controller-channel", "受管启动时限 stage 单次问答 31000 毫秒，过期答复不写出"],
+  ["unit", "lab-admission", "受管启动时限，执行端领取后首次核验 12 秒后等待 19 秒"],
+  [
+    "unit",
+    "managed-service-pairing",
+    "仅开放本轮的本机登记入口 受管启动时限，监听后核验允许才决定登记可用性"
+  ],
+  ["unit", "managed-service-pipe", "受管启动时限，准备端等待超过普通窗口仍可交付一次"],
+  ["unit", "managed-service-wire", "受管启动时限 首问 12 秒和建库 19 秒，实际转送和账本按原请求判定"],
+  ["unit", "managed-pair", "桌面预检逐帧核验原号并拒绝截断、串轮和回放"],
+  ["windows", "managed-scheduler", "控制帧独占封存并拒绝占用、错序、混放、链接及重复发布"],
   ["windows", "managed-scheduler", "正式管道仅收一个许可字节，管理端丢失或重复写时均通知停止"],
   ["windows", "managed-scheduler", "用 Windows PowerShell 解析任务调度程序，拒绝非专用服务身份"],
   ["windows", "managed-scheduler", "用 Windows PowerShell 解析双包收件程序，拒绝非专用服务身份"],
@@ -182,14 +194,14 @@ it("两个平台都要求执行同号查回的网络结束与断流反例", () =
 
 it("Linux 必测覆盖受管入口、全周期和长篇评分，不能用 Windows 调度专项抵扣", () => {
   const evidence: Record<string, number> = {
-    "scripts/lab-admission": 40,
+    "scripts/lab-admission": 46,
     "scripts/lab-ledger": 18,
     "scripts/managed-linux-identity": 10,
     "scripts/managed-linux-inspect": 20,
     "scripts/managed-service-approval": 27,
     "scripts/managed-service-entry-policy": 5,
     "scripts/managed-service-entry": 8,
-    "scripts/managed-service-pairing": 6,
+    "scripts/managed-service-pairing": 9,
     "scripts/managed-service-receipt": 44,
     "scripts/managed-service-registry": 22,
     "scripts/managed-service-round": 13,
@@ -205,18 +217,18 @@ it("Linux 必测覆盖受管入口、全周期和长篇评分，不能用 Window
     "core/long-story": 6,
     "core/long-story-scope": 5,
     "core/long-story-acceptance": 25,
-    "scripts/managed-pair": 79,
+    "scripts/managed-pair": 91,
     "scripts/managed-writer-space": 5,
     "scripts/managed-writer-volume": 12,
     "scripts/managed-service-registry-lock": 11,
     "scripts/managed-writer-archive": 10,
-    "scripts/required-matrix": 63,
-    "scripts/managed-service-host": 10,
-    "scripts/managed-service-pipe": 72,
+    "scripts/required-matrix": 71,
+    "scripts/managed-service-host": 25,
+    "scripts/managed-service-pipe": 73,
     "scripts/managed-service-runner": 46,
-    "scripts/controller-channel": 38,
+    "scripts/controller-channel": 47,
     "scripts/managed-service-wire-format": 46,
-    "scripts/managed-service-wire": 67
+    "scripts/managed-service-wire": 72
   };
   const suites: Record<string, RequiredSuite> = matrices.unit;
   for (const [file, count] of Object.entries(evidence)) {
@@ -228,7 +240,7 @@ it("Linux 必测覆盖受管入口、全周期和长篇评分，不能用 Window
     expect(suite?.names.length, file).toBe(count);
   }
   expect(suites["scripts/managed-scheduler"]).toBeUndefined();
-  expect(matrices.windows["scripts/managed-scheduler"].minimum).toBeGreaterThanOrEqual(23);
+  expect(matrices.windows["scripts/managed-scheduler"].minimum).toBeGreaterThanOrEqual(24);
 });
 
 it("仅豁免已列出的异平台对照，M06 双包或 Linux 双向验签未执行不能签收", () => {
