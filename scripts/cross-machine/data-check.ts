@@ -251,7 +251,7 @@ async function migrate(
       FROM nm_meta.schema_migrations`;
     console.log(JSON.stringify({ run, summary }));
     guard(
-      summary?.n === 59 && summary.restricted === 1 && summary.matched === 2 && summary.age && summary.pg16
+      summary?.n === 60 && summary.restricted === 1 && summary.matched === 2 && summary.age && summary.pg16
     );
     if (scope !== "empty-data") {
       if (scope === "e03" || scope === "pairing") {
@@ -451,7 +451,7 @@ async function test() {
         }
       }
     }
-    console.log(JSON.stringify({ run, services: 3, volumes: 4, migrations: 59, roles: 2, scope }));
+    console.log(JSON.stringify({ run, services: 3, volumes: 4, migrations: 60, roles: 2, scope }));
   } finally {
     const previous = stage;
     stage = "cleanup";

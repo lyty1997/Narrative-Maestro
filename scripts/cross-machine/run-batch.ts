@@ -341,7 +341,7 @@ async function main() {
         clean &&
         delivered &&
         out.includes(
-          JSON.stringify({ run, services: 3, volumes: 4, migrations: 59, roles: 2, scope: "e03" })
+          JSON.stringify({ run, services: 3, volumes: 4, migrations: 60, roles: 2, scope: "e03" })
         );
       console.log("164", passed ? "BUSINESS OK" : "BUSINESS FAILED", clean ? "CLEAN" : "HOLD");
       if (!passed) {
