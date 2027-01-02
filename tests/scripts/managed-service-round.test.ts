@@ -54,6 +54,7 @@ function fixture() {
     progress.push(name);
   };
   const registrar = {
+    pendingRegistration: vi.fn(),
     freeze: vi.fn(() => {
       mark("freeze");
       return Promise.resolve();
@@ -81,6 +82,10 @@ function fixture() {
     launch: vi.fn<LocalTasks["launch"]>(async (_input, _fence, ready) => {
       mark("api");
       await ready();
+    }),
+    awaitCompletion: vi.fn<LocalTasks["awaitCompletion"]>(() => {
+      mark("completion");
+      return Promise.resolve();
     }),
     stopped: vi.fn(() => ({ run })),
     disabledRows: vi.fn(() => {
@@ -134,6 +139,9 @@ test.each(["expired", "halted", "freezing"])(
     const full = vi.spyOn(fence, "check");
     await drivers.prepare(input, fence);
     await drivers.launch(input, fence);
+    const pending = { run, verify: vi.fn() };
+    registrar.pendingRegistration.mockReturnValueOnce(pending);
+    expect(drivers.pendingRegistration()).toBe(pending);
     const permit = io.open.mock.calls[0]?.[2] as Parameters<typeof openWriterRegistrar>[2];
     full.mockClear();
     expect(() => {
@@ -182,6 +190,7 @@ test("建库与 API 启动后才开登记，移除、独立归档、正常退出
     "api",
     "registrar",
     "freeze",
+    "completion",
     ...rows.map((r) => "remove-" + r.deviceId),
     "archive",
     "query",
@@ -257,4 +266,22 @@ test("服务停止传播一次，两边都收尾，登记器排空失败不能�
   expect(tasks.contain).toHaveBeenCalledTimes(1);
   expect(tasks.drain).toHaveBeenCalledTimes(1);
   expect(registrar.drain).toHaveBeenCalledTimes(1);
+});
+
+test.each(["expired", "halted"])("等待原站完成帧时 %s，迟到的完整帧不授予移除权", async (mode) => {
+  const f = fixture();
+  await f.drivers.prepare(input, f.fence);
+  await f.drivers.launch(input, f.fence);
+  f.tasks.awaitCompletion.mockImplementationOnce(() => {
+    if (mode === "expired") f.state.expired = true;
+    else f.state.halted = true;
+    return Promise.resolve();
+  });
+  await expect(f.drivers.freeze(run, f.gate.signal)).rejects.toThrow();
+  expect(f.tasks.awaitCompletion).toHaveBeenCalledOnce();
+  f.state.expired = f.state.halted = false;
+  await expect(f.drivers.remove("id", f.gate.signal)).rejects.toThrow();
+  expect(f.registrar.remove).not.toHaveBeenCalled();
+  expect(f.tasks.archive).not.toHaveBeenCalled();
+  expect(f.tasks.release).not.toHaveBeenCalled();
 });

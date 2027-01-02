@@ -29,13 +29,13 @@ type Routes = EntryRoutes & Partial<Actions & Pick<ManagedWriter, "beforeWrite" 
 // 每次持有服务生命周期锁只构造一次，同一时刻最多一份输入占用暂存区。
 export function wireDispatch(routes: Routes, current: () => LabPolicy, gate: WriterAdmission) {
   let receiving = false;
-  async function legacy(raw: Buffer, active: AbortSignal) {
+  async function legacy(raw: Buffer, active: AbortSignal, check?: () => void) {
     active.throwIfAborted();
     const op = verifyLabOperation(current(), raw);
     if (receiving) guard(op.action === "stop" || op.action === "query");
     if (op.action === "stop") gate.require(op);
     active.throwIfAborted();
-    return dispatchEntry(raw, routes, current, active);
+    return dispatchEntry(raw, routes, current, active, check);
   }
   const framed: FramedEntry = async (request, reader, send, window) => {
     const raw = Buffer.from(JSON.stringify(request.raw));

@@ -41,6 +41,7 @@ export function monitorBatch(
   onFailure: () => void
 ) {
   const registrar = wakeup();
+  const completed = wakeup();
   const returned = wakeup();
   const closed = wakeup();
   const halt = new AbortController();
@@ -110,6 +111,7 @@ export function monitorBatch(
         guard(record.run === prepared.run && record.bindings.length === 2);
         // 设备、公钥与申请仍由 retireWriter 在锁内对照本机登记，不能从这个帧认定。
         proof = record;
+        completed.signal();
       } else {
         guard(expected && line.equals(Buffer.from(expected)));
         answered = true;
@@ -212,6 +214,13 @@ export function monitorBatch(
         fail();
         throw Error("本轮登记启动未确认");
       }
+    },
+    async awaitCompletion(fence: LocalCheck) {
+      live(fence);
+      guard(enrolled && !expected && !exited);
+      await whileActive(active(fence), completed.promise);
+      live(fence);
+      guard(proof && !pending.length && !expected && !exited);
     },
     completion() {
       signal.throwIfAborted();

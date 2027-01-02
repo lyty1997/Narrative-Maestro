@@ -5,7 +5,7 @@
  */
 import { hostname } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { CLI_SOCKET, MachineNameSchema, type SshDevice } from "@narrative-maestro/shared";
+import { CLI_CONFIG, CLI_SOCKET, MachineNameSchema, type SshDevice } from "@narrative-maestro/shared";
 import { pairingSocket } from "../../packages/core/src/pairing/channel.ts";
 import { enrollmentFrame, localHosts, sharedEntries } from "../../packages/core/src/pairing/endpoint.ts";
 import { deviceRegistry, deviceRequest, enrollment } from "../../packages/core/src/services/cli-device.ts";
@@ -62,6 +62,12 @@ interface Current {
   readonly keys: string;
 }
 
+// 只在登记锁内等本机待核对期间存在，供同一服务核实原号停机。不得持久化。
+export interface PendingRegistration {
+  readonly run: string;
+  readonly verify: (installed: Installation) => void;
+}
+
 function active(fence: LocalCheck) {
   fence.signal.throwIfAborted();
   fence.check();
@@ -104,6 +110,7 @@ export async function verifiedRegistry(
 
   let status: Awaited<ReturnType<typeof deviceStatus>> = await online(launching);
   let frozen: readonly SshDevice[] | undefined;
+  let installing: PendingRegistration | undefined;
   let occupied = false;
   let failed = false;
   async function attempt<T>(operation: () => Promise<T>) {
@@ -115,12 +122,14 @@ export async function verifiedRegistry(
       failed = true;
       throw error;
     } finally {
+      installing = undefined;
       occupied = false;
     }
   }
 
   return {
     uid: current.site.service.uid,
+    pendingRegistration: () => installing,
     // 只承接原站真实开窗后的设备帧。在线状态、新增设备、容量、普通站点和受管
     // 生命周期均须匹配。复用产品互斥登记及其待核对保证，不运行自动移除定时器。
     accept(frame: unknown, signal: AbortSignal) {
@@ -184,9 +193,26 @@ export async function verifiedRegistry(
               previous: Buffer.byteLength(write.previous)
             });
           }
-          if (write.part === "registry" || write.part === "installed") {
+          if (write.part === "registry") {
             active(fence);
-            if (write.part === "installed") approved.next = "done";
+            const { data, registry } = approved;
+            const device = registry.devices.at(-1);
+            guard(device);
+            // 除本次新增的唯一缺钥，仍须匹配原账号、监听端、锁内登记原件和原公钥。
+            const expected = { ...site, registry, missing: [device.deviceId.toLowerCase()] };
+            const token: PendingRegistration = {
+              run,
+              verify(installed) {
+                guard(installing === token && isDeepStrictEqual(installed, expected));
+                guard(rootText(CLI_CONFIG, site.service.gid, 0o640) === data);
+                guard(rootText(keysFile, site.login.gid, 0o640) === keys);
+              }
+            };
+            installing = token;
+          } else if (write.part === "installed") {
+            installing = undefined;
+            active(fence);
+            approved.next = "done";
           } else {
             launching.checkPending();
             approved.next = write.part === "keys" ? "publish" : "installed";

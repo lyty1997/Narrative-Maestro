@@ -89,7 +89,7 @@ export function receiveEntry(
   socket: Socket,
   uid: number,
   signal: AbortSignal,
-  handle: (input: Buffer, active: AbortSignal) => Promise<Buffer>,
+  handle: (input: Buffer, active: AbortSignal, check: () => void) => Promise<Buffer>,
   framed?: FramedEntry
 ) {
   return usingPeer(socket, signal, async (active) => {
@@ -100,7 +100,7 @@ export function receiveEntry(
     const { bytes, request } = await reader.first(normal.signal);
     normal.check();
     if (!request) {
-      const result = await handle(bytes, normal.signal);
+      const result = await handle(bytes, normal.signal, normal.check);
       entryOutput(result);
       normal.check();
       await endEntry(socket, result, normal.signal);

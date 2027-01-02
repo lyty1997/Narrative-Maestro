@@ -1433,22 +1433,71 @@ describe("164 受管写作机", () => {
     expect(() => f.service.reserve(task(1, 2).raw("open"))).toThrow();
     expect(f.ledger.status().rounds).toBe(1);
   });
-  it("前一轮已应用的禁用归档和原始微秒保留，换批复核两次换版及旧回执迟到", async () => {
-    const f = lab();
-    const versions = [1, 2, 2, 2, 2, 3];
-    let old: Awaited<ReturnType<typeof f.finish>> | undefined;
-    for (const [i, version] of versions.entries()) {
-      f.advance(task(i, version));
-      await f.begin();
-      if (old) f.service.finish(task().raw("collect"), old);
-      expect(f.ledger.status().pendingRun).toBe(task(i, version).run);
-      const proof = await f.finish();
-      old ??= proof;
-      expect(f.host.read().history?.rows).toEqual(f.rows);
-      expect(f.rows.length).toBe((i + 1) * 2);
-      expect(f.queue.inspect().completed).toBe(i + 1);
-    }
-    expect(f.ledger.status()).toMatchObject({ batches: 3, rounds: 6, stopped: null });
-    expect(f.journal.selected()?.candidate).toBe(task(5, 3).candidate);
-  }, 15000);
+  // 六轮连续提交及各轮之间的检查点共用真实磁盘。只给 Windows 测试进程的
+  // 整组落盘留余量，各次写入仍使用受管端原有时限及同一条模拟时钟。
+  it(
+    "前一轮已应用的禁用归档和原始微秒保留，换批复核两次换版及旧回执迟到",
+    async () => {
+      const f = lab();
+      const versions = [1, 2, 2, 2, 2, 3];
+      let old: Awaited<ReturnType<typeof f.finish>> | undefined;
+      for (const [i, version] of versions.entries()) {
+        f.advance(task(i, version));
+        await f.begin();
+        if (old) f.service.finish(task().raw("collect"), old);
+        expect(f.ledger.status().pendingRun).toBe(task(i, version).run);
+        const proof = await f.finish();
+        old ??= proof;
+        expect(f.host.read().history?.rows).toEqual(f.rows);
+        expect(f.rows.length).toBe((i + 1) * 2);
+        expect(f.queue.inspect().completed).toBe(i + 1);
+      }
+      expect(f.ledger.status()).toMatchObject({ batches: 3, rounds: 6, stopped: null });
+      expect(f.journal.selected()?.candidate).toBe(task(5, 3).candidate);
+    },
+    process.platform === "win32" ? 45000 : 15000
+  );
 });
+
+it.each(["disconnect", "deadline", "after-first"] as const)(
+  "退役单清单 %s，持锁前失去许可保留现场，已移除第一台则由原持锁者收尾",
+  async (mode) => {
+    const f = lab();
+    await f.begin();
+    const request = f.raw("retire");
+    const link = new AbortController();
+    const original = f.host.exclusive.bind(f.host);
+    const remove = f.host.remove.bind(f.host);
+    const now = performance.now();
+    const tick = vi.spyOn(performance, "now").mockReturnValue(now);
+    f.host.exclusive = (work) => {
+      if (mode === "disconnect") link.abort();
+      if (mode === "deadline") tick.mockReturnValue(now + 30_000);
+      return original(work);
+    };
+    f.host.remove = async (id, signal) => {
+      await remove(id, signal);
+      if (mode === "after-first") link.abort();
+    };
+    try {
+      await expect(dispatchEntry(request, f.service, () => policy, link.signal)).rejects.toThrow();
+    } finally {
+      tick.mockRestore();
+    }
+    if (mode === "after-first") {
+      const saved = await f.retire();
+      expect(verifyLabReceipt(policy, "writer", saved, verifyLabOperation(policy, request)).result).toBe(
+        "done"
+      );
+      expect(f.trace).toEqual(["prepare", "launch", "freeze", "remove", "remove", "archive"]);
+      expect(f.host.read().registry.devices).toHaveLength(0);
+      expect(f.ledger.status().stopped).toBeNull();
+    } else {
+      await expect(f.retire()).rejects.toThrow();
+      expect(f.trace).toEqual(["prepare", "launch", "freeze", "contain"]);
+      expect(f.host.read().registry.devices).toHaveLength(2);
+      expect(f.ledger.status().stopped).not.toBeNull();
+    }
+    expect(f.trace).not.toContain("release");
+  }
+);

@@ -136,6 +136,7 @@ export async function openWriterRegistrar(
         signal.throwIfAborted();
         await registry.freeze(retiring);
       },
+      pendingRegistration: registry.pendingRegistration,
       activity: registry.activity,
       remove: registry.remove,
       drain

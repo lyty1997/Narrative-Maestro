@@ -60,7 +60,8 @@ export async function dispatchEntry(
   input: Uint8Array,
   routes: EntryRoutes,
   current: () => LabPolicy,
-  signal: AbortSignal
+  signal: AbortSignal,
+  check?: () => void
 ) {
   signal.throwIfAborted();
   const raw = Buffer.from(input);
@@ -78,7 +79,7 @@ export async function dispatchEntry(
       result = reserved.parse(routes.reserve(raw));
       break;
     case "retire":
-      result = signedLabRecord.parse(await routes.retire(raw));
+      result = signedLabRecord.parse(await routes.retire(raw, signal, check));
       break;
     case "collect":
       result = collected.parse(await routes.collect(raw));

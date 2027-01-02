@@ -5,6 +5,7 @@
  */
 import { isDeepStrictEqual } from "node:util";
 import { guard } from "./lab.ts";
+import { wireBudget } from "./managed-service-wire-io.ts";
 import { openWriterRegistrar } from "./managed-service-pairing.ts";
 import { serviceHistory, type LocalCheck } from "./managed-service-registry.ts";
 import type { SiteDrivers } from "./managed-site.ts";
@@ -21,6 +22,7 @@ export interface LocalTasks extends Pick<
   "idle" | "prepare" | "stopped" | "disabledRows" | "archive" | "audit" | "release" | "contain" | "drain"
 > {
   launch(input: Launch, fence: LocalCheck, ready: () => Promise<void>): Promise<void>;
+  awaitCompletion(fence: LocalCheck): Promise<void>;
   removed(expected: string, fence: LocalCheck): Promise<void>;
 }
 
@@ -61,6 +63,7 @@ export function writerDrivers(tasks: LocalTasks, local: LocalChecks): SiteDriver
   return {
     idle: () => !closed && !current && tasks.idle(),
     halted: () => closed || local.signal.aborted || local.halted(),
+    pendingRegistration: () => current?.registrar?.pendingRegistration(),
     activity() {
       if (!current) return local.idle();
       return retirement().registrar.activity();
@@ -105,20 +108,31 @@ export function writerDrivers(tasks: LocalTasks, local: LocalChecks): SiteDriver
       guard(checked() === round && round.registrar);
       fence.check();
     },
-    async freeze(run, signal) {
+    async freeze(run, signal, wait) {
+      const budget = wait ?? wireBudget(signal).normal;
       const round = checked();
       guard(round.input.run === run && !round.freezing && round.registrar);
       round.freezing = true;
       const check = () => {
         signal.throwIfAborted();
-        guard(checked() === round);
+        guard(checked() === round && !local.halted());
         signal.throwIfAborted();
       };
       // 原启动许可在 retire 意图落盘时已经关闭，后续只使用该轮退役许可。
       const fence = { signal: AbortSignal.any([signal, local.signal]), check };
-      check();
-      await round.registrar.freeze(fence);
-      check();
+      // 桌面退出时，原站可能还在查回两台设备。只等本进程原号的完整帧，不在登记锁内等待。
+      const waiting = {
+        signal: AbortSignal.any([fence.signal, budget.signal]),
+        check() {
+          check();
+          budget.check();
+        }
+      };
+      waiting.check();
+      await round.registrar.freeze(waiting);
+      waiting.check();
+      await tasks.awaitCompletion(waiting);
+      waiting.check();
       round.retiring = fence;
     },
     stopped() {

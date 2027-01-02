@@ -39,6 +39,7 @@ export interface WriterSite {
   readonly service: { uid: number; gid: number; name: string; shell: string; dir: string };
   readonly isolated: boolean;
   readonly stopped: boolean;
+  readonly registering?: string;
 }
 
 // 仅供固化组件调用。对应只读暂存区中两份构建及本机工作台的独立测量，不能取命令自报值。
@@ -86,6 +87,8 @@ function verifyFile(fd: number, expected: string) {
 export function inspectWriter(site: WriterSite, key: KeyObject, raw: Uint8Array) {
   const policy = labPolicy.parse(site.local);
   const op = verifyLabOperation(policy, raw);
+  // 半安装时仅原号停机可用。签名、请求归属和本机实例的检查仍全部执行。
+  if (site.registering !== undefined) guard(op.action === "stop" && op.claim.run === site.registering);
   const { slot } = op.claim;
   guard(
     key.type === "private" &&

@@ -268,6 +268,7 @@ async function boot() {
     idle: vi.fn(() => true),
     prepare: vi.fn(),
     launch: vi.fn(),
+    awaitCompletion: vi.fn().mockResolvedValue(undefined),
     stopped: vi.fn(),
     disabledRows: vi.fn(),
     archive: vi.fn(),

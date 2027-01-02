@@ -246,6 +246,7 @@ function local(retirement = false) {
   const contain = vi.fn(),
     drain = vi.fn(() => Promise.resolve());
   const drivers: SiteDrivers = {
+    pendingRegistration: () => undefined,
     idle: () => true,
     halted: () => false,
     activity: () => ({ history: undefined, pending: [], disabled: [], expired: 0 }),
@@ -653,6 +654,27 @@ test("实际实例和登记口径每次复核，旧批占用或权限分离失�
     expect(() => writer.reserve(raw)).toThrow();
     expect(f.ledger.status().batches).toBe(0);
   });
+});
+test.each(["stop", "legacy"])("登记待核对期间只接受原轮次 %s 停机，不放行查回或其他批次", async (mode) => {
+  const f = local();
+  await f.serve((writer) => {
+    writer.reserve(command("open"));
+    writer.reserve(command("reserve"));
+    const pending = { run, verify: vi.fn() };
+    f.drivers.pendingRegistration = () => pending;
+    expect(() => writer.reserve(command("query"))).toThrow();
+    expect(f.site.identity).toHaveBeenLastCalledWith(policy, pending);
+    const nonce = digest("stop");
+    const wrong = requests({ ...claim, batch: "4".repeat(24) });
+    expect(() => writer.stopReceipt(wrong("stop"), nonce)).toThrow();
+    expect(f.ledger.status().stopped).toBeNull();
+    expect(f.contain).not.toHaveBeenCalled();
+    if (mode === "legacy") writer.reserve(command("stop"));
+    else expect(writer.stopReceipt(command("stop"), nonce).ownership).toBe("charged");
+    expect(f.ledger.status()).toMatchObject({ stopped: "manual", rounds: 1 });
+    expect(f.contain).toHaveBeenCalledOnce();
+  });
+  expect(f.contain).toHaveBeenCalledOnce();
 });
 test("服务停止时中止还在等控制端的确认，释放锁前完成收尾", async () => {
   const f = local();

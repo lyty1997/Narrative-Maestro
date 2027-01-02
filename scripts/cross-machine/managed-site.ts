@@ -8,6 +8,7 @@ import { exclusive } from "../remote/prepare.ts";
 import { guard } from "./lab.ts";
 import type { LedgerStatus } from "./lab-ledger.ts";
 import { readSitePolicy, readSiteRelease } from "./managed-site-files.ts";
+import type { PendingRegistration } from "./managed-service-registry.ts";
 import { installedSite } from "./managed-site-linux.ts";
 import { withSiteLock } from "./managed-site-lock.ts";
 import { ManagedWriter, type WriterHost } from "./managed-writer.ts";
@@ -24,6 +25,7 @@ export interface SiteDrivers extends Omit<
 > {
   activity(): Pick<WriterRegistration, "history" | "pending" | "disabled" | "expired">;
   halted(): boolean;
+  pendingRegistration(): PendingRegistration | undefined;
   drain(): Promise<void>;
 }
 type Service = Omit<ManagedWriter, "restart" | "restoreSelection">;
@@ -77,11 +79,17 @@ export async function withManagedSite<T>(
     }
     const host: WriterHost = {
       site() {
-        const identity = installed.identity(policy());
+        const pending = drivers.pendingRegistration();
+        const identity = installed.identity(policy(), pending);
         const local = policy();
         const stopped = drivers.halted();
         guard(typeof stopped === "boolean");
-        return { ...identity, local, stopped: stopped || !local.enabled || shutdown.signal.aborted };
+        return {
+          ...identity,
+          ...(pending && { registering: pending.run }),
+          local,
+          stopped: stopped || !local.enabled || shutdown.signal.aborted
+        };
       },
       idle: () => installed.idle() && drivers.idle(),
       measure: (candidate) => readSiteRelease(base, policy(), candidate),
@@ -107,7 +115,7 @@ export async function withManagedSite<T>(
           signal: limit(fence.signal),
           confirmRegistration: fence.confirmRegistration
         }),
-      freeze: (run, signal) => drivers.freeze(run, limit(signal)),
+      freeze: (run, signal, wait) => drivers.freeze(run, limit(signal), wait),
       stopped: () => drivers.stopped(),
       remove: (id, signal) => drivers.remove(id, limit(signal)),
       disabledRows: () => drivers.disabledRows(),
@@ -153,7 +161,7 @@ export async function withManagedSite<T>(
       stage: (raw, confirm, link) => track(writer.stage(raw, confirmation(confirm), link)),
       start: (raw, stage, desktop, confirm, link) =>
         track(writer.start(raw, stage, desktop, confirmation(confirm), link)),
-      retire: (raw) => track(writer.retire(raw)),
+      retire: (raw, signal, check) => track(writer.retire(raw, signal, check)),
       collect: (raw) => track(writer.collect(raw)),
       finish: (raw, evidence) => writer.finish(raw, evidence)
     };

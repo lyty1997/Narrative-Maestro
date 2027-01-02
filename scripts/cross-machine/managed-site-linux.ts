@@ -17,6 +17,7 @@ import { command, manual, owner, rootText, serviceUser, suspended, type User } f
 import { batchSocket, pins } from "./batch-policy.ts";
 import { parseLabRecord, writerAddress, writerInstance } from "./dedicated.ts";
 import { guard } from "./lab.ts";
+import type { PendingRegistration } from "./managed-service-registry.ts";
 import type { LabPolicy } from "./lab-admission.ts";
 
 function ownedParents(path: string) {
@@ -42,6 +43,13 @@ export function checkDedicatedAccounts(prepare: User, service: User, transport: 
       transport.gid !== service.gid &&
       prepare.gid !== service.gid
   );
+}
+
+// 只接受当前登记锁内待核对的精确中间态。普通安装、重启及空闲检查仍要求完整公钥。
+export function identityInstallation(gate: string, pending?: PendingRegistration) {
+  const installed = installation(gate, pending !== undefined);
+  pending?.verify(installed);
+  return installed;
 }
 
 // 固定程序与 runner 取自本机已安装的 SEA。沿用旧批次的 pins 只认实例、门程序和
@@ -77,7 +85,7 @@ export function installedSite(base: string) {
   const runtime = lstatSync(node, { bigint: true });
   guard(runtime.isFile() && runtime.nlink === 1n && fileHash(node) === config.node);
 
-  function inspectMachine(local: LabPolicy) {
+  function inspectMachine(local: LabPolicy, pending?: PendingRegistration) {
     checkImage();
     guard(directory(dirname(node)) === dirname(node));
     const current = lstatSync(node, { bigint: true });
@@ -97,7 +105,7 @@ export function installedSite(base: string) {
       )
     );
     const prepare = serviceUser("lyty");
-    const installed = installation(config.gate);
+    const installed = identityInstallation(config.gate, pending);
     const { service, listener } = installed;
     guard(service.uid === local.writerUid && service.name === config.slot.linux.user);
     checkDedicatedAccounts(
@@ -115,8 +123,8 @@ export function installedSite(base: string) {
   }
 
   return {
-    identity(local: LabPolicy) {
-      const { installed, hostKey } = inspectMachine(local);
+    identity(local: LabPolicy, pending?: PendingRegistration) {
+      const { installed, hostKey } = inspectMachine(local, pending);
       return {
         instance: writerInstance,
         address: writerAddress,

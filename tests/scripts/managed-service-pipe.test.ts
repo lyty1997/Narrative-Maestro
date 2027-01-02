@@ -525,6 +525,7 @@ it.each(["ok", "unconfirmed", "history", "outstanding"] as const)(
           await ready();
           trail.push("ready");
         },
+        awaitCompletion: () => Promise.resolve(),
         stopped: () => ({ run }),
         removed(reference) {
           expect(devices).toEqual(original.map((row) => row.deviceId));

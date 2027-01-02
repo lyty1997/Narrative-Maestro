@@ -371,6 +371,8 @@ describe.runIf(process.platform === "linux")("本机受管传送", () => {
         verifyLabReceipt(local, "writer", query.proof, verifyLabOperation(local, command("query"))).result
       ).toBe("hold");
       expect(await send("retire")).toEqual(proof("retire"));
+      expect(routes.retire.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal);
+      expect(routes.retire.mock.calls[0]?.[2]).toBeTypeOf("function");
       expect(await send("collect")).toMatchObject({ report });
       expect(await send("stop")).toMatchObject({ fresh: false });
       await expect(commit("reserve")).rejects.toThrow();

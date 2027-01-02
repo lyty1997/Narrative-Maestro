@@ -17,10 +17,11 @@ import type * as Files from "../../scripts/native/files.ts";
 import type * as Registration from "../../scripts/remote/installation.ts";
 import type * as System from "../../scripts/remote/system.ts";
 import type * as Restrictions from "../../scripts/remote/restrictions.ts";
-import { keysMatch } from "../../scripts/remote/installation.ts";
+import { keysMatch, missingKeys } from "../../scripts/remote/installation.ts";
 import { keysFile } from "../../scripts/remote/restrictions.ts";
 import { setupLock } from "../../scripts/remote/system.ts";
 import { writerAddress } from "../../scripts/cross-machine/dedicated.ts";
+import { identityInstallation } from "../../scripts/cross-machine/managed-site-linux.ts";
 import { verifiedRegistry } from "../../scripts/cross-machine/managed-service-registry.ts";
 import { writerVolume } from "../../scripts/cross-machine/managed-writer-volume.ts";
 import { checkWriterSpace } from "../../scripts/cross-machine/managed-writer-space.ts";
@@ -134,11 +135,13 @@ async function sandbox() {
     return { data: readFileSync(CLI_CONFIG, "utf8"), keys: readFileSync(keysFile, "utf8") };
   }
   const hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA" + "C".repeat(41) + "A";
-  fixture.read.mockImplementation(() => {
+  fixture.read.mockImplementation((_: string, allowMissing = false) => {
     const { data, keys } = read();
     const registry = deviceRegistry(data);
-    expect(keysMatch(registry, keys)).toBe(true);
+    const missing = missingKeys(registry, keys);
+    if (!missing || (missing.length && !allowMissing)) throw Error("安装未完成");
     return {
+      ...(missing.length && { missing }),
       service: { uid: 1001, gid: 1001, name: "nm-lab-writer" },
       login: { gid: 910 },
       registry,
@@ -184,7 +187,7 @@ async function sandbox() {
     return Promise.resolve(current.registry.devices.map((d) => d.deviceId));
   });
   const accept = (n: number) => site.accept(request(n), signal);
-  return { root, observations, read, projected, archive, accept, permission, signal, volume };
+  return { root, observations, read, projected, archive, accept, permission, signal, volume, site };
 }
 
 it.runIf(process.platform === "linux")("初检后原件扩到一兆，锁内仍按真实回退空间拒绝首台落盘", async () => {
@@ -225,6 +228,27 @@ it.runIf(process.platform === "linux")(
   }
 );
 
+async function waitingForDevice(f: Awaited<ReturnType<typeof sandbox>>, n: number) {
+  const reached = new Promise<() => void>((ready) => {
+    fixture.pending.mockImplementationOnce(
+      (current) =>
+        new Promise<string[]>((resolve) => {
+          ready(() => {
+            resolve(current.registry.devices.map((d) => d.deviceId));
+          });
+        })
+    );
+  });
+  const response = f.accept(n);
+  const release = await Promise.race([
+    reached,
+    response.then(() => {
+      throw Error("未等待登记确认");
+    })
+  ]);
+  return { response, release };
+}
+
 for (const n of [1, 2]) {
   it.runIf(process.platform === "linux").each(["pending", "sync", "installed"])(
     "第 " + String(n) + " 台登记在 %s 失去许可但未收到取消，锁内回退且不遗留新公钥",
@@ -233,23 +257,7 @@ for (const n of [1, 2]) {
       if (n === 2) await f.accept(1);
       const before = f.read();
       fixture.renamed.mockClear();
-      const reached = new Promise<() => void>((ready) => {
-        fixture.pending.mockImplementationOnce(
-          (current) =>
-            new Promise<string[]>((resolve) => {
-              ready(() => {
-                resolve(current.registry.devices.map((d) => d.deviceId));
-              });
-            })
-        );
-      });
-      const response = f.accept(n);
-      const release = await Promise.race([
-        reached,
-        response.then(() => {
-          throw Error("未等待登记确认");
-        })
-      ]);
+      const { response, release } = await waitingForDevice(f, n);
       expect(existsSync(setupLock)).toBe(true);
       expect(f.read().keys).toBe(before.keys);
       expect(deviceRegistry(f.read().data).devices).toHaveLength(n);
@@ -316,5 +324,44 @@ it.runIf(process.platform === "linux").each([1, 2])(
     await expect(f.accept(n)).rejects.toThrow("已回退本次预登记");
     expect(f.read()).toEqual(before);
     expect(readdirSync(f.root).sort()).toEqual(["authorized_keys", "transport.json"]);
+  }
+);
+
+it.runIf(process.platform === "linux").each([1, 2])(
+  "第 %s 台待确认时仅承认锁内同一登记中间态，停机回退后不再承认",
+  async (n) => {
+    const f = await sandbox();
+    if (n === 2) await f.accept(1);
+    const before = f.read();
+    const gate = digest("gate");
+    const { response, release } = await waitingForDevice(f, n);
+    const pending = f.site.pendingRegistration();
+    try {
+      expect(existsSync(setupLock)).toBe(true);
+      expect(pending?.run).toBe("d".repeat(24));
+      expect(() => identityInstallation(gate)).toThrow();
+      const actual = identityInstallation(gate, pending);
+      expect(actual.missing).toEqual([actual.registry.devices.at(-1)?.deviceId]);
+      expect(() => pending?.verify({ ...actual, missing: [] })).toThrow();
+      expect(() => pending?.verify({ ...actual, listener: { ...actual.listener, port: 1234 } })).toThrow();
+      const current = f.read();
+      writeFileSync(CLI_CONFIG, current.data + " ");
+      expect(() => identityInstallation(gate, pending)).toThrow();
+      writeFileSync(CLI_CONFIG, current.data);
+      if (n === 2) {
+        writeFileSync(keysFile, "");
+        expect(() => identityInstallation(gate, pending)).toThrow();
+        writeFileSync(keysFile, current.keys);
+      }
+    } finally {
+      f.permission.live = false;
+      release();
+      await response.catch(() => undefined);
+    }
+    await expect(response).rejects.toThrow("已回退本次预登记");
+    expect(f.read()).toEqual(before);
+    expect(f.site.pendingRegistration()).toBeUndefined();
+    expect(() => identityInstallation(gate, pending)).toThrow();
+    expect(identityInstallation(gate).registry.devices).toHaveLength(n - 1);
   }
 );

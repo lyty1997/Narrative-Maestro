@@ -15,6 +15,7 @@ import {
   type LedgerFence,
   type LedgerStatus
 } from "./lab-ledger.ts";
+import { wireBudget } from "./managed-service-wire-io.ts";
 import { writeWindow } from "./managed-service-wire-precommit.ts";
 import { stoppedReceipt } from "./managed-service-wire-stop.ts";
 import type { WritePhase } from "./managed-service-wire-format.ts";
@@ -88,7 +89,7 @@ export interface WriterHost extends WriterRetirement {
   exclusive<T>(task: () => Promise<T>): Promise<T>;
   prepare(input: Launch, fence: Fence): Promise<unknown>;
   launch(input: Launch, fence: Fence & { readonly confirmRegistration: () => Promise<void> }): Promise<void>;
-  freeze(run: string, signal: AbortSignal): Promise<void>;
+  freeze(run: string, signal: AbortSignal, wait?: Fence): Promise<void>;
   audit(run: string): {
     run: string;
     production: boolean;
@@ -542,7 +543,10 @@ export class ManagedWriter {
     }
   }
 
-  async retire(input: Uint8Array) {
+  async retire(input: Uint8Array, request = this.cancellation.signal, checkWindow?: () => void) {
+    // 受管入口透传读首帧前建立的窗口。本机直调也须限时，不能脱离原连接。
+    const wait = checkWindow ? { signal: request, check: checkWindow } : wireBudget(request).normal;
+    wait.check();
     const raw = Buffer.from(input);
     const { policy, op, sequence } = this.active(raw);
     guard(op.action === "retire");
@@ -562,8 +566,12 @@ export class ManagedWriter {
     try {
       const signal = this.cancellation.signal;
       check();
-      await this.host.freeze(op.claim.run, signal);
-      const retired = await this.host.exclusive(() => retireWriter(this.host, op, prior, check, signal));
+      await this.host.freeze(op.claim.run, signal, wait);
+      const retired = await this.host.exclusive(() => {
+        // 等待本机完成帧和取得登记锁都占用原请求预算。进入移除后由本轮持锁者收尾。
+        wait.check();
+        return retireWriter(this.host, op, prior, check, signal);
+      });
       check();
       const saved = this.journal.update(sequence, op.requestHash, (row) => {
         row.devices = retired.devices;

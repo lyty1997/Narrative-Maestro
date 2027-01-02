@@ -65,7 +65,7 @@ function fixture() {
     .fn<(data: unknown, signal: AbortSignal) => Promise<{ answer: string }>>()
     .mockResolvedValue({ answer: "ok" });
   const freeze = vi.fn().mockResolvedValue(undefined);
-  const registry = { uid: process.getuid?.(), accept, freeze };
+  const registry = { uid: process.getuid?.(), accept, freeze, pendingRegistration: vi.fn() };
   ctl.start.mockResolvedValue(registry);
   const gate = {
     signal: cancel.signal,
@@ -126,6 +126,7 @@ describe.runIf(process.platform === "linux")("仅开放本轮的本机登记入�
   test("真实内核 UID 与受许可写作服务一致才交付，两次后关闭，退役独立核验", async () => {
     await lab(async (f) => {
       const port = await f.start();
+      expect(port.pendingRegistration).toBe(f.registry.pendingRegistration);
       await expect(f.send()).resolves.toEqual({ answer: "ok" });
       await expect(f.send()).resolves.toEqual({ answer: "ok" });
       await port.freeze(f.gate);

@@ -144,6 +144,12 @@ export function managedTasks(fixed: FixedTasks): LocalTasks {
         throw Error("原站进程启动未确认");
       }
     },
+    async awaitCompletion(fence) {
+      const item = round();
+      guard(item.job && item.worker && !item.releasing);
+      await item.worker.awaitCompletion(fence);
+      guard(round() === item);
+    },
     stopped() {
       const item = round();
       guard(item.job && item.worker);

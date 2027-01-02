@@ -19,6 +19,7 @@ import {
 } from "../../scripts/cross-machine/managed-service-pipe-preparer.ts";
 import type { History } from "../../scripts/cross-machine/managed-service-pipe-records.ts";
 import { managedTasks } from "../../scripts/cross-machine/managed-service-runner.ts";
+import { wireBudget } from "../../scripts/cross-machine/managed-service-wire-io.ts";
 import { writerDrivers } from "../../scripts/cross-machine/managed-service-round.ts";
 import type { WriterSelection } from "../../scripts/cross-machine/managed-writer-journal.ts";
 import { parseHistory, referenceHash } from "../../scripts/cross-machine/removal-history.ts";
@@ -88,7 +89,9 @@ if(mode==="partial-ready"){
    if(mode==="early-hash"){out(text+"\n"+hash);return}
    if(mode==="dup-key"){out('{"run":"wrong",'+text.slice(1));return}
    process.stdout.write(text.slice(0,10));
-   setImmediate(()=>out(text.slice(10)));
+   if(mode!=="delayed")setImmediate(()=>out(text.slice(10)));
+  }else if(mode==="delayed" && line==="remaining"){
+   out(JSON.stringify(proof).slice(10));
   }else if(line==="REMOVED"){
    if(mode==="close-on-remove"){lines.close();process.stdin.destroy();return}
    if(mode==="twice-hash"){out(hash+"\n"+hash);return}
@@ -281,15 +284,7 @@ function fixture(mode = "normal") {
   async function phase() {
     await begin();
     await freeze();
-    await vi.waitFor(
-      () => {
-        expect(host.stopped()).toEqual({ ...state, job, completion: proof });
-      },
-      {
-        timeout: 2200,
-        interval: 10
-      }
-    );
+    expect(host.stopped()).toEqual({ ...state, job, completion: proof });
     expect(await host.disabledRows()).toEqual(original);
     await host.archive(original, hash);
     selected.devices = [digest("a"), digest("b")];
@@ -535,16 +530,63 @@ it.each(["a", "b", "drivers", "unresolved"] as const)("已有执行器帧仍须�
   const f = fixture();
   await f.begin();
   await f.freeze();
-  await vi.waitFor(
-    () => {
-      expect(f.host.stopped()).toEqual({ ...f.state, job, completion: proof });
-    },
-    {
-      timeout: 1800
-    }
-  );
+  expect(f.host.stopped()).toEqual({ ...f.state, job, completion: proof });
   if (field === "a" || field === "b") f.state[field] = false;
   else f.state[field] = 1;
   expect(() => f.host.stopped()).toThrow();
   expect(f.record.releases).toBe(0);
 });
+
+it.each(["complete", "deadline", "disconnect", "stop", "exit"] as const)(
+  "退役先于原站完成帧到达，%s 只在原窗口内等同一进程完整回执",
+  async (mode) => {
+    const f = fixture("delayed");
+    await f.prepare();
+    await f.launch();
+    f.selected.running = true;
+    f.selected.retire = digest("retire");
+    const proc = f.process();
+    const controller = new AbortController();
+    const now = performance.now();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(now);
+    const original = wireBudget(controller.signal).normal;
+    clock.mockReturnValue(now + 27_000);
+    const received = once(proc.stdout, "data");
+    const freezing = f.host.freeze(run, f.controller.signal, original);
+    const outcome = freezing.then(
+      () => true,
+      () => false
+    );
+    try {
+      proc.stdin.write("fixture\n");
+      await received;
+      // 没有换行符的前半帧不能放行。判断实际首次读取，不用轮询消除时序差异。
+      expect(await Promise.race([outcome, tick().then(() => null)])).toBeNull();
+      expect(() => f.host.stopped()).toThrow();
+      if (mode === "disconnect") controller.abort();
+      else if (mode === "stop") f.controller.abort();
+      else if (mode === "exit") proc.stdin.end();
+      else {
+        clock.mockReturnValue(now + (mode === "deadline" ? 30_000 : 29_000));
+        proc.stdin.write("remaining\n");
+      }
+      expect(await outcome).toBe(mode === "complete");
+    } finally {
+      clock.mockRestore();
+    }
+    if (mode === "complete") {
+      expect(f.host.stopped()).toEqual({ ...f.state, job, completion: proof });
+      // 退役证据已核实。失去传送连接不得中断持锁者后续独立核对。
+      controller.abort();
+      expect(f.host.stopped()).toEqual({ ...f.state, job, completion: proof });
+    } else {
+      expect(() => f.host.stopped()).toThrow();
+      await expect(f.host.remove("unknown", f.controller.signal)).rejects.toThrow();
+    }
+    expect(f.start).toHaveBeenCalledOnce();
+    expect(f.registrar.freeze).toHaveBeenCalledOnce();
+    expect(f.registrar.remove).not.toHaveBeenCalled();
+    expect(f.record.saves).toBe(0);
+    expect(f.record.releases).toBe(0);
+  }
+);
