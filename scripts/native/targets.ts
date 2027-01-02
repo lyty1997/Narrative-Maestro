@@ -11,9 +11,10 @@ import { DEVICE_BYTES } from "@narrative-maestro/shared";
 import { deviceAnswer, deviceRequest } from "../../packages/core/src/services/cli-device.ts";
 import { checkedBytes, directory, inspect, requireCurrent } from "./files.ts";
 import { stageFile } from "./install.ts";
+import { sharedDevice } from "./shared-device.ts";
 import { knownHost } from "./ssh.ts";
 import type { Registration } from "./package.ts";
-import type { matchAnswer } from "./device-request.ts";
+import { matchesEntry, type matchAnswer } from "./device-request.ts";
 
 type Confirmed = ReturnType<typeof matchAnswer>;
 const answerFile = "answer.json";
@@ -40,13 +41,7 @@ export function alternatives(row: Registration) {
     const file = join(directory(folder), answerFile);
     if (!inspect(file)) continue;
     const request = deviceRequest(checkedBytes(join(folder, "request.json"), DEVICE_BYTES));
-    const [binding] = request.data.entries;
-    if (
-      request.data.entries.length !== 1 ||
-      binding?.assistant !== entry.assistant ||
-      binding.entry_id !== entry.entry_id
-    )
-      continue;
+    if (!matchesEntry(row, request.data)) continue;
     const answer = checkedBytes(file, DEVICE_BYTES);
     const {
       writer_name: name,
@@ -70,7 +65,11 @@ export function alternatives(row: Registration) {
 
 export function targets(row: Registration) {
   const { assistant, target } = row.entry;
-  const items = alternatives(row).map(({ name }) => ({ name, assistant, current: false }));
+  const items = (sharedDevice(row) ? [] : alternatives(row)).map(({ name }) => ({
+    name,
+    assistant,
+    current: false
+  }));
   if (target)
     items.unshift({ name: target.kind === "ssh" ? target.name : "本机写作机", assistant, current: true });
   return items;

@@ -121,7 +121,10 @@ function get(table: "passwd" | "group", key: string | number): string {
 }
 
 export function serviceUser(value: string | number): User {
-  const reason = "请核对运行写作服务的普通 Linux 用户名，不能使用管理员或专用连接账号。";
+  const reason =
+    process.env["TERM"] === "linux"
+      ? "Check the Linux service user. Use an existing non-root account, not nm-writer."
+      : "请核对运行写作服务的普通 Linux 用户名，不能使用管理员或专用连接账号。";
   insist(typeof value === "number" || nameSchema.safeParse(value).success, reason);
   const row = get("passwd", value);
   insist(row, reason);

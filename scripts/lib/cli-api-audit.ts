@@ -6,7 +6,7 @@
 
 import { subscribe } from "node:diagnostics_channel";
 import { writeSync } from "node:fs";
-import { DeepSeekProvider, LlmGateway, MockLlmProvider } from "@narrative-maestro/llm";
+import { DeepSeekProvider, LlmGateway, LocalLlmProvider, MockLlmProvider } from "@narrative-maestro/llm";
 
 export function auditExternalCliRun(): void {
   if (
@@ -25,10 +25,22 @@ export function auditExternalCliRun(): void {
     throw new Error("本次联验不允许模型计划或调用");
   }
   // 仅替换这个受管测试进程的调用边界。即使上层把异常转换成业务响应也会在退出时判退。
+  // 两个 HTTP 渠道继承同一个调用入口。在实际声明处拦截一次，若派生类另开入口则拒绝启动。
+  const chat: unknown = Object.getPrototypeOf(DeepSeekProvider.prototype);
+  const providerMethods = ["call", "callStream"] as const;
+  if (
+    !chat ||
+    typeof chat !== "object" ||
+    chat !== Object.getPrototypeOf(LocalLlmProvider.prototype) ||
+    providerMethods.some(
+      (m) => Object.hasOwn(DeepSeekProvider.prototype, m) || Object.hasOwn(LocalLlmProvider.prototype, m)
+    )
+  )
+    throw new Error("待核查的推理渠道入口已变化");
   for (const [target, methods] of [
     [LlmGateway.prototype, ["planCall", "callStream"]],
-    [MockLlmProvider.prototype, ["call", "callStream"]],
-    [DeepSeekProvider.prototype, ["call", "callStream"]]
+    [MockLlmProvider.prototype, providerMethods],
+    [chat, providerMethods]
   ] as const) {
     for (const method of methods) {
       if (typeof Object.getOwnPropertyDescriptor(target, method)?.value !== "function")

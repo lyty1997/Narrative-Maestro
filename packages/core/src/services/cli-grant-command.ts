@@ -21,7 +21,7 @@ export type CliActivityTarget = z.infer<typeof ActivityTarget>;
 // 四项均由服务端查到的原委托提供。本机委托可以退出，没有用于本人确认的登记设备。
 const Binding = z.strictObject({
   deviceId: Id.nullable(),
-  entryId: Id,
+  entryId: Id.nullable(),
   sessionId: CliOperationIdSchema,
   grantId: Id
 });

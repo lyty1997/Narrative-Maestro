@@ -221,6 +221,29 @@ async function prepare(
       return Array.from(rows);
     });
   }
+  // 仅在本轮归属已核实的隔离库预置升级前存量，沿用本书本人原登录和原截止。
+  // 不从浏览器读取登录凭据，也不向业务端提供任何旧许可签发入口。
+  async function historicalCatalog(grantId: string, code: string, second?: string) {
+    return sql.begin(async (tx) => {
+      await guard(tx);
+      const historyId = createUuidV7();
+      const changed = await tx`INSERT INTO cli_catalog_grants
+          (id,tenant_id,user_id,pair_code,session_digest,project_ids,created_at,expires_at)
+        SELECT ${historyId},g.tenant_id,g.user_id,${code},g.session_digest,
+          CASE WHEN ${second ?? null}::uuid IS NULL THEN ARRAY[g.project_id]
+               ELSE ARRAY[g.project_id,${second ?? null}::uuid] END,
+          g.created_at,g.expires_at
+        FROM cli_grants g
+        WHERE g.id=${grantId} AND g.project_id=${id} AND g.period_kind='legacy'
+          AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
+          AND (${second ?? null}::uuid IS NULL OR EXISTS(
+            SELECT FROM projects p WHERE p.tenant_id=g.tenant_id AND p.id=${second ?? null}::uuid
+                AND p.id<>g.project_id AND p.deleted_at IS NULL))
+        RETURNING id`;
+      assert.equal(changed.length, 1);
+      return historyId;
+    });
+  }
   // 与受控浏览器同步推进样书里指定授权的年龄。不开生产计时后门，不改系统时钟。
   async function ageGrant(grantId: string, minutes: number): Promise<void> {
     await sql.begin(async (tx) => {
@@ -238,6 +261,7 @@ async function prepare(
     path: a.path,
     post: a.post,
     ageGrant,
+    historicalCatalog,
     url,
     chapterId,
     draft,

@@ -17,6 +17,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await f.close();
 });
+const retired = { status: 400, body: { error_code: "request.validation_failed" } };
 const both = ["project", "catalog"] as const;
 it.each(both)("%s 原连接只查本人确认所需字段，不改变原 status 或授权", async (scope) => {
   const g = await setup(f, scope);
@@ -37,15 +38,16 @@ it.each(both)("%s 原连接只查本人确认所需字段，不改变原 status 
     expires_at: new Date(before.deadline).toISOString(),
     ...(scope === "project" && { title: "雾里来信" })
   });
-  const normal = await g.send(g.p.frame("status"));
-  expect(normal.status).toBe(200);
+  const normal = await g.live(g.p.frame("status"));
+  if (scope === "catalog") expect(normal).toMatchObject(invalid);
+  else expect(normal.status).toBe(200);
   expect(JSON.stringify(normal.body).includes(g.grant_id)).toBe(scope === "project");
   for (const bad of [
     { ...probe, grant_id: g.grant_id },
     { for_renewal: false },
     { ...probe, device_id: g.channel.deviceId }
   ])
-    expect((await g.send(g.p.frame("status", bad))).status).toBe(400);
+    expect((await g.live(g.p.frame("status", bad))).status).toBe(400);
   expect((await local(f, g.p.frame("status", probe))).status).toBe(400);
   expect(await g.state()).toEqual(before);
 });
@@ -87,7 +89,29 @@ it("普通回环拒绝本人确认动作，助手不能自行填入已确认", a
   const g = await setup(f, "project");
   const op = { operation_id: uuid(), grant_id: g.grant_id };
   const fake = { ...op, challenge_id: uuid(), signature: "AQ" };
-  expect((await g.send(g.p.frame("renew.confirm", { ...fake, verified: true }))).status).toBe(400);
+  expect((await g.live(g.p.frame("renew.confirm", { ...fake, verified: true }))).status).toBe(400);
   for (const frame of [g.p.frame("renew.challenge", op), g.p.frame("renew.confirm", fake)])
-    expect(await local(f, frame)).toMatchObject(denied);
+    expect(await local(f, frame)).toMatchObject(retired);
+});
+
+it.each(both)("%s 已签名的旧挑战也不能通过现行入口延时或被消费", async (scope) => {
+  const g = await setup(f, scope);
+  await g.shift();
+  const before = await g.state();
+  const c = await g.prepare();
+  for (const frame of [
+    g.p.frame("status", probe),
+    g.p.frame("renew.challenge", { grant_id: g.grant_id, operation_id: uuid() }),
+    g.p.frame("renew.confirm", c.payload)
+  ]) {
+    expect(await g.live(frame)).toMatchObject(retired);
+    expect(await local(f, frame)).toMatchObject(retired);
+  }
+  expect(await g.touch()).toMatchObject({ status: 200, body: { data: { updated: false } } });
+  expect(await g.state()).toEqual(before);
+  expect(
+    await f.admin`SELECT consumed_at FROM cli_renewal_challenges WHERE session_id=${g.p.identity.session_id}`
+  ).toEqual([{ consumed_at: null }]);
+  expect((await g.revoke()).status).toBe(200);
+  expect(await g.live(g.p.frame("renew.confirm", c.payload))).toMatchObject(retired);
 });

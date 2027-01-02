@@ -18,6 +18,8 @@ import { useAuthSession } from "./provider.tsx";
 import { createLoginRedirect, resolveAuthNextPath } from "./redirect.ts";
 import type { AuthSessionState } from "./state.ts";
 import styles from "./auth.module.css";
+import { isWorkbench, WorkbenchDisconnectedError } from "../../api/workbench.ts";
+import { AuthorLogin } from "./author-login.tsx";
 
 function currentBrowserPath(pathname: string): string {
   if (typeof window === "undefined" || window.location.pathname !== pathname) return pathname;
@@ -63,7 +65,7 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           <AppState
             model={{
               kind: "loading",
-              title: "正在退出登录",
+              title: state.reason === "session_expired" ? "正在核对登录状态" : "正在退出登录",
               description: "正在处理还没保存的修改。",
               skeletonRows: 2
             }}
@@ -109,22 +111,28 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           />
         </main>
       );
-    case "logout_pending":
+    case "logout_pending": {
+      const expired = state.reason === "session_expired";
+      const legacy = state.reason === "legacy";
       return (
         <main className={styles["page"]}>
           <AppState
             model={{
               kind: "error",
-              title: "还无法确认是否已退出",
+              title: expired
+                ? "还无法确认登录状态"
+                : legacy
+                  ? "旧版未记录退出原因。确认退出会收回作品授权"
+                  : "还无法确认是否已退出",
               error: state.error,
               actions: [
                 {
                   kind: "action",
                   id: "resume-logout",
-                  label: "继续退出",
-                  intent: "danger",
+                  label: expired ? "重新核对登录" : legacy ? "确认退出并收回授权" : "继续退出",
+                  intent: expired ? "primary" : "danger",
                   onSelect: () => {
-                    invoke(auth.resumeLogout);
+                    invoke(() => auth.resumeLogout(legacy ? "confirm_legacy" : undefined));
                   }
                 }
               ]
@@ -132,7 +140,15 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
           />
         </main>
       );
+    }
     case "fatal":
+      if (state.error instanceof WorkbenchDisconnectedError)
+        return (
+          <main className={styles["page"]} role="alert">
+            <h1>已停止发送修改</h1>
+            <p>{state.error.message}</p>
+          </main>
+        );
       return (
         <main className={styles["page"]}>
           <AppState
@@ -165,12 +181,17 @@ export function AuthStateScreen({ state }: Readonly<{ state: AuthSessionState }>
   }
 }
 
-export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>): React.ReactNode {
+export function LoginScreen({
+  nextPath,
+  origin = false
+}: Readonly<{ nextPath?: string | null; origin?: boolean }>): React.ReactNode {
   const auth = useAuthSession();
   const router = useAppRouter();
   const destination = resolveAuthNextPath(nextPath);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [mode, setMode] = useState<"login" | "register" | "activate">("login");
+  const [code, setCode] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -192,15 +213,44 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
       setLocalError("请输入邮箱和密码。");
       return;
     }
+    if (origin) {
+      if (Array.from(password).length < 15 || Array.from(password).length > 128) {
+        setLocalError("原站密码应为 15 到 128 个字符。");
+        return;
+      }
+      if (mode !== "login" && !/^[a-zA-Z0-9_-]{22}$/u.test(code)) {
+        setLocalError(mode === "activate" ? "请填写完整的原站激活码。" : "请填写完整的邀请码。");
+        return;
+      }
+      const input = {
+        email: email.trim(),
+        password,
+        origin: mode,
+        ...(mode === "login" ? {} : mode === "register" ? { invite_code: code } : { activation_code: code })
+      };
+      setPassword("");
+      setCode("");
+      invoke(() => auth.login(input));
+      return;
+    }
     invoke(() => auth.login({ email, password }));
   };
 
+  const title = { login: "登录写作机", activate: "激活已有账号", register: "受邀新建账号" } as const;
   return (
     <main className={styles["page"]}>
       <section className={styles["loginCard"]} aria-labelledby="login-title">
         <p className={styles["brand"]}>Narrative Maestro</p>
-        <h1 id="login-title">登录创作工作台</h1>
-        <p className={styles["lead"]}>使用试用账号的邮箱和密码登录。</p>
+        <h1 id="login-title">{origin ? title[mode] : "登录创作工作台"}</h1>
+        <p className={styles["lead"]}>
+          {!origin
+            ? "使用试用账号的邮箱和密码登录。"
+            : mode === "login"
+              ? "使用邮箱和本机原站密码登录。"
+              : mode === "activate"
+                ? "填写部署者为当前账号签发的原站激活码。"
+                : "使用收到邀请的邮箱创建写作空间。"}
+        </p>
         <form className={styles["form"]} onSubmit={submit} noValidate>
           <label className={styles["field"]}>
             邮箱
@@ -214,12 +264,25 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
               }}
             />
           </label>
+          {origin && mode !== "login" && (
+            <label className={styles["field"]}>
+              {mode === "activate" ? "原站激活码" : "邀请码"}
+              <input
+                type="password"
+                autoComplete="off"
+                value={code}
+                onChange={(event) => {
+                  setCode(event.currentTarget.value.trim());
+                }}
+              />
+            </label>
+          )}
           <label className={styles["field"]}>
-            密码
+            {origin ? (mode === "login" ? "原站密码" : "设置原站密码（15–128 个字符）") : "密码"}
             <input
               name="password"
               type="password"
-              autoComplete="current-password"
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
               value={password}
               onChange={(event) => {
                 setPassword(event.currentTarget.value);
@@ -233,28 +296,50 @@ export function LoginScreen({ nextPath }: Readonly<{ nextPath?: string | null }>
             </div>
           )}
           <button className={styles["submit"]} type="submit">
-            登录
+            {origin && mode !== "login" ? title[mode] : "登录"}
           </button>
         </form>
+        {origin && (
+          <div className={styles["options"]}>
+            {(["login", "register", "activate"] as const)
+              .filter((x) => x !== mode)
+              .map((x) => (
+                <button
+                  type="button"
+                  key={x}
+                  onClick={() => {
+                    setLocalError(null);
+                    setPassword("");
+                    setCode("");
+                    setMode(x);
+                  }}
+                >
+                  {title[x]}
+                </button>
+              ))}
+          </div>
+        )}
       </section>
     </main>
   );
 }
 
 export function AuthGate({ children }: Readonly<{ children: React.ReactNode }>): React.ReactNode {
+  const workbench = isWorkbench();
   const auth = useAuthSession();
   const pathname = useAppPathname();
   const router = useAppRouter();
 
   useEffect(() => {
-    if (auth.state.kind !== "anonymous") return;
+    if (auth.state.kind !== "anonymous" || workbench) return;
     const target =
       auth.state.reason === "logout" ? "/login" : createLoginRedirect(currentBrowserPath(pathname));
     router.replace(target);
-  }, [auth.state, pathname, router]);
+  }, [auth.state, pathname, router, workbench]);
 
   if (auth.state.kind === "authenticated") return children;
   if (auth.state.kind === "anonymous") {
+    if (workbench) return <AuthorLogin />;
     return (
       <main className={styles["page"]}>
         <AppState

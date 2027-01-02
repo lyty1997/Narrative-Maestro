@@ -3,153 +3,49 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：书目许可只展示书名与更新信息，明确选择当时可见的书，随时独立撤回。
+ * 文件摘要：本人核对及撤回历史书目许可，不再签发书目访问权。
  */
 
 import * as React from "react";
-import {
-  CliCatalogRequestSchema,
-  type CliCatalogRequest,
-  type CliBoundCatalogGrant
-} from "@narrative-maestro/shared";
+import { type CliBoundCatalogGrant } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { catalogBooks, catalogPage, saveCatalog, type BookChoice } from "./catalog-api.ts";
-import { CliLauncher, useGrantClocks } from "./launcher.tsx";
-import { announceGrantChange, cliMutation, type CliLifetime } from "./lifetime.ts";
-import type { CliMutation } from "./api.ts";
-import { usePairReview, pairName } from "./pair-preview.tsx";
+import { CliLauncher } from "./launcher.tsx";
+import { readClocks } from "./activity-api.ts";
+import { grantOutcomeUnknown, useGrantRecheck, useGrantWrites, type GrantOwner } from "./grant-activity.ts";
+import { announceGrantChange } from "./lifetime.ts";
+import { pairName } from "./pair-preview.tsx";
 import styles from "./assistant.module.css";
 
-const states = { active: "允许查找", revoked: "已收回", expired: "已自动收回", session_ended: "登录已结束" };
+const states = { active: "旧版记录", revoked: "已收回", expired: "已到期", session_ended: "登录已结束" };
 const when = (at: string) =>
   new Date(at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "medium", hour12: false });
-type Change = CliCatalogRequest | string;
-function Picker({
-  owner,
-  books,
-  busy,
-  save,
-  cancel
-}: {
-  owner: CliLifetime;
-  books: BookChoice[];
-  busy: boolean;
-  save: (input: Change) => void;
-  cancel: () => void;
-}): React.ReactElement {
-  const pair = usePairReview<CliCatalogRequest>(owner);
-  const { code, preview } = pair;
-  const [selected, setSelected] = React.useState<string[]>([]);
-  const snapshot = CliCatalogRequestSchema.safeParse({ pair_code: code, project_ids: selected });
-  const over = snapshot.success && new TextEncoder().encode(JSON.stringify(snapshot.data)).length > 32 * 1024;
-  if (pair.waiting) return pair.waiting;
-  if (preview)
-    return (
-      <div className={styles["stack"]}>
-        <h3 ref={pair.title} tabIndex={-1}>
-          允许助手找到这 {preview.project_ids.length} 本书？
-        </h3>
-        {pair.notice}
-        <ul className={styles["choices"]}>
-          {books
-            .filter((book) => preview.project_ids.includes(book.id))
-            .map((book) => (
-              <li key={book.id}>{book.title}</li>
-            ))}
-        </ul>
-        <p>助手能看到这些书的书名、作品编号和更新时间，看不到书稿、对话或之后新建的书。</p>
-        <p className={styles["muted"]}>
-          在书目页操作可以继续分享书名。写作和助手查书不会延长这份授权。连续 1 小时没有操作，系统会停止分享。
-        </p>
-        <div className={styles["buttons"]}>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              pair.reset();
-            }}
-          >
-            返回修改
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            className={styles["primary"]}
-            onClick={() => {
-              save(preview);
-            }}
-          >
-            确认允许查找
-          </button>
-        </div>
-      </div>
-    );
-  if (!books.length) return <p>先创建一本书，就能选择让外部助手查找哪些书名。</p>;
-  return (
-    <div className={styles["stack"]}>
-      <p>助手只能查到你勾选的书名、作品编号和更新时间，看不到书稿和对话。</p>
-      {pair.field}
-      <fieldset>
-        <legend>允许查找哪些书</legend>
-        <label>
-          <input
-            type="checkbox"
-            checked={selected.length === books.length}
-            onChange={(e) => {
-              setSelected(e.target.checked ? books.map((b) => b.id) : []);
-            }}
-          />
-          勾选当前全部（{books.length} 本）
-        </label>
-        <div className={styles["choices"]}>
-          {books.map((book) => (
-            <label key={book.id}>
-              <input
-                type="checkbox"
-                checked={selected.includes(book.id)}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  setSelected((old) => (checked ? [...old, book.id] : old.filter((id) => id !== book.id)));
-                }}
-              />
-              {book.title}
-            </label>
-          ))}
-        </div>
-        <p>已选 {selected.length} 本。新建的书不会自动加入。</p>
-      </fieldset>
-      {over ? <p role="alert">这份清单太长，请减少选择后再确认。</p> : null}
-      <div className={styles["buttons"]}>
-        <button type="button" disabled={busy} onClick={cancel}>
-          取消
-        </button>
-        <button
-          type="button"
-          disabled={busy || !snapshot.success || over}
-          className={styles["primary"]}
-          onClick={() => {
-            if (snapshot.success) void pair.check(snapshot.data);
-          }}
-        >
-          核对书目
-        </button>
-      </div>
-    </div>
-  );
-}
-function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
-  const clocks = useGrantClocks();
+function CatalogDialog({ owner }: { owner: GrantOwner }): React.ReactElement {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [books, setBooks] = React.useState<BookChoice[] | null>(null);
   const [unavailable, setUnavailable] = React.useState(false);
   const [grants, setGrants] = React.useState<CliBoundCatalogGrant[]>([]);
   const [next, setNext] = React.useState<string | null>(null);
-  const [editing, setEditing] = React.useState(false);
   const [busy, setBusy] = React.useState(true);
   const [error, setError] = React.useState("");
   const saving = React.useRef(false);
-  const pending = React.useRef<{ input: Change; operation: CliMutation } | null>(null);
+  const { pending, run, settle } = useGrantWrites(owner);
+  const { uncertain, retry } = useGrantRecheck("catalog", owner, grants, busy, async (signal) => {
+    owner.check();
+    const clocks = await readClocks("catalog", signal);
+    signal.throwIfAborted();
+    owner.check();
+    // 旧书目可能有多页存量许可。只更新当前显示的原记录，不让缺项冒充有效。
+    if (grants.some((g) => g.state === "active" && !clocks.has(g.grant_id)))
+      throw new Error("书目许可已变化");
+    settle((intent) => {
+      if (intent.action !== "cli.catalog.revoke") return false;
+      const original = clocks.get(intent.grantId);
+      return original !== undefined && original.state !== "active";
+    });
+    setGrants(grants.map((g) => (g.state === "active" ? { ...g, ...clocks.get(g.grant_id) } : g)));
+  });
   const refresh = React.useCallback(
     async (cursor: string | null, signal: AbortSignal) => {
       try {
@@ -166,11 +62,10 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
             : page.items
         );
         setNext(page.next);
-        if (!cursor) setEditing(!page.items.length);
         setError("");
       } catch (reason) {
         if (!signal.aborted)
-          setError(presentApiError(reason).message + " 请重新打开「允许查找书名」查看书目。");
+          setError(presentApiError(reason).message + " 请重新打开「历史书目许可」查看书目。");
       } finally {
         if (!signal.aborted) setBusy(false);
       }
@@ -196,36 +91,23 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
       element?.close();
     };
   }, [owner, refresh]);
-  const change = async (input: Change) => {
-    if (saving.current || busy) return;
+  const change = async (input: string) => {
+    if (saving.current || busy || uncertain) return;
     saving.current = true;
     setBusy(true);
     setError("");
     try {
-      const operation = cliMutation(
-        owner,
-        typeof input === "string" ? "cli.catalog.revoke" : "cli.catalog.authorize",
-        pending.current?.input === input ? pending.current.operation : undefined
+      const result = await run({ action: "cli.catalog.revoke", grantId: input }, (operation) =>
+        saveCatalog(input, operation, false)
       );
-      pending.current = { input, operation };
-      const result = await saveCatalog(input, operation);
       owner.check();
-      pending.current = null;
-      if (typeof input === "string")
-        setGrants((old) => old.map((g) => (g.grant_id === input ? { ...g, ...result } : g)));
-      else {
-        setEditing(false);
-        await refresh(null, owner.signal);
-      }
-      if (!owner.signal.aborted) announceGrantChange("catalog", typeof input === "string" ? input : null);
+      setGrants((old) => old.map((g) => (g.grant_id === input ? { ...g, ...result } : g)));
+      if (!owner.signal.aborted) announceGrantChange("catalog", input);
     } catch (reason) {
       if (!owner.signal.aborted) {
         const detail = presentApiError(reason);
-        setError(
-          detail.kind === "api_error"
-            ? detail.message
-            : "还无法确认修改结果，请重新打开「允许查找书名」查看。"
-        );
+        if (!grantOutcomeUnknown(detail)) setError(detail.message);
+        announceGrantChange("catalog", null);
       }
     } finally {
       saving.current = false;
@@ -238,7 +120,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
   const titles = new Map(books?.map((b) => [b.id, b.title]));
   return (
     <dialog
-      aria-label="允许查找书名"
+      aria-label="历史书目许可"
       className={styles["dialog"]}
       ref={dialog}
       onCancel={(e) => {
@@ -249,58 +131,31 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
       <header className={styles["header"]}>
         <div>
           <span>外部助手 · 书目许可</span>
-          <h2>允许查找书名</h2>
+          <h2>历史书目许可</h2>
         </div>
-        <button type="button" onClick={close} disabled={busy && editing}>
+        <button type="button" onClick={close} disabled={busy}>
           关闭
         </button>
       </header>
       <div className={styles["body"]}>
         <div className={styles["stack"]}>
           {unavailable ? <p role="alert">书名加载失败。你仍可收回之前的授权。</p> : null}
-          {editing ? (
-            books ? (
-              <Picker
-                owner={owner}
-                books={books}
-                busy={busy}
-                save={(input) => {
-                  void change(input);
-                }}
-                cancel={() => {
-                  if (!grants.length) close();
-                  else {
-                    setEditing(false);
-                    setError("");
-                  }
-                }}
-              />
-            ) : !unavailable ? (
-              <p role="status">正在查找你的书…</p>
-            ) : null
-          ) : grants.length ? (
+          <p>书目许可已停用。助手只能看到当前设备已获授权的作品。请进入具体作品管理分享。</p>
+          {grants.length ? (
             <>
-              <div className={styles["buttons"]}>
-                <button
-                  type="button"
-                  disabled={busy || !books}
-                  onClick={() => {
-                    setEditing(true);
-                    setError("");
-                  }}
-                >
-                  新增书目许可
-                </button>
-              </div>
-              <p className={styles["muted"]}>
-                这份许可只用于找书。需要读稿时，请打开选定的书，在「外部助手」中用新码确认。
-              </p>
-              <p>在书目页操作可以继续分享书名。写作和助手查书不会延长这份授权。</p>
-              {clocks.uncertain ? <p role="status">暂时无法确认分享期限，请重新打开核对。</p> : null}
-              {grants.map(clocks.current).map((g) => (
+              {uncertain && retry ? (
+                <p role="status">
+                  暂时无法确认分享期限。{" "}
+                  <button type="button" disabled={busy} onClick={retry}>
+                    重新核对
+                  </button>
+                </p>
+              ) : null}
+              {grants.map((g) => (
                 <article key={g.grant_id} className={styles["grant"]}>
                   <h3>
-                    {states[g.state]} · {when(g.created_at)}
+                    {uncertain && g.state === "active" ? "许可待核实" : states[g.state]} ·{" "}
+                    {when(g.created_at)}
                   </h3>
                   <p>{pairName(g.binding)}</p>
                   <ul className={styles["choices"]}>
@@ -308,11 +163,18 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
                       <li key={id}>{titles.get(id) ?? (books ? "已无法访问的作品" : "暂时无法显示书名")}</li>
                     ))}
                   </ul>
-                  {g.state === "active" ? <p>若无新操作，将于 {when(g.expires_at)} 自动收回</p> : null}
+                  <p>原截止时间 {when(g.expires_at)}</p>
+                  {pending.some(
+                    (item) => item.action === "cli.catalog.revoke" && item.grantId === g.grant_id
+                  ) ? (
+                    <p className={styles["warning"]} role="alert">
+                      还无法确认这份许可是否已收回，请重新打开「历史书目许可」查看。
+                    </p>
+                  ) : null}
                   {g.state === "active" ? (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || uncertain}
                       onClick={() => {
                         void change(g.grant_id);
                       }}
@@ -349,7 +211,7 @@ function CatalogDialog({ owner }: { owner: CliLifetime }): React.ReactElement {
 }
 export function CatalogAssistant(): React.ReactElement {
   return (
-    <CliLauncher label="允许查找书名" scope="catalog">
+    <CliLauncher label="历史书目许可" scope="catalog">
       {(owner) => <CatalogDialog owner={owner} />}
     </CliLauncher>
   );

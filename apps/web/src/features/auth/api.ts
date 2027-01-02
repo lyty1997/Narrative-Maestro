@@ -6,6 +6,8 @@
 
 import { AuthMeResponseSchema, UuidSchema, type AuthMeResponse } from "@narrative-maestro/shared";
 import { z } from "zod";
+import { OriginActivateSchema, OriginLoginSchema, OriginRegisterSchema } from "@narrative-maestro/shared";
+import { isWorkbench } from "../../api/workbench.ts";
 
 import {
   defineEndpoint,
@@ -23,7 +25,21 @@ export const DevCredentialsSchema = z
   })
   .strict();
 
-export type DevCredentials = Readonly<z.infer<typeof DevCredentialsSchema>>;
+export const BrowserCredentialsSchema = DevCredentialsSchema.extend({
+  setup_code: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]{22}$/u)
+    .optional()
+});
+export const LocalLoginSchema = z.union([
+  DevCredentialsSchema,
+  OriginLoginSchema.extend({ origin: z.literal("login") }),
+  OriginRegisterSchema.extend({ origin: z.literal("register") }),
+  OriginActivateSchema.extend({ origin: z.literal("activate") })
+]);
+export type DevCredentials = Readonly<
+  z.infer<typeof BrowserCredentialsSchema> | z.infer<typeof LocalLoginSchema>
+>;
 
 const EmptyRequestSchema = z.object({}).strict();
 const DevLoginResponseSchema = z.object({ user_id: UuidSchema }).strict();
@@ -46,6 +62,27 @@ export const devLoginEndpoint = defineEndpoint({
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
 });
 
+const originEndpoint = defineEndpoint({
+  method: "POST",
+  path: (input) =>
+    "invite_code" in input
+      ? "/api/auth/register"
+      : "activation_code" in input
+        ? "/api/auth/origin-activate"
+        : "/api/auth/origin-login",
+  requestSchema: z.union([OriginLoginSchema, OriginRegisterSchema, OriginActivateSchema]),
+  body: (input) => input,
+  responseSchema: DevLoginResponseSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
+const workbenchLoginEndpoint = defineEndpoint({
+  method: "POST",
+  path: () => "/api/auth/login",
+  requestSchema: BrowserCredentialsSchema,
+  body: (request) => request,
+  responseSchema: DevLoginResponseSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
 export const logoutEndpoint = defineEndpoint({
   method: "POST",
   path: () => "/api/auth/logout",
@@ -65,7 +102,18 @@ export async function submitDevLogin(
   context: RequestContext,
   capability: AuthTransitionCapability
 ): Promise<void> {
-  await requestAuthLifecycleJson(devLoginEndpoint, { input: credentials, context }, capability);
+  if ("origin" in credentials) {
+    const { origin: mode, ...input } = credentials;
+    if (
+      isWorkbench() ||
+      (mode === "register") !== "invite_code" in input ||
+      (mode === "activate") !== "activation_code" in input
+    )
+      throw Error("原站登录入口不可用");
+    await requestAuthLifecycleJson(originEndpoint, { input, context }, capability);
+  } else if (isWorkbench())
+    await requestAuthLifecycleJson(workbenchLoginEndpoint, { input: credentials, context }, capability);
+  else await requestAuthLifecycleJson(devLoginEndpoint, { input: credentials, context }, capability);
 }
 
 export async function submitLogout(

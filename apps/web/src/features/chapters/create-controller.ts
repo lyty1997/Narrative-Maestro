@@ -4,6 +4,7 @@
  * 文件摘要：持有章节创建请求身份、规则断言与未知结果的显式恢复。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import { createUuidV7, UuidSchema, type ChapterResource, type RuleResource } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
@@ -273,7 +274,7 @@ export function createChapterCreateController(
     const refresh = async (kind: "chapters" | "rules"): Promise<unknown> => {
       const deadline = new AbortController();
       const timer = setTimeout(() => {
-        deadline.abort(new Error("列表刷新超时"));
+        deadline.abort(requestTimeout(new Error("列表刷新超时")));
       }, REFRESH_TIMEOUT_MS);
       const signal = AbortSignal.any([abort.signal, deadline.signal]);
       try {

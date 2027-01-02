@@ -1,0 +1,125 @@
+--- a/apps/api/src/cli/transport.ts
++++ b/apps/api/src/cli/transport.ts
+@@ -4,6 +4,8 @@
+  * 文件摘要：在受限 Unix 套接字上验证内核对端和登录公钥，逐帧限时，停服先清连接再等待在途事务。
+  */
+
++import { createHash, randomBytes } from "node:crypto";
++import { setTimeout as delay } from "node:timers/promises";
+ import { once } from "node:events";
+ import { chmodSync, lstatSync, readFileSync } from "node:fs";
+ import { createServer, type Socket } from "node:net";
+@@ -28,6 +30,8 @@
+ import { acceptWeb } from "./web-stream.ts";
+ import { workbenchRoutes, type WorkbenchApi } from "./web-resources.ts";
+
++import { page, app, worker } from "./p01-assets.ts";
++
+ interface Source {
+   readonly path: string;
+   readonly api?: WorkbenchApi;
+@@ -88,4 +92,70 @@
+ }
+
++// 仅供 trial 隔离联调。零值关闭；启用时替换为固定 UTC 毫秒，进程重启不续期。
++const fixtureStart: number = 0;
++const fixtureDuration = 30 * 60_000;
++const fixturePattern =
++  /^P01 ([a-f0-9]{32}) ([1-9][0-9]{3,4}) (page|script|worker|login|sample|events) (-|[a-f0-9]{32})$/u;
++
++function fixtureHandler() {
++  const sessions = new Map<string, string>();
++  const deadline = fixtureStart + fixtureDuration;
++  const monotonicDeadline = performance.now() + Math.max(0, Math.min(fixtureDuration, deadline - Date.now()));
++  const open = () =>
++    fixtureStart > 0 &&
++    Date.now() >= fixtureStart &&
++    Date.now() < deadline &&
++    performance.now() < monotonicDeadline;
++  if (open()) setTimeout(() => sessions.clear(), Math.max(0, deadline - Date.now())).unref();
++  return async (frame: Buffer, socket: Socket, service: CliService, lookup: () => SshDevice | undefined) => {
++    const send = (line: string) => reply(socket, Buffer.from(line, "ascii"));
++    const deny = () => send("DENIED");
++    const match = frame.length <= 90 && fixturePattern.exec(frame.toString("latin1"));
++    if (!match || Number(match[2]) < 1024 || Number(match[2]) > 65535 || !open()) return deny();
++    const [, origin, port, route, token] = match;
++    const verify = async () => {
++      if (!open() || socket.destroyed) return;
++      try {
++        const d = lookup();
++        if (!d || !d.enrollment) return;
++        const owner = await service.pairing.webOwner(d.deviceId, d.fingerprint);
++        if (!owner) return;
++        const snapshot = JSON.stringify(d);
++        if ((await service.pairing.pendingDevices([d]))?.length !== 0) return;
++        if ((await service.pairing.connectedDevice(d.fingerprint, null)) !== d.deviceId) return;
++        if (!open() || socket.destroyed || JSON.stringify(lookup()) !== snapshot) return;
++        return createHash("sha256")
++          .update(snapshot)
++          .update(":" + owner.userId + ":" + owner.tenantId)
++          .update(":" + origin + ":" + port)
++          .digest("hex");
++      } catch {
++        return;
++      }
++    };
++    const scope = await verify();
++    if (!scope || !open()) return deny();
++    if (route === "page" || route === "script" || route === "worker") {
++      const bytes = Buffer.from(route === "page" ? page : route === "script" ? app : worker, "utf8");
++      return send("ASSET " + bytes.toString("base64"));
++    }
++    if (route === "login") {
++      if (sessions.size >= 64) return deny();
++      const id = randomBytes(16).toString("hex");
++      if (sessions.has(id)) return deny();
++      sessions.set(id, scope);
++      return send("SESSION " + id);
++    }
++    if (!token || sessions.get(token) !== scope) return deny();
++    if (route === "sample") return send('JSON {"ok":true}');
++    if (route !== "events") return deny();
++    await send("EVENT first");
++    await delay(650);
++    if (socket.destroyed) return;
++    if ((await verify()) !== scope || !open() || sessions.get(token) !== scope) return deny();
++    await send("EVENT second");
++  };
++}
++
+ async function accept(
+   socket: Socket,
+@@ -93,3 +163,4 @@
+   source: Source,
+-  devices: DeviceConnections
++  devices: DeviceConnections,
++  synthetic: ReturnType<typeof fixtureHandler>
+ ): Promise<void> {
+@@ -162,6 +233,10 @@
+           send = writingConnection(service, connection.signal, lookup);
+         } else {
+           if (lf !== incoming.length - 1) return;
++          if (first && lookup && frame.subarray(0, 4).equals(Buffer.from("P01 "))) {
++            await synthetic(frame, socket, service, lookup);
++            return;
++          }
+           if (first && frame.subarray(0, WEB_OPEN.length).equals(Buffer.from(WEB_OPEN))) {
+             web = frame.subarray(WEB_OPEN.length);
+             break frames;
+@@ -202,6 +277,7 @@
+ // 生产路径只由 openCliTransport 决定。测试用隔离目录和真实 uid，仍走内核身份验证。
+ export async function listenCliTransport(service: CliService, source: Source): Promise<CliTransport> {
+   const devices = new DeviceConnections();
++  const synthetic = fixtureHandler();
+   const tasks = new Map<Socket, Promise<void>>();
+   let stopping: Promise<void> | undefined;
+   const server = createServer({ pauseOnConnect: true }, (socket) => {
+@@ -211,7 +287,7 @@
+     }
+     tasks.set(
+       socket,
+-      accept(socket, service, source, devices)
++      accept(socket, service, source, devices, synthetic)
+         .catch(() => {
+           rootLogger.warn({ event: "cli.transport_closed" }, "专用连接未正常结束");
+         })

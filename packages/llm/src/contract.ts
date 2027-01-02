@@ -51,11 +51,11 @@ export interface ProviderAttemptPlan {
 export interface TokenUsage {
   // input 类 token 中**未命中缓存**的部分（DeepSeek 的 prompt_cache_miss_tokens；无 prompt 缓存的 provider 即全部 prompt token）。
   // 关键不变量：inputTokens 与 cacheHitTokens / cacheCreationTokens 三者**互不相交**——计费按
-  // inputTokens×1.0 + cacheHitTokens×0.1 + cacheCreationTokens×1.0 三笔独立线项相加（见 cost.ts），
+  // 输入、命中、写缓存三类单价分别计算（见 cost.ts），
   // 故 A.12 provider adapter 绝不能把总 prompt_tokens（含命中部分）填进 inputTokens，否则命中部分会被重复计费。
   inputTokens: number;
   outputTokens: number;
-  cacheHitTokens: number; // DeepSeek prompt_cache_hit_tokens（× 0.1）；与 inputTokens 不相交；Kimi/GLM 记 0
+  cacheHitTokens: number; // DeepSeek prompt_cache_hit_tokens（独立单价）；与 inputTokens 不相交；Kimi/GLM 记 0
   cacheCreationTokens: number; // 预留（× 1.0），与 inputTokens 不相交；M1 provider 多为 0
 }
 
@@ -91,7 +91,7 @@ export interface LlmProviderResult {
 }
 
 export type LlmProviderFinishReason =
-  "stop" | "length" | "content_filter" | "tool_calls" | "insufficient_system_resource" | "error";
+  "stop" | "length" | "content_filter" | "tool_calls" | "insufficient_system_resource" | "aborted" | "error";
 
 export type LlmProviderStreamDelta =
   | { readonly type: "content"; readonly text: string }
@@ -138,6 +138,7 @@ export type ResolveChapterProjectId = (
 ) => Promise<ProjectId | null>;
 
 export interface MeteredLlmCallInput {
+  readonly requestId?: string;
   taskId: string;
   taskKind: TaskKind;
   modelRequested: ModelId; // 业务最初请求模型（用于审计；可能与本次 attempt.model 不同）

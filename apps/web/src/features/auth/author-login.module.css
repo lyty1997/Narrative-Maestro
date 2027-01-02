@@ -1,0 +1,114 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：以纸色、墨绿和细分隔线呈现工作台登录与设密表单。
+ */
+
+.desk {
+  display: grid;
+  min-height: 100dvh;
+  padding: clamp(18px, 5vw, 72px) 18px;
+  place-items: center;
+  background: #f4f3ed;
+  color: #243c32;
+  font-family: "Microsoft YaHei UI", sans-serif;
+}
+.card {
+  width: min(100%, 458px);
+  padding: clamp(22px, 5vw, 42px);
+  background: #fffefa;
+  border-top: 4px solid #275a47;
+  box-shadow: 0 16px 50px #33483112;
+}
+.mast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 18px;
+  border-bottom: 1px solid #dbded5;
+}
+.mast strong {
+  font:
+    600 19px Georgia,
+    serif;
+  letter-spacing: -0.03em;
+}
+.mast span {
+  color: #426953;
+  font-size: 12px;
+}
+.mast span::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background: #4a865b;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+.card h1 {
+  font:
+    600 clamp(24px, 5vw, 30px) "Songti SC",
+    SimSun,
+    serif;
+  margin: 28px 0 10px;
+}
+.card p {
+  color: #56665f;
+  font-size: 14px;
+  line-height: 1.75;
+  margin: 0 0 24px;
+}
+.card form,
+.card label {
+  display: grid;
+  gap: 16px;
+}
+.card label {
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.card input {
+  font: inherit;
+  font-weight: 400;
+  background: #fff;
+  color: #202f28;
+  border: 1px solid #c2ccc4;
+  border-radius: 6px;
+  padding: 12px;
+  width: 100%;
+  min-width: 0;
+}
+.card button {
+  cursor: pointer;
+  color: #265c47;
+  background: none;
+  border: 0;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 12px 0 0;
+  margin-top: 10px;
+}
+.card form button {
+  background: #265c47;
+  color: white;
+  border-radius: 6px;
+  padding: 13px;
+  margin: 4px 0 0;
+  font-size: 16px;
+}
+.card form button:hover {
+  background: #174731;
+}
+.card button:focus-visible,
+.card input:focus {
+  outline: 2px solid #56856c;
+  outline-offset: 3px;
+}
+.card [role="alert"] {
+  color: #93442e;
+  font-size: 14px;
+}

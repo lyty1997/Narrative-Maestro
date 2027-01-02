@@ -229,7 +229,9 @@ describe("#406 外部助手交回与回执", () => {
         expect(expected.operation_id).toBe(operation_id);
         for (let i = 0; i < 2; i++) expect(await send({ op: "receipt", operation_id })).toEqual(expected);
         const read = "GET /api/cli/v1/receipts/" + operation_id + " 200";
-        expect(calls).toEqual(["POST /api/cli/v1/contributions 201", read, read]);
+        // 断线后只有原号查回。每次交付前还须用原委托向写作机确认一次权限。
+        const confirm = "GET /api/cli/v1/status 200";
+        expect(calls).toEqual(["POST /api/cli/v1/contributions 201", read, confirm, read, confirm]);
         const rows = await f.admin`SELECT id,body FROM cli_contributions WHERE grant_id=${p.grant_id}`;
         expect([...rows]).toEqual([{ id: expected.contribution_id, body: text }]);
       } finally {

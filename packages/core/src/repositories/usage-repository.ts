@@ -56,7 +56,44 @@ export interface UsageDelta {
   currency: CurrencyCode;
 }
 
+/** 外呼前创建。数值以十进制字符串保存，原始用量仅从不可变流水回读。 */
+export interface GatewayReservation {
+  callId: string;
+  tenantId: string;
+  userId: string;
+  projectId: string | null;
+  chapterId: string | null;
+  requestId: string;
+  attemptNo: number;
+  taskId: string;
+  taskKind: string;
+  traceId: string;
+  provider: string;
+  modelRequested: string;
+  modelPlanned: string;
+  requestedAt: Date;
+  periodMonth: string;
+  tariffVersion: string;
+  band: string;
+  currency: string;
+  inputRate: string;
+  hitRate: string;
+  outputRate: string;
+  multiplier: string;
+}
+export interface GatewayReceipt extends GatewayReservation {
+  rejection: string | null;
+  usageId: string | null;
+  usage: LlmUsageEventRecord | null;
+}
+export interface GatewayAttemptStore {
+  reserve(input: GatewayReservation): Promise<void>;
+  finish(callId: string, outcome: { usageId: string } | { rejection: "429_not_accepted" }): Promise<void>;
+  read(callId: string): Promise<GatewayReceipt | null>;
+  listByRequest(requestId: string): Promise<readonly GatewayReceipt[]>;
+}
 export interface UsageRepository {
+  readonly gatewayAttempts?: GatewayAttemptStore;
   appendUsageEvent(input: LlmUsageEventInput): Promise<LlmUsageEventRecord>;
   upsertMonthlyBucket(delta: UsageDelta): Promise<QuotaMonthlyBucketRecord>;
   /** Writer 崩溃恢复按稳定 task identity 读取已提交的 append-only terminal usage 证据。 */

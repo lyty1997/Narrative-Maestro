@@ -104,7 +104,7 @@ Director -> 用户 : 呈现处理路径
 - 支持流式输出，让用户实时看到生成过程
 - 响应用户的暂停请求
 - 在暂停后根据 Director 的新指令继续生成、局部修改或重写
-- 在章节 DRAFT 完成后交由 Director；后续流程视用户配置经 `post_draft` 扩展点（如 Stylist）后再进入 GraphBuilder 抽取与 Reviewer 审核（详见 `stylist-spec.md §3.2`）
+- 在章节 DRAFT 完成后交由 Director；后续流程视用户配置经 `post_draft` 扩展点（如 Stylist）后再进入 GraphBuilder 抽取，待完成后再由 Reviewer 独占审核（详见 `stylist-spec.md §3.2`）
 
 **与可插拔扩展 Agent 的关系**：Writer 自身**不感知** Stylist 等扩展 Agent 的存在——产出 DRAFT 是 Writer 的终点。Director 在 `post_draft` 扩展点查询 Extension Registry 决定是否触发扩展处理；如启用 Stylist，章节正文在 GraphBuilder 抽取前会被 polish 一次。Writer 不与扩展 Agent 直接交互，编排由 Director 承担。
 

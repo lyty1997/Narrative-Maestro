@@ -17,7 +17,7 @@ import { strictQuery } from "./cli-grants.ts";
 // 安全边界 §5.2 的普通请求档。时钟、补充、扣减和闲置回收都在同一脚本内。
 const capacity = 120;
 const rate = 2;
-const consume = `
+export const consume = `
 local time=redis.call('TIME')
 local now=tonumber(time[1])+tonumber(time[2])/1000000
 local capacity,rate=tonumber(ARGV[1]),tonumber(ARGV[2])
@@ -47,7 +47,7 @@ async function limit(c: Context<AppEnv>, client: Pick<ValkeyClient, "eval">) {
   if (retry > 0) throw new RateLimitError(capacity, remaining, retry);
 }
 
-function checkOrigin(c: Context<AppEnv>) {
+export function checkOrigin(c: Context<AppEnv>) {
   const origin = c.req.header("Origin");
   const site = c.req.header("Sec-Fetch-Site");
   if (!origin || (site !== undefined && site !== "same-origin")) throw new AppError("auth.csrf_invalid");
@@ -74,7 +74,15 @@ export function createPreviewRoutes(service: CliService) {
     checkOrigin(c);
     if (c.req.header("Idempotency-Key") !== undefined) throw new AppError("request.invalid_idempotency_key");
     const body = await parseJsonBody(c, CliPreviewRequestSchema, { strictUtf8: true });
-    return ok(c, CliPreviewSchema.parse(await service.pairing.preview(body.pair_code)));
+    const version = c.req.header("X-Maestro-Version");
+    if (version !== undefined && version !== "2" && version !== "3")
+      throw new AppError("request.validation_failed");
+    return ok(
+      c,
+      CliPreviewSchema.parse(
+        await service.pairing.preview(body.pair_code, version === "3" ? c.get("tenantContext") : undefined)
+      )
+    );
   });
   return routes;
 }

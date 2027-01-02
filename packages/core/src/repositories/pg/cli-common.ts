@@ -4,6 +4,7 @@
  * 文件摘要：共用授权期限、配对唯一性和精确到微秒的翻页条件。
  */
 
+import { useShared } from "./cli-channel.ts";
 import { CliBindingSchema } from "@narrative-maestro/shared";
 import { sql, type SQLWrapper } from "drizzle-orm";
 import type { cliGrants, cliCatalogGrants } from "../../db/schema.ts";
@@ -21,8 +22,12 @@ export function grantBinding(row: typeof cliGrants | typeof cliCatalogGrants) {
   );
 }
 
-export async function preparePair(tx: DbTransaction, input: { pairCode: string; pairSessionId?: string }) {
+export async function preparePair(
+  tx: DbTransaction,
+  input: { pairCode: string; pairSessionId?: string; shared?: true }
+) {
   if (input.pairSessionId === undefined) return;
+  await useShared(tx, input);
   const [row] = await tx.execute(
     sql`SELECT public.cli_pending_pair(${input.pairSessionId}::uuid,${input.pairCode}) AS result`
   );
@@ -31,6 +36,7 @@ export async function preparePair(tx: DbTransaction, input: { pairCode: string; 
 }
 
 export async function prepareHandoff(tx: DbTransaction, input: CliGrantInsert) {
+  await useShared(tx, input);
   const [row] = await tx.execute(sql`SELECT public.cli_prepare_handoff(
      ${input.projectId}::uuid,${input.expectedGrantId ?? null}::uuid,${input.pairSessionId ?? null}::uuid,
      ${input.pairCode},${input.sessionDigest}) AS result`);

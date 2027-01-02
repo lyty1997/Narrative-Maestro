@@ -392,6 +392,28 @@ describe("reduceWriterStream identity、gap 与 fail-loud", () => {
     expect(outOfOrder.effects).toEqual([]);
   });
 
+  it("用量编号按 UUID 去重，终态后缀接受大小写变化，原事件保留", () => {
+    const id = "01945678-1234-7abc-8123-000000000001";
+    const first = usage(1, {
+      usageEventId: id,
+      callId: CALL_ID_1,
+      attemptNo: 1,
+      attemptStatus: "succeeded",
+      costMicrounits: 100
+    });
+    const second = usage(2, {
+      usageEventId: id.toUpperCase(),
+      callId: CALL_ID_1,
+      attemptNo: 1,
+      attemptStatus: "succeeded",
+      costMicrounits: 100
+    });
+    const state = applyChunk(applyChunk(connectedState(), first).state, second).state;
+    expect(state.usageJournal).toEqual([first]);
+    expect(applyChunk(state, doneSucceeded(3, [id.toUpperCase()])).state.status).toBe("completed");
+    expect(() => applyChunk(state, doneSucceeded(3, [id, id.toUpperCase()]))).toThrow();
+  });
+
   it("usage_event_id 去重但 sequence 继续推进，并保留多 attempt journal 而非最后一项总成本", () => {
     let state = connectedState();
     state = applyChunk(

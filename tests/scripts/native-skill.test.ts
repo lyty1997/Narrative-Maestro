@@ -9,6 +9,7 @@ import {
   mkdirSync,
   rmSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
   existsSync,
   readdirSync,
@@ -16,12 +17,14 @@ import {
   linkSync,
   appendFileSync
 } from "node:fs";
+import { once } from "node:events";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { afterEach, it, expect } from "vitest";
 import { CliCommandSchema, createUuidV7 as uuid, type CliAssistant } from "@narrative-maestro/shared";
 import { changeSkill, skillPath, skillState, type SkillChange } from "../../scripts/native/skill-files.ts";
-import { chooseSkill } from "../../scripts/native/skill-choice.ts";
+import { chooseSkill, planSkills, skillView } from "../../scripts/native/skill-choice.ts";
 import { officialSkill } from "../../scripts/native/skill-template.ts";
 import {
   client,
@@ -36,6 +39,7 @@ import {
 import { stageFile, plan } from "../../scripts/native/install.ts";
 import { requireCurrent } from "../../scripts/native/files.ts";
 import { parseAction } from "../../scripts/native/invocation.ts";
+import { stdio } from "../../scripts/native/mcp.ts";
 
 const homes: string[] = [];
 afterEach(() => {
@@ -43,7 +47,7 @@ afterEach(() => {
 });
 
 function temp(assistant: CliAssistant = "antigravity") {
-  const home = mkdtempSync(join(tmpdir(), "nm-官方 技能-"));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "nm-官方 技能-")));
   homes.push(home);
   const root = join(home, "工具 引号'```$&");
   const row: Registration = {
@@ -85,6 +89,31 @@ function apply(skill: SkillChange | false | undefined, commit?: () => void) {
   if (!skill) throw new Error("未制定变更");
   changeSkill(skill, stageFile, commit);
 }
+
+it("在同一已安装入口多选、后装和移除 Skill，保留修改过的副本与原目标", async () => {
+  const { home, root, row, file, shared } = temp("external_agent");
+  const current = { ...row, skill_sha256: undefined };
+  const job = plan(root, current.package, current, current.entry);
+  expect(await planSkills(job, true, () => Promise.resolve("123"), home)).toBe(true);
+  expect(job.skills).toHaveLength(3);
+  for (const piece of job.skills ?? []) apply(piece);
+  const next = job.next;
+  if (!next) throw Error();
+  expect(next.entry).toEqual(current.entry);
+  expect(skillState(home, skillView(next, "antigravity"))).toBe("owned");
+  expect(skillState(home, next)).toBe("owned");
+  const claude = skillPath(home, "claude_code");
+  expect(existsSync(claude)).toBe(true);
+  appendFileSync(claude, "用户内容");
+  const later = plan(root, next.package, next, next.entry);
+  expect(await planSkills(later, true, () => Promise.resolve("2"), home)).toBe(true);
+  for (const piece of later.skills ?? []) apply(piece);
+  expect(readFileSync(claude, "utf8")).toContain("用户内容");
+  expect(existsSync(file)).toBe(true);
+  expect(existsSync(shared)).toBe(true);
+  expect(existsSync(skillPath(home, "antigravity"))).toBe(false);
+  expect(later.next?.skill_copies).toBeUndefined();
+});
 it.each([
   ["antigravity", ".gemini/config/skills"],
   ["codex", ".agents/skills"],
@@ -162,6 +191,79 @@ it("只装客户端的登记没有技能归属，遇到手动复制的同名文�
   expect(skillState(home, old)).toBe("conflict");
   expect(await change(old, undefined)).toBeUndefined();
 });
+it("将随包 Skill 的查书、核对、读稿与申请示例逐条送进真实 MCP 参数校验", async () => {
+  const { row } = temp();
+  const guide = officialSkill(row).toString().split("## 先核对本机入口")[0] ?? "";
+  const project_id = uuid(),
+    session_id = uuid();
+  const examples = [...guide.matchAll(/`(maestro_\w+)` `(\{[^\n]*?\})`/gu)];
+  const input = new PassThrough(),
+    output = new PassThrough();
+  const calls: unknown[] = [];
+  const running = stdio(
+    row.package.version,
+    (tool, args) => {
+      calls.push([tool, args]);
+      return Promise.resolve({ error_code: "cli.grant_invalid" });
+    },
+    input,
+    output
+  );
+  try {
+    for (const [id, [, name, raw]] of examples.entries()) {
+      const args: unknown = JSON.parse(
+        (raw ?? "").replace("作品编号", project_id).replace("申请编号", session_id)
+      );
+      const params = {
+        name,
+        arguments: args,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      };
+      const answer = once(output, "data", { signal: AbortSignal.timeout(3000) });
+      input.write(JSON.stringify({ jsonrpc: "2.0", id: id + 1, method: "tools/call", params }) + "\n");
+      expect(String((await answer)[0]), name).toContain("cli.grant_invalid");
+    }
+    expect(calls).toEqual([
+      ["project_list", {}],
+      ["project_search", { q: "书名片段" }],
+      ["project_show", { project_id }],
+      ["status", { scope: "project", project_id }],
+      ["context", { project_id }],
+      ["request_access", { scope: "project" }],
+      ["status", { session_id }]
+    ]);
+    expect(officialSkill(row).toString()).not.toMatch(/书目另行授权|另取新码|catalog/u);
+    for (const tool of ["director_history", "director_chat", "director_reply", "submit", "receipt"])
+      expect(guide).toContain("maestro_" + tool);
+  } finally {
+    input.end();
+    await running;
+    output.destroy();
+  }
+});
+it("兼容命令按原委托或同书选择器核对详情，禁止混用且旧版不接受选择器", () => {
+  const session_id = uuid(),
+    project_id = uuid();
+  const command = { op: "project.show", project_id };
+  const parse = (selector: object) =>
+    parseAction(
+      JSON.stringify({ ...command, ...selector }),
+      command.op,
+      undefined,
+      "antigravity",
+      true,
+      () => session_id
+    );
+  expect(parse({ session_id })).toEqual({ session_id, command });
+  expect(parse({ scope: "project" })).toEqual({ session_id, command });
+  expect(() => parse({ scope: "project", session_id })).toThrow();
+  expect(() =>
+    parseAction(JSON.stringify({ ...command, scope: "project" }), command.op, undefined, "antigravity")
+  ).toThrow();
+});
 it("接话指引分清授权状态的待答编号和历史中的原问题", () => {
   const { row } = temp();
   const lines = officialSkill(row).toString().split("\n");
@@ -178,6 +280,7 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
   const { row } = temp();
   const id = uuid(),
     session = uuid(),
+    project = uuid(),
     basis = uuid();
   const text = "我的候选行一\\n行二　";
   const commands = [
@@ -185,7 +288,7 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
       .toString()
       .matchAll(/`(\{"op":.*?\})`/gu)
   ].map((m) => m[1] ?? "");
-  expect(commands).toHaveLength(6);
+  expect(commands).toHaveLength(7);
   const front = commands.pop() ?? "";
   expect(CliCommandSchema.parse(JSON.parse(front))).toEqual({ op: "status" });
   expect(() => parseAction(front, "status", undefined, "antigravity")).toThrow();
@@ -194,14 +297,17 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
     const input = raw
       .replaceAll("原委托编号", session)
       .replaceAll("单书委托编号", session)
+      .replace("作品编号", project)
       .replace("新 UUIDv7", id)
       .replace("原操作号", id)
       .replace("原材料依据", basis)
       .replace("候选正文", text);
     const op = /^\{"op":"([a-z.]+)"/u.exec(input)?.[1] ?? "";
+    if (op === "project.show") return parseAction(input, op, undefined, "antigravity", true);
     return parseAction(input, op, op === "submit" ? "draft" : undefined, "antigravity");
   });
-  expect(calls[3]).toMatchObject({
+  expect(calls[2]).toStrictEqual({ book: project, command: { op: "project.show", project_id: project } });
+  expect(calls[4]).toMatchObject({
     session_id: session,
     command: {
       op: "submit",
@@ -212,7 +318,7 @@ it("说明里的分次 JSON 示例逐条可由安装入口解析，含多行中�
       text: "我的候选行一\n行二　"
     }
   });
-  expect(calls[4]).toMatchObject({ session_id: session, command: { op: "receipt", operation_id: id } });
+  expect(calls[5]).toMatchObject({ session_id: session, command: { op: "receipt", operation_id: id } });
 });
 it("作者选择前不写文件，专属目录可与共享 Skill 共存，取消、更新、回退和卸载不改共享内容", async () => {
   const { home, row, change, edit, shared, file, next } = temp();

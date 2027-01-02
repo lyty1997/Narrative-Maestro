@@ -11,8 +11,10 @@
  * `packages/core` 只 import 这里的词表（枚举/标量/错误码），不 import wire DTO（F6/F7 分层）。
  */
 export * from "./api/common.ts";
+export * from "./unique-json.ts";
 export * from "./cli.ts";
 export * from "./cli-connection.ts";
+export * from "./web-workbench.ts";
 export * from "./api/cli.ts";
 export * from "./api/cli-session.ts";
 export * from "./api/cli-commands.ts";

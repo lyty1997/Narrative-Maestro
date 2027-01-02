@@ -5,6 +5,8 @@
  */
 
 import { Hono } from "hono";
+import { enrollment } from "@narrative-maestro/core";
+import { sharedEntries } from "@narrative-maestro/core/pairing/endpoint";
 import type { CliService } from "@narrative-maestro/core";
 import { CliBeginPayloadSchema, type SshDevice } from "@narrative-maestro/shared";
 import { checkingDevice } from "./device.ts";
@@ -28,9 +30,13 @@ export function writingConnection(
   app.onError(onError);
   let foreground: string | undefined;
   let finished = false;
-  const resolve: CliChannelResolver = async ({ op, session_id, payload }) => {
+  const resolve: CliChannelResolver = async ({ v, op, session_id, payload }) => {
     const current = lookup();
     if (!current || (foreground !== undefined && foreground !== session_id))
+      throw new AppError("cli.grant_invalid");
+    // 共享登记只允许使用按书批准的 v3 分次协议，旧帧不能代领共享权限。
+    const registration = enrollment(current);
+    if (v === 2 && registration && sharedEntries(registration.request.data))
       throw new AppError("cli.grant_invalid");
     // 新通道上的首个业务请求只允许独立委托。前台必须在同一条连接上先登记再使用。
     // 退出有专属的原证明与短时回执核对，不能通过普通委托的未结束检查查回。
@@ -42,7 +48,7 @@ export function writingConnection(
     )
       throw new AppError("cli.grant_invalid");
     const original = foreground;
-    if (op === "pair.begin") {
+    if (v === 2 && op === "pair.begin") {
       const begin = CliBeginPayloadSchema.safeParse(payload);
       if (begin.success && begin.data.mode === "foreground") foreground = session_id;
       else if (original) throw new AppError("cli.grant_invalid");

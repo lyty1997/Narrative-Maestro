@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import {
-  CliAccessSchema,
+  CliStatusSchema,
+  CliContextSchema,
   CliChatReceiptSchema,
   CliProjectSchema,
   createUuidV7
@@ -16,6 +17,7 @@ import type { Page } from "playwright-core";
 import { z } from "zod";
 import { button } from "./chapter-fixture.ts";
 import { revoke, type Product } from "./cli-approval.ts";
+import { previewSingle } from "./cli-catalog-check.ts";
 import { api } from "./cli-browser.ts";
 import type { Rehearsal } from "./cli-console.ts";
 import { command, selectedHistory, type Dialogue } from "./cli-dialogue.ts";
@@ -35,20 +37,16 @@ export async function findSample(
   await withTerminal(
     api,
     async (t) => {
-      await button(page, "允许查找书名").click();
-      const dialog = page.getByRole("dialog", { name: "允许查找书名" });
-      await dialog
-        .getByLabel("配对码")
-        .fill(t.code)
-        .catch(() => {
-          throw new Error("无法填写临时书目码");
-        });
-      await dialog.getByRole("checkbox", { name: title, exact: true }).check();
-      await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
-      await button(page, "核对书目").click();
-      await button(page, "确认允许查找").click();
-      await button(page, "收回书目许可").waitFor();
-      assert.equal(CliAccessSchema.parse(await t.send({ op: "status" })).scope, "catalog");
+      const question = "只核对这本书的书名和编号。";
+      await page.goto("/projects/" + book.id + "/chapters");
+      const dialog = await previewSingle(page, t.code, question);
+      await dialog.getByRole("heading", { name: title, exact: true }).waitFor();
+      await button(page, "确认授权").click();
+      await button(page, "收回授权").waitFor();
+      const granted = CliStatusSchema.parse(await t.send({ op: "status" }));
+      assert.equal(granted.project_id, book.id);
+      assert.deepEqual(granted.materials, []);
+      assert.deepEqual(granted.allow, []);
       const search = await command(
         session,
         "请用 project search 加书名查找《" + title + "》。",
@@ -73,15 +71,17 @@ export async function findSample(
           error_code: "cli.resource_not_found"
         })
       );
-      for (const op of ["context", "director.history"])
-        assert.ok(isDeepStrictEqual(await t.send({ op }), { error_code: "cli.scope_denied" }));
-      await button(page, "收回书目许可").click();
-      await button(page, "收回书目许可").waitFor({ state: "hidden" });
+      const context = CliContextSchema.parse(await t.send({ op: "context" }));
+      assert.equal(context.question, question);
+      assert.deepEqual(context.materials, []);
+      assert.deepEqual(await t.send({ op: "director.history" }), { error_code: "cli.scope_denied" });
+      await button(page, "收回授权").click();
+      await button(page, "收回授权").waitFor({ state: "hidden" });
       await button(page, "关闭").click();
       assert.ok(isDeepStrictEqual(await t.send(show), { error_code: "cli.grant_invalid" }));
       await page.goto("/projects/" + item.project_id + "/chapters");
       await button(page, "外部助手").waitFor();
-      console.log("作品编号核对一致，同名他书、越权取材和撤回后检索均已拒绝。");
+      console.log("作品编号核对一致，取材仅见原问题，同名他书、越权读历史和撤回后检索均已拒绝。");
     },
     "isolated"
   );

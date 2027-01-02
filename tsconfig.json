@@ -21,6 +21,7 @@
   "include": [
     "apps/**/*.ts",
     "apps/**/*.tsx",
+    "apps/web/public/maestro-worker.js",
     "packages/**/*.ts",
     "scripts/**/*.mjs",
     "scripts/**/*.ts",

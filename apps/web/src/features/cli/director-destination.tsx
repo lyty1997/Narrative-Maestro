@@ -130,7 +130,7 @@ export function DirectorDestination({ projectId, history, children }: Props): Re
             </div>
           ) : null}
           {!grant && !refresh.busy ? (
-            <p role="status">暂时联系不上这位助手。问题已保留，请检查授权或重新配对。</p>
+            <p role="status">暂时联系不上这位助手。问题已保留，请检查作品授权。</p>
           ) : null}
           {refresh.error ? <p role="alert">{refresh.error}</p> : null}
           {retry && !refresh.saving ? (

@@ -75,6 +75,14 @@ export class Index {
   remove(key: string): void {
     this.db.prepare("DELETE FROM checks WHERE name=?").run(key);
   }
+  // 用固定前缀和最后一个 UUID 取下一页，不把所有历史回执载入内存。
+  pending(owner: string, after: string): string[] {
+    const prefix = "pending/" + owner + "/";
+    return this.db
+      .prepare("SELECT name FROM checks WHERE name>? AND name<? ORDER BY name LIMIT 51")
+      .all(prefix + after, prefix + "g")
+      .map((row) => z.uuidv7().parse(z.string().parse(row["name"]).slice(prefix.length)));
+  }
   sessions(): string[] {
     return this.db
       .prepare("SELECT name FROM checks WHERE length(name)=36")
@@ -91,6 +99,45 @@ export function transaction<T>(
   const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "checks", create);
   if (!path) return;
   return inIndex(path, run);
+}
+
+// 另用一个零业务数据的 SQLite 文件承载进程存活锁。创建方可并行持读锁，
+// 崩溃后由系统释放。网络和安全存储等待期间不持有 checks 上的事务。
+function creationLock(path: string, probe: boolean) {
+  const lock = new DatabaseSync(path, { defensive: true, allowExtension: false });
+  try {
+    lock.exec("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE");
+    lock.exec(
+      probe ? "BEGIN EXCLUSIVE" : "PRAGMA busy_timeout=3000; BEGIN; SELECT count(*) FROM sqlite_schema"
+    );
+    return lock;
+  } catch (error) {
+    lock.close();
+    throw error;
+  }
+}
+
+export function holdCreation(registration: Registration): () => void {
+  const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "owner", true);
+  if (!path) throw new Error("缺少委托目录");
+  const lock = creationLock(path, false);
+  return () => {
+    lock.close();
+  };
+}
+
+// 持有 checks 写锁时探测。新创建方即使此时拿到读锁，也只能在本次清理提交后登记。
+export function hasCreator(registration: Registration): boolean {
+  // 旧索引可能只有 checks。探测不能为它补建文件或改变卸载前登记的清单。
+  const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "owner", false);
+  if (!path) return false;
+  try {
+    creationLock(path, true).close();
+    return false;
+  } catch (error) {
+    if (error instanceof Error && "errcode" in error && error.errcode === 5) return true;
+    throw error;
+  }
 }
 
 export function inIndex<T>(path: string, run: (local: Index) => T): T {

@@ -26,6 +26,7 @@ import { prepareChapter, button, observe } from "./chapter-fixture.ts";
 import { env, api, peerApi, open, checkBrowsers } from "./cli-browser.ts";
 import { generate } from "./chapter-actions.ts";
 import { addLowerVolume } from "./plan-choice.ts";
+import { missFirstGrant } from "./cli-registration.ts";
 import { withTerminal, type Terminal } from "./cli-terminal.ts";
 
 const artifacts = await mkdtemp(join(tmpdir(), "nm-cli-pair-"));
@@ -36,7 +37,7 @@ async function denied(terminal: Terminal): Promise<void> {
   }
 }
 async function emptyQuestion(dialog: Locator, code: string): Promise<void> {
-  await dialog.getByLabel("配对码").fill(code);
+  await dialog.getByLabel("作品分享码").fill(code);
   await dialog.getByLabel("想请助手做什么").fill("请帮我看看这个故事的开场。");
 }
 async function cleanShot(dialog: Locator, label: string): Promise<void> {
@@ -79,7 +80,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
   const samePath = "/api/v1/projects/" + same.chapter.project_id + "/cli-grants";
   const peerPage = await peer.newPage();
   await peerPage.goto(env.web + "/projects/" + same.chapter.project_id + "/chapters");
-  await (await open(peerPage)).getByLabel("配对码").waitFor();
+  await (await open(peerPage)).getByLabel("作品分享码").waitFor();
   await button(peerPage, "取消").click();
   assert.equal((await request.get(samePath)).status(), 404);
   const project = fixture.chapter.project_id;
@@ -149,20 +150,20 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await denied(first);
       assert.equal(writes, 0);
       dialog = await open(page);
-      assert.equal(await dialog.getByLabel("配对码").inputValue(), "");
+      assert.equal(await dialog.getByLabel("作品分享码").inputValue(), "");
       assert.equal(
-        await dialog.getByLabel("配对码").getAttribute("placeholder"),
-        "外部 Agent 助手获取的配对码"
+        await dialog.getByLabel("作品分享码").getAttribute("placeholder"),
+        "粘贴外部助手提供的作品分享码"
       );
       assert.doesNotMatch(
         await dialog.innerText(),
         /刚在本机|他人发来|刚启动的本机工具|仅粘贴|本机获取的码/u
       );
-      const pairInput = dialog.getByLabel("配对码");
+      const pairInput = dialog.getByLabel("作品分享码");
       assert.equal(await pairInput.getAttribute("aria-describedby"), null);
       await pairInput.fill("不完整");
       assert.equal(await pairInput.getAttribute("aria-invalid"), "true");
-      await dialog.getByText("配对码格式不对，请重新复制完整的配对码。").waitFor();
+      await dialog.getByText("作品分享码格式不对，请重新复制完整的作品分享码。").waitFor();
       await pairInput.clear();
       assert.equal(await pairInput.getAttribute("aria-describedby"), null);
       assert.ok(await dialog.getByRole("checkbox", { name: "讨论建议" }).isEnabled());
@@ -186,7 +187,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "返回修改").click();
-      await dialog.getByLabel("配对码").fill(second.code);
+      await dialog.getByLabel("作品分享码").fill(second.code);
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await dialog.getByText("未分享书稿或旧对话。").waitFor();
@@ -261,25 +262,17 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await dialog.getByText("第三人称", { exact: true }).waitFor();
       assert.doesNotMatch(await dialog.innerText(), /第2卷|下卷只写退潮/u);
       await cleanShot(dialog, String(width) + "-review");
-      // 后端已经提交，浏览器却丢失回执。重试同一份已核对的内容应取回同一个授权。
-      await page.route(
-        env.web + grants,
-        async (route) => {
-          const committed = await route.fetch();
-          assert.equal(committed.status(), 201);
-          await committed.dispose();
-          await route.abort("failed");
-        },
-        { times: 1 }
-      );
-      await button(page, "确认授权").click();
-      await dialog.getByRole("alert").waitFor();
+      const missed = await missFirstGrant(page, env.web + grants, button(page, "确认授权"), "failed");
+      assert.ok(missed.binding === null, "旧版申请不能被显示为已核实的设备");
+      await missed.verifyRetry(dialog, "外部助手");
+      assert.equal(writes, 2);
       const before = CliStatusSchema.parse(await first.send({ op: "status" }));
+      assert.equal(before.grant_id, missed.id);
       const retried = page.waitForResponse(
         (r) => r.url() === env.web + grants && r.request().method() === "POST"
       );
       await button(page, "确认授权").click();
-      assert.equal((await retried).status(), 201);
+      await missed.verifyReplay(await retried);
       assert.ok(keys[1] && keys[1] === keys[2]);
       await button(page, "收回授权").waitFor();
       const read = CliStatusSchema.parse(await first.send({ op: "status" }));
@@ -326,7 +319,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
       await button(page, "核对授权").click();
       await button(page, "确认授权").click();
-      await dialog.getByText(/这个配对码已用过/u).waitFor();
+      await dialog.getByText(/这个作品分享码已用过/u).waitFor();
       await denied(first);
       await button(page, "关闭").click();
       assert.equal(writes, 4);
@@ -447,7 +440,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       });
       assert.equal(login.status(), 200);
       await page.goto("/projects/" + same.chapter.project_id + "/chapters");
-      assert.equal(await (await open(page)).getByLabel("配对码").inputValue(), "");
+      assert.equal(await (await open(page)).getByLabel("作品分享码").inputValue(), "");
       await denied(pending);
       await denied(active);
     });

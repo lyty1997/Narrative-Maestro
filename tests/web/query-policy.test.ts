@@ -15,6 +15,10 @@ import {
   readWithQuerySignal,
   removeChapterDraft
 } from "../../apps/web/src/api/query-cache.ts";
+import {
+  createChapterDetailQueryOptions,
+  createOutlineTreeQueryOptions
+} from "../../apps/web/src/api/query-options.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import {
   QUERY_GC_TIME_MS,
@@ -373,4 +377,47 @@ describe("retry ownership", () => {
       client.clear();
     }
   });
+});
+
+it.each(["大纲", "章节", "新读取接管"] as const)("查询取消保留实际读取的截止原因 %s", async (mode) => {
+  const client = createAppQueryClient("browser");
+  const stop = new AbortController();
+  let current: AbortSignal | undefined;
+  let finish!: (value: string) => void;
+  const result = new Promise<string>((resolve) => {
+    finish = resolve;
+  });
+  const read = (_input: unknown, context: { signal: AbortSignal }) => {
+    current = context.signal;
+    return result;
+  };
+  const chapter = createChapterDetailQueryOptions(PROJECT_ID, true, read);
+  const outline = createOutlineTreeQueryOptions(PROJECT_ID, read);
+  function run(signal?: AbortSignal) {
+    return mode === "章节"
+      ? readWithQuerySignal(client, { queryKey: chapter.queryKey, exact: true }, signal, () =>
+          client.query(chapter)
+        )
+      : readWithQuerySignal(client, { queryKey: outline.queryKey, exact: true }, signal, () =>
+          client.query(outline)
+        );
+  }
+  try {
+    const first = run(stop.signal);
+    await vi.waitFor(() => {
+      expect(current).toBeDefined();
+    });
+    const second = mode === "新读取接管" ? run() : undefined;
+    const cause = new DOMException("deadline", "TimeoutError");
+    stop.abort(cause);
+    await expect(first).rejects.toBe(cause);
+    if (second) {
+      expect(current?.aborted).toBe(false);
+      finish("fresh");
+      expect(await second).toBe("fresh");
+    } else expect(current?.reason).toBe(cause);
+  } finally {
+    finish("done");
+    client.clear();
+  }
 });

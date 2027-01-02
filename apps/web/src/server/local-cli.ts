@@ -7,5 +7,24 @@
 import { z } from "zod";
 const local = z.object({ NODE_ENV: z.enum(["development", "test"]), LOCAL_CLI_ENABLED: z.literal("true") });
 export function showLocalCli(source: NodeJS.ProcessEnv = process.env): boolean {
-  return local.safeParse(source).success;
+  return (
+    local.safeParse(source).success ||
+    (showOrigin(source) && source["SELF_HOSTED_PAIRING_ENABLED"] === "true")
+  );
+}
+export function showOrigin(source: NodeJS.ProcessEnv = process.env): boolean {
+  if (
+    process.platform !== "linux" ||
+    source.NODE_ENV !== "production" ||
+    source["LOCAL_CLI_ENABLED"] === "true"
+  )
+    return false;
+  const origin = source["SELF_HOSTED_ORIGIN"];
+  if (!origin) return false;
+  const url = URL.parse(origin);
+  return (
+    url?.origin === origin &&
+    ((url.protocol === "https:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) ||
+      (url.protocol === "http:" && url.hostname === "localhost"))
+  );
 }

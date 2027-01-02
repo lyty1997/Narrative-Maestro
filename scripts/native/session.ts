@@ -22,7 +22,6 @@ import {
   type CliReceipt
 } from "@narrative-maestro/shared";
 import { guardWrites } from "../maestro/receipts.ts";
-import { checkScope, type Approved } from "./scope.ts";
 import { meta, readResult, type Action, type Result } from "../maestro/results.ts";
 import { sendFrame, readResponse, type FailureResult } from "../maestro/transport.ts";
 import { closeSsh, connectSsh, type SshConnection } from "./ssh.ts";
@@ -31,6 +30,7 @@ import type { Registration } from "./package.ts";
 
 export interface Session {
   readonly registration: Registration;
+  readonly shared?: boolean;
   readonly ssh?: SshConnection;
   readonly signal: AbortSignal;
   readonly session_id: string;
@@ -58,7 +58,13 @@ async function request<T>(
 ): Promise<T | FailureResult> {
   const { registration, session_id, signal, secret, ssh } = session;
   requireCurrent(registration);
-  const body = JSON.stringify({ v: 2, op, session_id, proof: secret.toString("base64url"), payload });
+  const body = JSON.stringify({
+    v: session.shared ? 3 : 2,
+    op,
+    session_id,
+    proof: secret.toString("base64url"),
+    payload
+  });
   if (
     Buffer.byteLength(body) > limit ||
     (op !== "submit" && Buffer.byteLength(JSON.stringify(payload)) > 32768)
@@ -83,12 +89,15 @@ export async function begin(session: Session, mode: "foreground" | "independent"
     .update("nm-pair-v2", "ascii")
     .update(session.secret)
     .digest("base64url");
-  const payload = CliBeginPayloadSchema.parse({
-    assistant: entry.assistant,
-    entry_id: entry.entry_id,
-    mode,
-    pair_code
-  });
+  if (session.shared && (mode !== "independent" || !session.ssh)) throw new Error("分次通道不符");
+  const payload = session.shared
+    ? { pair_code, mode }
+    : CliBeginPayloadSchema.parse({
+        assistant: entry.assistant,
+        entry_id: entry.entry_id,
+        mode,
+        pair_code
+      });
   const response = await request(
     session,
     "pair.begin",
@@ -98,12 +107,7 @@ export async function begin(session: Session, mode: "foreground" | "independent"
   );
   if ("error_code" in response) return response;
   const pair = response.data;
-  if (
-    pair.pair_code !== pair_code ||
-    pair.session_id !== session.session_id ||
-    Date.parse(pair.pending_until) <= Date.now()
-  )
-    throw new Error("配对确认无效");
+  if (pair.pair_code !== pair_code || pair.session_id !== session.session_id) throw new Error("配对确认无效");
   return pair;
 }
 
@@ -161,38 +165,35 @@ export class CommandDeclined extends Error {}
 
 export function actions(session: Session, pendingUntil: string) {
   const { assistant } = session.registration.entry;
-  let active: Approved | undefined;
-  return guardWrites(async (command) => {
-    if (
-      (command.op === "submit" || command.op === "director.reply") &&
-      !cliExecutorMatches(assistant, command.op, command.executor)
-    )
-      return { error_code: "request.validation_failed" };
-    if (active?.scope === "project" && "basis_id" in command && command.basis_id !== active.basis_id)
-      return { error_code: "cli.basis_changed" };
-    const result = await runAction(session, command);
-    if ("error_code" in result) {
-      if (result.error_code === "request.validation_failed")
-        throw new CommandDeclined("写作机不接受新版命令");
-      return result;
-    }
-    if ("state" in result && result.state === "pending") {
-      if (active !== undefined || result.pending_until !== pendingUntil) throw new Error("申请不符");
-      return result;
-    }
-    if (active) checkScope(active, result);
-    if ("binding" in result) {
-      const { binding } = result;
+  return guardWrites(
+    async (command) => {
       if (
-        binding.session_id !== session.session_id ||
-        binding.assistant !== assistant ||
-        binding.mode !== "foreground"
+        (command.op === "submit" || command.op === "director.reply") &&
+        !cliExecutorMatches(assistant, command.op, command.executor)
       )
-        throw new Error("委托不符");
-      active = result;
-    } else if ("operation_id" in result) {
-      verifyExecutor(session, result);
-    }
-    return result;
-  }, assistant);
+        return { error_code: "request.validation_failed" };
+      const result = await runAction(session, command);
+      if ("error_code" in result) {
+        if (result.error_code === "request.validation_failed")
+          throw new CommandDeclined("写作机不接受新版命令");
+        return result;
+      }
+      if ("state" in result && result.state === "pending" && result.pending_until !== pendingUntil)
+        throw new Error("申请不符");
+      if ("binding" in result) {
+        const { binding } = result;
+        if (
+          binding.session_id !== session.session_id ||
+          !("assistant" in binding) ||
+          binding.assistant !== assistant ||
+          binding.mode !== "foreground"
+        )
+          throw new Error("委托不符");
+      }
+      if ("operation_id" in result) verifyExecutor(session, result);
+      return result;
+    },
+    session.signal,
+    assistant
+  );
 }

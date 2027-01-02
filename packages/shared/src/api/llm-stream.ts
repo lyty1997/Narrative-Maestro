@@ -32,7 +32,7 @@ export const WRITER_SSE_FRAMING_LIMITS: Readonly<SseFramingLimits> = Object.free
 export const LlmCallStatusSchema = z.enum(["succeeded", "failed", "partial_failed"]);
 export type LlmCallStatus = z.infer<typeof LlmCallStatusSchema>;
 
-export const LlmProviderFamilySchema = z.enum(["mock", "deepseek", "kimi", "glm"]);
+export const LlmProviderFamilySchema = z.enum(["mock", "local", "deepseek", "kimi", "glm"]);
 export type LlmProviderFamily = z.infer<typeof LlmProviderFamilySchema>;
 
 export const LLM_STREAM_ERROR_CODES = [
@@ -286,7 +286,8 @@ export function findWriterTerminalUsageViolation(
       return assertNeverTerminalDeliveryMode(input.deliveryMode);
   }
 
-  const terminalIds = input.terminal.usage_event_ids ?? [];
+  // 只在比较时统一 UUID 大小写，保留服务端发送的原始事件与顺序。
+  const terminalIds = (input.terminal.usage_event_ids ?? []).map((id) => id.toLowerCase());
   if (new Set(terminalIds).size !== terminalIds.length) {
     return "duplicate_terminal_usage_identity";
   }
@@ -295,7 +296,9 @@ export function findWriterTerminalUsageViolation(
   }
   const suffixOffset = terminalIds.length - input.observedUsage.length;
   if (
-    input.observedUsage.some((usage, index) => usage.usage_event_id !== terminalIds[suffixOffset + index])
+    input.observedUsage.some(
+      (usage, index) => usage.usage_event_id.toLowerCase() !== terminalIds[suffixOffset + index]
+    )
   ) {
     return "observed_usage_not_ordered_suffix";
   }

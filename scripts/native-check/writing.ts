@@ -144,8 +144,9 @@ async function write(row: Registration, cwd: string, run: RunScenario, eol: stri
   assert.deepEqual(requests, [
     "status",
     "context",
-    ...writes.map((w) => w.op),
-    ...(human ? [] : replay.map((r) => r.op))
+    "status",
+    ...writes.flatMap((w) => [w.op, "status"]),
+    ...(human ? [] : replay.flatMap((r) => [r.op, "status"]))
   ]);
   if (human) {
     assert.ok(output.includes(body.replaceAll("\r\n", "\n")) && output.includes(cliExecutorLabel(assistant)));

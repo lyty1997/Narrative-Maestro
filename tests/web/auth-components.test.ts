@@ -186,6 +186,32 @@ afterEach(() => {
 });
 
 describe("Auth components", () => {
+  it("原站切换用途清空密码和短码，只向对应登录入口交付本次输入", async () => {
+    const controller = fakeController(anonymousState());
+    renderWithAuth(controller, createElement(LoginScreen, { origin: true }));
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const fill = (label: string | RegExp, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    await screen.findByRole("heading", { name: "登录写作机" });
+    click("受邀新建账号");
+    fill("邮箱", "author@example.test");
+    fill("邀请码", "a".repeat(22));
+    fill(/设置原站密码/u, "x".repeat(16));
+    click("激活已有账号");
+    for (const name of ["原站激活码", /设置原站密码/u])
+      expect(screen.getByLabelText(name)).toHaveProperty("value", "");
+    fill("原站激活码", "b".repeat(22));
+    fill(/设置原站密码/u, "y".repeat(16));
+    click("激活已有账号");
+    expect(controller.loginMock).toHaveBeenCalledExactlyOnceWith({
+      email: "author@example.test",
+      origin: "activate",
+      password: "y".repeat(16),
+      activation_code: "b".repeat(22)
+    });
+    for (const name of ["原站激活码", /设置原站密码/u])
+      expect(screen.getByLabelText(name)).toHaveProperty("value", "");
+  });
   it("Provider 建立 controller 前挂载的 descendant cleanup consumer 会被缓冲并绑定", async () => {
     const controller = fakeController(anonymousState());
     const unregisterCheckpoint = vi.fn();
@@ -294,6 +320,38 @@ describe("Auth components", () => {
       createElement(AuthGate, { children: createElement("button", {}, "安全业务入口") })
     );
     expect(await screen.findByRole("button", { name: "安全业务入口" })).toBeVisible();
+  });
+
+  it.each([
+    ["session_expired", "重新核对登录"],
+    ["legacy", "确认退出并收回授权"]
+  ] as const)("换页恢复 %s 只显示对应的确认动作", async (reason, label) => {
+    const state = reduceAuthSessionState(INITIAL_AUTH_SESSION_STATE, {
+      type: "resume_pending",
+      transitionKind: "logout",
+      epochId: EPOCH_ID,
+      reason,
+      error: new Error("offline")
+    });
+    const controller = fakeController(state);
+    renderWithAuth(controller, createElement(AuthStateScreen, { state }));
+    expect(screen.queryByRole("button", { name: "继续退出" })).toBeNull();
+    expect(controller.resumeLogoutMock).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: label }));
+    expect(controller.resumeLogoutMock).toHaveBeenCalledWith(
+      reason === "legacy" ? "confirm_legacy" : undefined
+    );
+  });
+
+  it("失联页提示未确认的保存并引导从托盘重开，不显示重试", async () => {
+    const { WorkbenchDisconnectedError } = await import("../../apps/web/src/api/workbench.ts");
+    const state = reduceAuthSessionState(authenticatedState(), {
+      type: "fatal",
+      error: new WorkbenchDisconnectedError()
+    });
+    renderWithAuth(fakeController(state), createElement(AuthStateScreen, { state }));
+    expect(screen.getByRole("alert").textContent).toMatch(/无法确认.*保存.*从托盘/u);
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("login_unknown/logout_pending 只暴露对应恢复动作", async () => {

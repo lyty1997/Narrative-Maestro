@@ -29,7 +29,7 @@ export async function skillTrials(cwd: string, first: string, second: string) {
   assert.ok(existsSync(join(cwd, client)));
   const install = (dir: string, answers: string[]) =>
     runChild({ cwd, env, exe: join(dir, setup), input: answers.join("\r\n") + "\r\n" });
-  const args = ["5", root, "2", ""];
+  const args = ["5", root, "2", "", "1"];
   await install(first, [...args, "取消"]);
   assert.ok(!existsSync(file) && !existsSync(root));
   await install(first, [...args, "BOTH", "NO"]);

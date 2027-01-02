@@ -11,6 +11,8 @@ import { dirname } from "node:path";
 import { deviceRegistry, type CliService } from "@narrative-maestro/core";
 import {
   CLI_CONFIG,
+  WEB_OPEN,
+  type SshDevice,
   CLI_FRAME_BYTES,
   CLI_SOCKET,
   CLI_REQUEST_MS,
@@ -23,16 +25,19 @@ import { rootLogger } from "../lib/logger.ts";
 import { peerUid } from "./peer.ts";
 import { DeviceConnections } from "./management.ts";
 import { writingConnection } from "./connection.ts";
+import { acceptWeb } from "./web-stream.ts";
+import { workbenchRoutes, type WorkbenchApi } from "./web-resources.ts";
 
 interface Source {
   readonly path: string;
+  readonly api?: WorkbenchApi;
   registry(): SshRegistry;
 }
 export interface CliTransport {
   close(): Promise<void>;
 }
 
-function protectedRegistry(): SshRegistry {
+export function protectedRegistry(): SshRegistry {
   const folder = lstatSync(dirname(CLI_CONFIG));
   const file = lstatSync(CLI_CONFIG);
   if (
@@ -51,7 +56,10 @@ function protectedRegistry(): SshRegistry {
   );
 }
 
-export async function openCliTransport(service: CliService): Promise<CliTransport | undefined> {
+export async function openCliTransport(
+  service: CliService,
+  api?: WorkbenchApi
+): Promise<CliTransport | undefined> {
   if (process.platform !== "linux" || !lstatSync(CLI_CONFIG, { throwIfNoEntry: false })) return;
   const dir = lstatSync(dirname(CLI_SOCKET));
   const { transportUid } = protectedRegistry();
@@ -65,7 +73,7 @@ export async function openCliTransport(service: CliService): Promise<CliTranspor
     !(dir.mode & 0o2000)
   )
     throw new Error("写作机和专用账号必须隔离，套接字目录须由写作服务独占维护");
-  return listenCliTransport(service, { path: CLI_SOCKET, registry: protectedRegistry });
+  return listenCliTransport(service, { path: CLI_SOCKET, registry: protectedRegistry, ...(api && { api }) });
 }
 
 function reply(socket: Socket, bytes: Buffer): Promise<void> {
@@ -108,10 +116,13 @@ async function accept(
     const management = peer === 0 && uid !== 0;
     if (!management && (peer !== uid || !devices.accept(socket))) return;
     if (management) buffer = Buffer.alloc(128);
-    // 只有固定入口才能先写这一行。之后所有字节均视为不受信的 v2 请求。
+    // 只有固定入口才能先写这一行。设备身份永远不由应用帧提供。
+    let lookup: (() => SshDevice | undefined) | undefined;
+    let first = true;
+    let web: Buffer | undefined;
     let send: ReturnType<typeof writingConnection> | undefined;
     let used = 0;
-    for await (const incoming of socket) {
+    frames: for await (const incoming of socket.iterator({ destroyOnReturn: false })) {
       if (!Buffer.isBuffer(incoming) || socket.destroyed) return;
       let offset = 0;
       while (offset < incoming.length) {
@@ -142,14 +153,20 @@ async function accept(
           const fingerprint = SshFingerprintSchema.parse(frame.toString("utf8"));
           if (!devices.identify(socket, fingerprint, source.registry())) return;
           buffer = Buffer.alloc(CLI_FRAME_BYTES + 1);
-          send = writingConnection(service, connection.signal, () => {
+          lookup = () => {
             const registry = source.registry();
             return registry.transportUid === uid
               ? registry.devices.find((device) => device.fingerprint === fingerprint)
               : undefined;
-          });
+          };
+          send = writingConnection(service, connection.signal, lookup);
         } else {
           if (lf !== incoming.length - 1) return;
+          if (first && frame.subarray(0, WEB_OPEN.length).equals(Buffer.from(WEB_OPEN))) {
+            web = frame.subarray(WEB_OPEN.length);
+            break frames;
+          }
+          first = false;
           const result = await send(frame);
           if (gone()) return;
           await reply(socket, result.body);
@@ -160,6 +177,19 @@ async function accept(
         offset = lf + 1;
         start(CLI_IDLE_MS);
       }
+    }
+    const api = source.api;
+    if (web && lookup && api && !gone()) {
+      await acceptWeb(
+        socket,
+        web,
+        service,
+        lookup,
+        () => workbenchRoutes(api),
+        () => {
+          clearTimeout(timer);
+        }
+      );
     }
   } finally {
     buffer.fill(0);

@@ -8,7 +8,7 @@
  * A.12 #17 I/O 证据（真 PG）：`createLlmGateway` 装配 mock provider + 真 `withTenantTransaction`，跑通
  *   callStream → 实时 delta → WriterSseMapper 严格递增 wire chunk → meteredLlmStream 落 llm_usage_events。
  * 覆盖：① 幸福路径（单 attempt 成功，usage 行持久化 + 成本正确 + SSE 序列合法）；
- *      ② retry 路径（首个 attempt rate_limited 且无输出 → 重试成功；两条 usage 行都落库——失败也记账）。
+ *      ② 失败终态已有用量时只结算一次，未见正文也不得重试。
  * 需 docker PG + db:migrate + db:roles，用 `pnpm test:db` 跑；自隔离：每用例造全新 tenant/user/project。
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -220,7 +220,7 @@ describe("LlmGateway.callStream 真 PG 计量证据（#17）", () => {
     });
   });
 
-  it("retry 路径：首个 attempt rate_limited 无输出 → 重试成功；两条 usage 行都落库（失败也记账）", async () => {
+  it("限流终态已有输入用量，记账后禁止重发", async () => {
     const seed = await seedProject();
     let attemptCount = 0;
     const provider = new MockLlmProvider(
@@ -229,7 +229,7 @@ describe("LlmGateway.callStream 真 PG 计量证据（#17）", () => {
       (request) => {
         attemptCount += 1;
         if (attemptCount === 1) {
-          // 首个 attempt：无 delta（无语义输出）+ 终态 rate_limited → Gateway pre-output 重试。usage 仍记账（input 100）。
+          // 即使无正文，已消耗的 100 个输入 token 也能证明这次并非未受理。
           return {
             deltas: [],
             result: providerResult(request, {
@@ -255,19 +255,14 @@ describe("LlmGateway.callStream 真 PG 计量证据（#17）", () => {
     });
 
     const request = requestFor();
-    const result = await gateway.callStream(meterCtxFor(seed), request, {
-      onEvent: () => undefined
+    await expect(
+      gateway.callStream(meterCtxFor(seed), request, { onEvent: () => undefined })
+    ).rejects.toMatchObject({
+      code: "llm.rate_limited",
+      retryable: false,
+      attempts: [{ outcome: "failed" }]
     });
-
-    expect(attemptCount).toBe(2);
-    expect(result.content).toBe("重试成功正文");
-    expect(result.attempts.map((attempt) => attempt.outcome)).toEqual(["retriable_error", "succeeded"]);
-    expect(result.usageEventIds).toHaveLength(2);
-
-    // 两条 usage 行按成本升序：失败 attempt 100×2=200，成功 attempt 322。
-    const usageRows = await readUsageRows(request.taskId);
-    expect(usageRows).toHaveLength(2);
-    expect(usageRows.map((row) => row.status)).toEqual(["failed", "succeeded"]);
-    expect(usageRows.map((row) => row.cost)).toEqual([200, 322]);
+    expect(attemptCount).toBe(1);
+    expect(await readUsageRows(request.taskId)).toMatchObject([{ status: "failed", cost: 200 }]);
   });
 });

@@ -49,7 +49,7 @@ export function removalPlan(registry: SshRegistry, id: string, keys: string) {
   return { after, data, remaining, missing };
 }
 
-async function clear(site: Installation, id: string, hash: string, signal: AbortSignal) {
+export async function clear(site: Installation, id: string, hash: string, signal: AbortSignal) {
   signal.throwIfAborted();
   insist(isDeepStrictEqual(installation(hash, true), site), manual);
   const service = site.service.gid,

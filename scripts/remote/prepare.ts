@@ -60,6 +60,51 @@ export interface Preview {
   readonly hash: string;
   readonly accountNumber: number;
 }
+
+// Linux 虚拟控制台可能无法显示汉字。只切换提示文字，校验和确认词始终相同。
+export function setupText(term: string | undefined) {
+  const ascii = term === "linux";
+  return {
+    ascii,
+    account: ascii
+      ? "[1/2] Enter the Linux user running Narrative Maestro (not root):"
+      : "[1/2] 请输入运行写作服务的普通 Linux 用户名",
+    changes(user: string, port: number, number: number): string {
+      const files = [CLI_GATE, fragment, CLI_CONFIG, runtime, tmpfiles];
+      const lines = ascii
+        ? [
+            "[2/2] Review before applying changes",
+            "  Service user    " + user,
+            "  SSH port        " + String(port),
+            "  New user/group  " + account + " (" + String(number) + ")",
+            "  Key only. Fixed program. No shell, forwarding or admin access.",
+            "  New program, SSH rules, empty registry and runtime directory:"
+          ]
+        : [
+            "[2/2] 请核对本次改动",
+            "  写作服务账号  " + user,
+            "  现有 SSH 端口  " + String(port),
+            "  新增账号和组  " + account + "（编号 " + String(number) + "）",
+            "  仅允许专用公钥和固定程序，禁止终端和转发，无管理权限。",
+            "  新增程序、SSH 规则、空登记、运行目录及目录恢复配置"
+          ];
+      return [
+        ...lines,
+        ...files.map((file) => "    " + file),
+        ascii
+          ? "  Reload SSH after checks. Restore only the directory at boot.\n  No service autostart, device pairing or book sharing."
+          : "  检查通过后重载 SSH。开机只恢复运行目录，不自动启动服务。\n  此操作不会添加设备或分享作品。"
+      ].join("\n");
+    },
+    confirm: ascii ? "Type PREPARE to apply, or press Enter to cancel." : "输入 PREPARE 确认，直接回车取消。",
+    pending: ascii
+      ? "[OK] SSH entry verified.\n[WAIT] Writing service offline or registration mismatch.\nEnable local collaboration and restart the service as the selected user.\nIf already running, check the registry. Then run sudo ./maestro-writer status."
+      : "专用入口已核实。\n尚未连上写作服务或登记不一致。\n请用选定的普通账号启用本机协作并重启写作服务。\n若服务已启动，请核对设备登记，再运行 sudo ./maestro-writer status。",
+    pairing: ascii
+      ? "[OK] Device registration ready. Keep this window open.\nNext: open Connect new computer in the web app. Ctrl+C stops registration."
+      : "设备登记已就绪。请保持此窗口开启。\n下一步在写作机网页点击「连接新电脑」。按 Ctrl+C 停止登记。"
+  };
+}
 function bundled(hash: string): Buffer {
   const bytes = checkedBytes(join(dirname(process.execPath), "maestro-gate"), 512 * 1024 * 1024);
   insist(digest(bytes) === hash, packageError);

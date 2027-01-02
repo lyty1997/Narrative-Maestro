@@ -7,7 +7,7 @@
  */
 
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import LinkModule from "next/link.js";
+import { WorkspaceLink as Link } from "../../ui/workspace-link.tsx";
 import * as React from "react";
 import { scrollToPanel } from "../../ui/use-form-focus.ts";
 
@@ -31,8 +31,6 @@ import {
 import { ChapterCreateFormView } from "./create-form.tsx";
 import { useChapterList, useMissingChapterProject, type ChapterListQueryResult } from "./use-chapter-list.ts";
 import styles from "./chapter-index.module.css";
-
-const Link = LinkModule.default;
 
 function useCreateOwner(
   projectId: string,

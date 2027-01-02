@@ -2,8 +2,10 @@
   "name": "@narrative-maestro/core",
   "version": "0.0.0",
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "exports": {
+    "./pairing/*": "./src/pairing/*.ts",
     ".": {
       "types": "./src/index.ts",
       "import": "./src/index.ts",
@@ -17,8 +19,11 @@
   "dependencies": {
     "@narrative-maestro/shared": "workspace:*",
     "@redis/client": "^6.2.1",
+    "@serenity-kit/opaque": "1.1.0",
+    "bonjour-service": "1.4.4",
     "diff": "^9.0.0",
     "drizzle-orm": "^0.45.2",
+    "jose": "6.3.1",
     "postgres": "^3.4.9",
     "yaml": "^2.9.0",
     "zod": "^4.6.6"

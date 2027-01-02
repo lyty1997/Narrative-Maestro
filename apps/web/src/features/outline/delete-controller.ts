@@ -4,6 +4,7 @@
  * 文件摘要：持有大纲叶子删除身份、权威树对账与服务端冲突证据。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import {
   createUuidV7,
   OutlineDeleteResponseSchema,
@@ -230,7 +231,7 @@ export function createOutlineDeleteController(
     const readWithDeadline = async (): Promise<OutlineTreeResponse> => {
       const deadline = new AbortController();
       const timer = setTimeout(() => {
-        deadline.abort(new Error("大纲树读取超时"));
+        deadline.abort(requestTimeout(new Error("大纲树读取超时")));
       }, OUTLINE_DELETE_READ_TIMEOUT_MS);
       const signal = AbortSignal.any([abort.signal, deadline.signal]);
       try {

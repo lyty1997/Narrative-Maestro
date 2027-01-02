@@ -26,6 +26,7 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 | **`DRAFTING.streaming` 期间的章节** | Valkey 短租约 + PG/Git fence | 进入 streaming 前 `SET nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id} <owner_token> NX PX 30000`，10s 滚动续期；防止多端同时触发 LLM 生成，最终写仍由 PG revision + Git expected base 保护 |
 | **Director 主 conversation / 阶段推进** | Valkey 可续租协调 + PG conversation CAS | `director.message.create` 与 `project.stage.advance` 争用同一 conversation lease；消息 `revision + last_message_id` 与 project status 是迟到 holder 的持久化 fence |
 | **图谱实体（characters / plot_events / foreshadowings 等）** | PostgreSQL | **Phase 1 不加 revision**——图谱完全只读，不接受用户手动编辑（§6.0 派生性原则），无用户级并发；GraphBuilder 的 pending 机制（§6.6）覆盖机器抽取层的并发 |
+| **#348 角色独占（M1b 已确认设计）** | PostgreSQL | [作品级审核互斥](../backend/data/repository-and-transaction-contract.md#作品级审核互斥)用短事务登记和释放持有者。与实体编辑、工作稿保存和操作幂等分开。 |
 
 ### 2. Streaming 短租约契约（#103）
 

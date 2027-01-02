@@ -1,9 +1,10 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：从真实登录及 CLI 跟踪原授权的独立空闲期限、重放、会话上限与已收结果。
+ * 文件摘要：从真实登录及 CLI 跟踪原授权的存量截止、活动上报退役、重放与显式注销。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { z } from "zod";
 import { CLI_GRANT_ACTIVITY_PATH as path, createUuidV7 as uuid } from "@narrative-maestro/shared";
@@ -67,7 +68,7 @@ it("仅接收原网页登录、CSRF、正确的键和严格的单份授权，失
 });
 
 it.each(["project", "catalog"] as const)(
-  "%s 从签发到第 50 分钟活动，只延长原授权，旧操作号不再次计时",
+  "%s 从签发到第 50 分钟活动，原授权和同名书都不因活动或重放延长",
   async (scope) => {
     const a = await book(f);
     const otherBook = uuid();
@@ -90,65 +91,39 @@ it.each(["project", "catalog"] as const)(
       another = await anotherLogin(f, a);
     expect(await chosen.touch(key(), another)).toMatchObject(updated(false));
     expect(await chosen.state()).toEqual(old);
-    expect(await chosen.touch(k)).toMatchObject(updated(true));
-    for (const other of others)
-      expect(await other.touch(k)).toMatchObject({
-        status: 409,
-        body: { error_code: "request.idempotency_conflict" }
-      });
-    const changed = await chosen.state();
-    expect(changed).toMatchObject({ issued: old.issued, live: true, full: true });
-    expect(changed.last).not.toBe(old.last);
-    expect(changed.deadline).not.toBe(old.deadline);
-    expect(await chosen.touch(k)).toMatchObject(updated(true));
-    expect(await chosen.touch(k, another)).toMatchObject({
-      status: 409,
-      body: { error_code: "request.idempotency_conflict" }
-    });
-    expect(await chosen.touch()).toMatchObject(updated(true));
-    const renewed = await chosen.state();
-    expect(await chosen.touch(k)).toMatchObject(updated(true));
-    expect(await chosen.state()).toEqual(renewed);
-    expect(await Promise.all(others.map((g) => g.state()))).toEqual(rest);
-    for (const g of [chosen, ...others]) await g.shift(10);
-    expect((await f.cli(chosen.secret)).status).toBe(200);
-    for (const g of others) {
-      expect(await f.cli(g.secret)).toMatchObject(invalid);
-      expect(await g.touch()).toMatchObject(updated(false));
+    for (const target of [chosen, ...others, chosen]) {
+      expect(await target.touch(k)).toMatchObject(updated(false));
     }
-    const stable = await chosen.state();
-    expect((await f.cli(chosen.secret, "projects")).status).toBe(200);
-    expect(await chosen.state()).toEqual(stable);
-    await chosen.shift(50);
-    const ended = await chosen.state();
-    expect(ended.live).toBe(false);
-    expect(await chosen.touch()).toMatchObject(updated(false));
-    expect(await chosen.touch(k)).toMatchObject(updated(true));
-    expect(await chosen.state()).toEqual(ended);
-    expect(await f.cli(chosen.secret, "projects")).toMatchObject(invalid);
-    const [snapshot] = await f.admin`SELECT response_body, operation_context FROM idempotency_keys
-        WHERE tenant_id=${a.tenantId} AND user_id=${a.userId} AND resource_id=${chosen.id}
-          AND operation_type='cli.grant.activity' AND idempotency_key=${k}`;
-    expect(snapshot).toEqual({ response_body: { updated: true }, operation_context: null });
+    expect(await chosen.touch(k, another)).toMatchObject(updated(false));
+    expect((await f.cli(chosen.secret, "projects")).status).toBe(scope === "project" ? 200 : 401);
+    expect(await chosen.state()).toEqual(old);
+    expect(await Promise.all(others.map((g) => g.state()))).toEqual(rest);
+    for (const g of [chosen, ...others]) {
+      await g.shift(10);
+      const ended = await g.state();
+      expect(ended.live).toBe(false);
+      expect(await g.touch(k)).toMatchObject(updated(false));
+      expect(await g.state()).toEqual(ended);
+      expect(await f.cli(g.secret, "projects")).toMatchObject(invalid);
+    }
+    expect(
+      await f.admin`SELECT 1 FROM idempotency_keys WHERE tenant_id=${a.tenantId}
+      AND user_id=${a.userId} AND operation_type='cli.grant.activity' AND idempotency_key=${k}`
+    ).toHaveLength(0);
     expect(await f.web(a, chosen.grants)).toMatchObject({ body: { data: [{ state: "expired" }] } });
   }
 );
 
 it.each(["project", "catalog"] as const)(
-  "%s 原登录截止封顶，退出后同一作者重登也不能重新激活",
+  "%s 修改原登录截止不续期，退出后同一作者重登也不能重新激活",
   async (scope) => {
     const a = await book(f);
     const g = await issue(f, a, scope);
     await g.shift(50);
-    await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '25 minutes' WHERE session_token=${a.token}`;
-    expect(await g.touch()).toMatchObject(updated(true));
-    const capped = await g.state();
-    const [limit] =
-      await f.admin`SELECT expires::text AS deadline FROM sessions WHERE session_token=${a.token}`;
-    expect(capped.deadline).toBe(limit?.["deadline"]);
-    expect(capped.full).toBe(false);
+    await f.admin`UPDATE sessions SET expires=clock_timestamp()+interval '25 minutes' WHERE session_token=${originKey(a.token)}`;
+    const old = await g.state();
     expect(await g.touch()).toMatchObject(updated(false));
-    expect(await g.state()).toEqual(capped);
+    expect(await g.state()).toEqual(old);
     const second = await anotherLogin(f, a);
     await f.logout(a.token);
     expect((await g.touch()).status).toBe(401);

@@ -4,6 +4,7 @@
  * 文件摘要：从隔离登录申请两类授权，在专用测试库内平移授权时间，保持机器时钟不变。
  */
 
+import { originKey } from "./origin-session-fixture.ts";
 import { z } from "zod";
 import { expect } from "vitest";
 import {
@@ -13,6 +14,7 @@ import {
   CLI_GRANT_ACTIVITY_PATH as path,
   type CliGrantActivity
 } from "@narrative-maestro/shared";
+import { legacyCatalog } from "./cli-legacy-catalog.ts";
 import { pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
 export const key = () => "cli.grant.activity:" + uuid();
 export const invalid = { status: 401, body: { error_code: "cli.grant_invalid" } };
@@ -27,20 +29,25 @@ export async function issue(
   const single = scope === "project",
     original = single && project === a.project;
   const grants = single ? "/api/v1/projects/" + project + "/cli-grants" : "/api/v1/cli-catalog-grants";
-  const res = await f.web(
-    a,
-    grants,
-    single
-      ? {
+  const res = single
+    ? await f.web(
+        a,
+        grants,
+        {
           pair_code: p.code,
           question: "请看看这一章",
           allow: ["discussion"],
           materials: original ? [{ kind: "draft", id: a.chapter, revision: 2 }] : [],
           ...(original ? { chapter_id: a.chapter, director_chat: true } : {})
-        }
-      : { pair_code: p.code, project_ids: [project] },
-    (single ? "cli.grant.create:" : "cli.catalog.authorize:") + uuid()
-  );
+        },
+        "cli.grant.create:" + uuid()
+      )
+    : await legacyCatalog(
+        f,
+        a,
+        { pair_code: p.code, project_ids: [project] },
+        "cli.catalog.authorize:" + uuid()
+      );
   expect(res.status).toBe(201);
   const grant = z.object({ data: z.union([CliGrantSchema, CliCatalogGrantSchema]) }).parse(res.body).data;
   const id = grant.grant_id;
@@ -92,7 +99,7 @@ export async function book(f: CliFixture) {
 }
 export async function anotherLogin(f: CliFixture, a: CliAuthor) {
   const token = uuid();
-  await f.admin`INSERT INTO sessions(session_token,user_id,expires) VALUES(${token},${a.userId},clock_timestamp()+interval '12 hours')`;
+  await f.admin`INSERT INTO sessions(session_token,user_id,expires) VALUES(${originKey(token)},${a.userId},clock_timestamp()+interval '12 hours')`;
   return { ...a, token, cookie: "nm.session=" + token + "; nm.csrf=fixture" };
 }
 export function updated(value: boolean) {

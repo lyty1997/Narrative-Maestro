@@ -42,6 +42,8 @@ import {
   customType,
   date,
   integer,
+  smallint,
+  numeric,
   jsonb,
   pgEnum,
   pgTable,
@@ -135,6 +137,25 @@ export const sessions = pgTable("sessions", {
   expires: timestamp("expires", { withTimezone: true }).notNull()
 });
 
+export const inviteCodes = pgTable("invite_codes", {
+  digest: text("digest").primaryKey(),
+  email: citext("email").notNull(),
+  purpose: text("purpose").notNull(),
+  targetUser: uuid("target_user"),
+  targetSpace: uuid("target_space"),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  usedBy: uuid("used_by"),
+  usedAt: timestamp("used_at", { withTimezone: true })
+});
+
+export const originCredentials = pgTable("origin_credentials", {
+  userId: uuid("user_id").primaryKey(),
+  ownerSpace: uuid("owner_space").notNull(),
+  salt: text("salt").notNull(),
+  passwordDigest: text("password_digest").notNull(),
+  algorithm: text("algorithm").notNull()
+});
+
 export const tenants = pgTable("tenants", {
   id: uuid("id").primaryKey(),
   name: text("name").notNull(),
@@ -156,6 +177,21 @@ export const tenantMembers = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     role: tenantRoleEnum("role").notNull().default("owner"),
     joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [primaryKey({ columns: [t.tenantId, t.userId] })]
+);
+
+export const webAuthorCredentials = pgTable(
+  "web_author_credentials",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    userId: uuid("user_id").notNull(),
+    setupDigest: text("setup_digest"),
+    setupVersion: uuid("setup_version"),
+    setupUntil: timestamp("setup_until", { withTimezone: true }),
+    salt: text("salt"),
+    passwordDigest: text("password_digest"),
+    algorithm: text("algorithm")
   },
   (t) => [primaryKey({ columns: [t.tenantId, t.userId] })]
 );
@@ -611,6 +647,33 @@ export const legacyReviewUnresolved = pgTable("legacy_review_unresolved", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+export const llmGatewayAttempts = pgTable("llm_gateway_attempts", {
+  callId: uuid("call_id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id"),
+  chapterId: uuid("chapter_id"),
+  requestId: uuid("request_id").notNull(),
+  attemptNo: smallint("attempt_no").notNull(),
+  taskId: uuid("task_id").notNull(),
+  taskKind: text("task_kind").notNull(),
+  traceId: uuid("trace_id").notNull(),
+  provider: text("provider").notNull(),
+  modelRequested: text("model_requested").notNull(),
+  modelPlanned: text("model_planned").notNull(),
+  requestedAt: timestamp("requested_at", { withTimezone: true, precision: 3 }).notNull(),
+  periodMonth: date("period_month").notNull(),
+  tariffVersion: text("tariff_version").notNull(),
+  band: text("band").notNull(),
+  currency: text("currency").notNull(),
+  inputRate: numeric("input_rate").notNull(),
+  hitRate: numeric("hit_rate").notNull(),
+  outputRate: numeric("output_rate").notNull(),
+  multiplier: numeric("multiplier").notNull(),
+  rejection: text("rejection"),
+  usageId: uuid("usage_id")
+});
+
 export const llmUsageEvents = pgTable("llm_usage_events", {
   id: uuid("id").primaryKey(),
   // 审计流水 append-only：tenant FK 用 RESTRICT（与 migration 0001 一致；原 CASCADE 与 append-only 触发器矛盾）。
@@ -693,6 +756,7 @@ export const idempotencyKeys = pgTable("idempotency_keys", {
 });
 
 export const cliGrants = pgTable("cli_grants", {
+  periodKind: text("period_kind").notNull().default("legacy"),
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id").notNull(),
   userId: uuid("user_id").notNull(),

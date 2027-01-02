@@ -25,6 +25,7 @@ import {
 } from "../helpers/writer-stream.ts";
 
 afterEach(async () => {
+  vi.useRealTimers();
   await disposeDefaultAuthEpochCoordinator();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -75,8 +76,10 @@ describe("#241 Writer 流的唯一接收者", () => {
     expect(updates.map((u) => [u.receiving, u.state.lastSequence])).toEqual([
       [false, 0],
       [true, 0],
-      [true, 1]
+      [true, 1],
+      [false, 1]
     ]);
+    expect(updates.at(-1)?.effects).toEqual([]);
     expect(result).toMatchObject({
       kind: "terminal",
       operation: op,
@@ -231,12 +234,35 @@ describe("#241 Writer 流的唯一接收者", () => {
     }
   );
 
+  it("同号回放收到 done 后允许延迟的 HTTP 正常结束，不抢先取消读者", async () => {
+    vi.useFakeTimers();
+    const op = writerOperation();
+    const stream = pendingStream();
+    const requests = stub(() => stream.response);
+    const controller = new WriterAttemptController();
+    stream.source.enqueue(writerBytes(...writerSuccess(op)));
+    const pending = controller.run(op, capture().observe);
+    await vi.advanceTimersByTimeAsync(40);
+    expect(stream.cancelled).toHaveLength(0);
+    expect(stream.stream.locked).toBe(true);
+    expect(controller.stopReceiving()).toBe(false);
+    stream.source.close();
+    await expect(pending).resolves.toMatchObject({ kind: "terminal", state: { status: "completed" } });
+    expect(requests).toHaveLength(1);
+    expect(stream.cancelled).toHaveLength(0);
+    expect(stream.stream.locked).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("收到 done 后即使底层连接不主动结束也释放 reader", async () => {
+    vi.useFakeTimers();
     const op = writerOperation();
     const stream = pendingStream();
     stub(() => stream.response);
     stream.source.enqueue(writerBytes(...writerSuccess(op)));
-    await expect(new WriterAttemptController().run(op, capture().observe)).resolves.toMatchObject({
+    const pending = new WriterAttemptController().run(op, capture().observe);
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(pending).resolves.toMatchObject({
       kind: "terminal"
     });
     expect(stream.stream.locked).toBe(false);

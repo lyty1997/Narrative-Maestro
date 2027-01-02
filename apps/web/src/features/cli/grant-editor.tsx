@@ -35,7 +35,7 @@ interface EditorProps {
   readonly menu: SelectionMenu | null;
   readonly menuFailed?: boolean;
   readonly busy: boolean;
-  readonly submit: (body: CliGrantRequest, recheck: (message: string) => void) => void;
+  readonly submit: (body: CliGrantRequest, recheck: (message: string) => void, shared: boolean) => void;
   readonly cancel: () => void;
 }
 const kinds: readonly CliKind[] = ["discussion", "draft", "review_note"];
@@ -91,6 +91,11 @@ export function GrantEditor({
   cancel
 }: EditorProps): React.ReactElement {
   const pair = usePairReview<CliGrantRequest>(owner, projectId);
+  const [hours, setHours] = React.useState<2 | 8 | 24 | 0>(8);
+  const [until, setUntil] = React.useState("");
+  const deadline = hours ? Date.now() + hours * 3600000 : Date.parse(until);
+  // 浏览器墙钟可能与写作机不同，是否仍在未来由写作机裁决。
+  const validPeriod = Number.isFinite(deadline);
   const { code, preview, previous, assistant } = pair;
   const [question, setQuestion] = React.useState("");
   const [history, setHistory] = React.useState<SharedPair[]>([]);
@@ -136,7 +141,7 @@ export function GrantEditor({
   if (pair.waiting) return pair.waiting;
   if (preview)
     return (
-      <div className={styles["stack"]}>
+      <div className={`${styles["stack"]} ${styles["review"]}`}>
         <h3 ref={pair.title} tabIndex={-1}>
           请核对本次授权
         </h3>
@@ -150,11 +155,16 @@ export function GrantEditor({
                 : "交给 " + assistant + " 后，" + assistantName(previous.binding)}{" "}
               将无法继续读取或交稿。之前收到的内容会保留。
             </p>
-            <p>新助手只能看到本次选中的材料和问答。未回答的问题需要重新发起。</p>
+            <p>
+              {pair.shared
+                ? "确认后旧授权失效。此设备上的所有助手只能通过新授权使用本次选中的材料和问答。"
+                : "新助手只能看到本次选中的材料和问答。"}
+              未回答的问题需要重新发起。
+            </p>
           </div>
         ) : null}
-        <p>
-          配对码 {preview.pair_code.slice(0, 5)}…{preview.pair_code.slice(-5)} · {target}
+        <p className={styles["reviewMeta"]}>
+          作品分享码 {preview.pair_code.slice(0, 5)}…{preview.pair_code.slice(-5)} · {target}
         </p>
         <div>
           <h4>你给助手的任务</h4>
@@ -185,15 +195,69 @@ export function GrantEditor({
         {preview.director_chat ? (
           <p>新问答会保存在本书的 Director 对话里。填写任务不会自动发送消息。</p>
         ) : null}
-        <p>
+        <p className={styles["permission"]}>
           {preview.allow.length
             ? "助手可以提交" + scopeText(preview) + "，不会直接改动你的原稿。"
             : preview.director_chat
               ? "助手可以回复消息，不能另外交稿。"
               : "仅供阅读。助手不能在书中回复或交稿。"}
         </p>
-        <p>你在这本书里写作或操作时，分享会继续。连续 1 小时没有操作，系统会停止分享。</p>
-        <p>退出当前账号后提前失效。收回授权后，已经交出的内容无法远程收回。</p>
+        {pair.shared ? (
+          <fieldset className={styles["period"]} disabled={busy}>
+            <legend>本次创作时长</legend>
+            <div className={styles["periodOptions"]}>
+              {([2, 8, 24, 0] as const).map((h) => (
+                <label key={h} className={styles["periodChoice"]}>
+                  <input
+                    type="radio"
+                    name="period"
+                    checked={hours === h}
+                    onChange={() => {
+                      setHours(h);
+                    }}
+                  />
+                  <span>{h ? `${h} 小时` : "自定义截止"}</span>
+                </label>
+              ))}
+            </div>
+            {!hours && (
+              <input
+                aria-label="截止时间"
+                type="datetime-local"
+                value={until}
+                onChange={(e) => {
+                  setUntil(e.target.value);
+                }}
+              />
+            )}
+            <div className={styles["deadline"]} role="status">
+              {validPeriod ? (
+                <>
+                  <span>预计截止</span>
+                  <time dateTime={new Date(deadline).toISOString()}>
+                    {new Date(deadline).toLocaleString("zh-CN", {
+                      month: "long",
+                      day: "numeric",
+                      year: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      hourCycle: "h23"
+                    })}
+                  </time>
+                  <span className={styles["zone"]}>
+                    本地时间 · {Intl.DateTimeFormat().resolvedOptions().timeZone}
+                  </span>
+                </>
+              ) : (
+                "请选择未来的截止时间。"
+              )}
+            </div>
+            <p>以写作机确认的截止时间为准。关闭网页后仍可协作，助手调用不会延长授权。</p>
+          </fieldset>
+        ) : (
+          <p>旧版授权按原登录期限限制，最长一小时。</p>
+        )}
+        <p className={styles["muted"]}>主动退出当前账号会提前结束授权。已经分享的内容无法远程收回。</p>
         <div className={styles["buttons"]}>
           <button type="button" onClick={cancel} disabled={busy}>
             取消
@@ -210,9 +274,16 @@ export function GrantEditor({
           <button
             type="button"
             className={styles["primary"]}
-            disabled={busy || !ready}
+            disabled={busy || !ready || (pair.shared && !validPeriod)}
             onClick={() => {
-              if (ready) submit(preview, pair.recheck);
+              if (!ready) return;
+              if (!pair.shared) {
+                submit(preview, pair.recheck, false);
+                return;
+              }
+              if (!validPeriod) return;
+              const period = hours ? { hours } : { until: new Date(deadline).toISOString() };
+              submit({ ...preview, period }, pair.recheck, true);
             }}
           >
             {previous ? "交给 " + assistant : "确认授权"}

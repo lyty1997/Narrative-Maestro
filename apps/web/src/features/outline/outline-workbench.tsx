@@ -6,6 +6,7 @@
  * 文件摘要：在项目工作台中装配权威大纲树与节点操作会话。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import type {
   OutlineNodeResource,
   OutlineTreeNodeResource,
@@ -352,7 +353,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
     setRefreshing(true);
     setRefreshError(null);
     const timer = setTimeout(() => {
-      owner.abort(new Error("大纲读取超时"));
+      owner.abort(requestTimeout(new Error("大纲读取超时")));
     }, 30_000);
     void waitForOutlineOperation(readFreshOutlineTree(client, projectId, owner.signal), owner.signal)
       .then((tree) => {

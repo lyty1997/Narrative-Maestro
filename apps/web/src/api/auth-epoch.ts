@@ -4,7 +4,7 @@
  * 文件摘要：统一协调跨 Tab 认证 epoch、持久 marker、请求 lease 与 cookie transition 所有权。
  */
 
-import { UuidSchema, type UUIDv7 } from "@narrative-maestro/shared";
+import type { UUIDv7 } from "@narrative-maestro/shared";
 import { z } from "zod";
 
 export const AUTH_EPOCH_STORAGE_KEY = "nm.auth_epoch";
@@ -14,7 +14,7 @@ export const AUTH_EPOCH_COOKIE_LOCK_NAME = "nm.auth_epoch.cookie.v1";
 const SETTLED_MARKER_SCHEMA = z
   .object({
     version: z.literal(1),
-    epoch_id: UuidSchema,
+    epoch_id: z.uuidv7(),
     phase: z.literal("settled")
   })
   .strict();
@@ -22,19 +22,33 @@ const SETTLED_MARKER_SCHEMA = z
 const TRANSITIONING_MARKER_SCHEMA = z
   .object({
     version: z.literal(1),
-    epoch_id: UuidSchema,
+    epoch_id: z.uuidv7(),
     phase: z.literal("transitioning"),
     kind: z.enum(["login", "logout"])
   })
   .strict();
 
-const AUTH_EPOCH_MARKER_SCHEMA = z.discriminatedUnion("phase", [
+const LOGOUT_MARKER_SCHEMA = z.strictObject({
+  version: z.literal(2),
+  epoch_id: z.uuidv7(),
+  phase: z.literal("transitioning"),
+  kind: z.literal("logout"),
+  reason: z.enum(["logout", "session_expired"])
+});
+const AUTH_EPOCH_MARKER_SCHEMA = z.union([
   SETTLED_MARKER_SCHEMA,
-  TRANSITIONING_MARKER_SCHEMA
+  TRANSITIONING_MARKER_SCHEMA,
+  LOGOUT_MARKER_SCHEMA
 ]);
 
 export type AuthTransitionKind = "login" | "logout";
 export type AuthEpochMarker = Readonly<z.infer<typeof AUTH_EPOCH_MARKER_SCHEMA>>;
+export type AuthLogoutReason = z.infer<typeof LOGOUT_MARKER_SCHEMA>["reason"] | "legacy";
+
+export function logoutReason(marker: AuthEpochMarker): AuthLogoutReason | undefined {
+  if (marker.phase !== "transitioning" || marker.kind !== "logout") return undefined;
+  return marker.version === 2 ? marker.reason : "legacy";
+}
 
 export interface AuthEpochLease {
   readonly epochId: UUIDv7;
@@ -60,6 +74,7 @@ export interface AuthEpochPlatform {
 export interface AuthTransitionCapability {
   readonly epochId: UUIDv7;
   readonly kind: AuthTransitionKind;
+  readonly logoutReason?: AuthLogoutReason;
   readonly signal: AbortSignal;
   assertOwned(): void;
   commitSettled(): AuthEpochLease;
@@ -71,12 +86,13 @@ export interface AuthEpochCoordinator {
   assertCurrent(lease: AuthEpochLease): void;
   withCsrfCookieLease<T>(lease: AuthEpochLease, operation: (signal: AbortSignal) => Promise<T>): Promise<T>;
   runTransition<T>(
-    kind: AuthTransitionKind,
+    intent: AuthTransitionKind | "session_expired",
     operation: (capability: AuthTransitionCapability) => Promise<T>
   ): Promise<T>;
   resumeTransition<T>(
     epochId: UUIDv7,
-    operation: (capability: AuthTransitionCapability) => Promise<T>
+    operation: (capability: AuthTransitionCapability) => Promise<T>,
+    confirmation?: "confirm_legacy"
   ): Promise<T>;
   currentMarker(): AuthEpochMarker;
   subscribeInvalidated(listener: () => void): () => void;
@@ -120,6 +136,8 @@ interface ActiveEpochState {
 
 function markerEquals(left: AuthEpochMarker, right: AuthEpochMarker): boolean {
   return (
+    left.version === right.version &&
+    logoutReason(left) === logoutReason(right) &&
     left.epoch_id === right.epoch_id &&
     left.phase === right.phase &&
     (left.phase === "settled" || (right.phase === "transitioning" && left.kind === right.kind))
@@ -258,6 +276,9 @@ export function createAuthEpochCoordinator(platform: AuthEpochPlatform): AuthEpo
       return;
     }
     if (previous !== undefined) {
+      // 同一轮只允许从原动作收敛到稳定态。换原因、换版本都不能重用原操作权。
+      if (previous.marker.epoch_id === marker.epoch_id && marker.phase === "transitioning")
+        failClosed(new AuthEpochUnavailableError("同一轮登录操作的标记已改变"));
       abortState(new AuthEpochChangedError());
     }
     state = createState(marker);
@@ -334,19 +355,20 @@ export function createAuthEpochCoordinator(platform: AuthEpochPlatform): AuthEpo
       if (
         !active ||
         committed ||
-        persisted.phase !== "transitioning" ||
-        persisted.epoch_id !== marker.epoch_id ||
-        persisted.kind !== marker.kind ||
-        state?.marker.phase !== "transitioning" ||
-        state.marker.epoch_id !== marker.epoch_id
+        !markerEquals(persisted, marker) ||
+        !state ||
+        !markerEquals(state.marker, marker) ||
+        state.controller.signal !== stateSignal
       ) {
         throw new AuthTransitionSupersededError();
       }
     };
     const stateSignal = state?.controller.signal;
+    const reason = logoutReason(marker);
     const capability: AuthTransitionCapability = {
       epochId: marker.epoch_id,
       kind: marker.kind,
+      ...(reason && { logoutReason: reason }),
       signal:
         stateSignal === undefined
           ? AbortSignal.abort(new AuthTransitionSupersededError())
@@ -447,7 +469,7 @@ export function createAuthEpochCoordinator(platform: AuthEpochPlatform): AuthEpo
     },
 
     async runTransition<T>(
-      kind: AuthTransitionKind,
+      intent: AuthTransitionKind | "session_expired",
       operation: (capability: AuthTransitionCapability) => Promise<T>
     ): Promise<T> {
       await start();
@@ -468,16 +490,16 @@ export function createAuthEpochCoordinator(platform: AuthEpochPlatform): AuthEpo
           ) {
             throw new AuthTransitionSupersededError();
           }
-          const marker: AuthEpochMarker = {
-            version: 1,
-            epoch_id: platform.createEpochId(),
-            phase: "transitioning",
-            kind
-          };
+          const epoch_id = platform.createEpochId();
+          const marker: AuthEpochMarker =
+            intent === "login"
+              ? { version: 1, epoch_id, phase: "transitioning", kind: "login" }
+              : { version: 2, epoch_id, phase: "transitioning", kind: "logout", reason: intent };
           writeOwnedMarker(marker);
           return platform.withLock("cookie", "exclusive", undefined, async () => {
             const handle = createCapability(marker);
             try {
+              handle.capability.assertOwned();
               return await operation(handle.capability);
             } finally {
               handle.revoke();
@@ -489,19 +511,25 @@ export function createAuthEpochCoordinator(platform: AuthEpochPlatform): AuthEpo
 
     async resumeTransition<T>(
       epochId: UUIDv7,
-      operation: (capability: AuthTransitionCapability) => Promise<T>
+      operation: (capability: AuthTransitionCapability) => Promise<T>,
+      confirmation?: "confirm_legacy"
     ): Promise<T> {
       await start();
       return trackOperation(
         platform.withLock("transition", "exclusive", undefined, async () => {
           const marker = syncOrThrow();
-          if (marker.phase !== "transitioning" || marker.epoch_id !== epochId) {
+          if (
+            marker.phase !== "transitioning" ||
+            marker.epoch_id !== epochId ||
+            (logoutReason(marker) === "legacy") !== (confirmation === "confirm_legacy")
+          ) {
             throw new AuthTransitionSupersededError();
           }
           reloadRequired = false;
           return platform.withLock("cookie", "exclusive", undefined, async () => {
             const handle = createCapability(marker);
             try {
+              handle.capability.assertOwned();
               return await operation(handle.capability);
             } finally {
               handle.revoke();

@@ -69,7 +69,7 @@ export class PgCliHistoryRepository implements CliHistoryRepository {
         )
       : undefined;
     const rows = await this.tx
-      .select({ question: q, answer: a, executor: turns.executor })
+      .select({ question: q, answer: a, external: turns.id, executor: turns.executor })
       .from(q)
       .leftJoin(a, paired)
       .leftJoin(
@@ -99,8 +99,13 @@ export class PgCliHistoryRepository implements CliHistoryRepository {
     const before = (sequence: number) => encodeCursor({ v: 1, sort: "director_questions", scope, sequence });
     const page = toPage(rows, query.limit, (row) => before(row.question.sequence));
     const items: SourcedMessage[] = [];
-    for (const { question, answer, executor: declaration } of page.items) {
-      const executor = declaration === null ? null : CliExecutorSchema.parse(declaration);
+    for (const { question, answer, external, executor: declaration } of page.items) {
+      const executor =
+        declaration === null
+          ? external
+            ? ("external_agent" as const)
+            : null
+          : CliExecutorSchema.parse(declaration);
       if (answer) items.push({ message: answer, executor });
       else if (grant) throw new Error("外部历史必须成对");
       items.push({ message: question, executor, ...(grant && { beforeCursor: before(question.sequence) }) });

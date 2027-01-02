@@ -7,14 +7,15 @@
 import { createHash } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
+import { webSessionKey } from "@narrative-maestro/core";
 import {
   CliBoundGrantSchema,
   CliBoundCatalogGrantSchema,
   CliGrantRequestSchema,
+  CliGrantExtendSchema,
   CliGrantActivitySchema,
   CliGrantActivityResultSchema,
   CliDirectorChatSchema,
-  CliCatalogRequestSchema,
   CliRevokeRequestSchema,
   CliContributionDetailSchema,
   CliOperationIdSchema,
@@ -39,8 +40,8 @@ import { parseJsonBody } from "../lib/parse.ts";
 
 function versioned(c: Context<AppEnv>) {
   const v = c.req.header("X-Maestro-Version");
-  if (v !== undefined && v !== "2") throw new AppError("request.validation_failed");
-  return v === "2";
+  if (v !== undefined && v !== "2" && v !== "3") throw new AppError("request.validation_failed");
+  return v !== undefined;
 }
 
 export function cliOperationId(
@@ -88,31 +89,21 @@ export function strictQuery(c: Context<AppEnv>, allowed: readonly string[] = [])
 function issuingSession(c: Context<AppEnv>, config: AppConfig): string {
   const token = getCookie(c, config.session.cookieName);
   if (!token) throw new AppError("auth.session_expired");
-  return createHash("sha256").update(token).digest("hex");
+  return createHash("sha256").update(webSessionKey(token)).digest("hex");
 }
 
-export function createActivityRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
+export function createActivityRoutes(): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.post("/", async (c) => {
     strictQuery(c);
-    const context = requireCommandContext(c, "cli.grant.activity");
-    const body = await parseJsonBody(c, CliGrantActivitySchema, { strictUtf8: true });
-    const result = await service.activity(
-      c.get("tenantContext"),
-      issuingSession(c, config),
-      body.scope === "project"
-        ? { scope: "project", projectId: body.project_id, grantId: body.grant_id }
-        : { scope: "catalog", grantId: body.grant_id },
-      context
-    );
-    return result.replayed
-      ? replayResponse(c, result.responseBody, result.responseStatus)
-      : ok(c, CliGrantActivityResultSchema.parse(result.result));
+    requireCommandContext(c, "cli.grant.activity");
+    await parseJsonBody(c, CliGrantActivitySchema, { strictUtf8: true });
+    return ok(c, CliGrantActivityResultSchema.parse({ updated: false }));
   });
   return routes;
 }
 
-export function createCatalogGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
+export function createCatalogGrantRoutes(service: CliService): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.get("/", async (c) => {
     strictQuery(c, ["limit", "cursor"]);
@@ -129,22 +120,9 @@ export function createCatalogGrantRoutes(service: CliService, config: AppConfig)
       toPageMeta(page.nextCursor, query.limit, cursor)
     );
   });
-  routes.post("/", async (c) => {
+  routes.post("/", (c) => {
     strictQuery(c);
-    const body = await parseJsonBody(c, CliCatalogRequestSchema);
-    const outcome = await service.catalog.authorize(
-      c.get("tenantContext"),
-      issuingSession(c, config),
-      {
-        pairCode: body.pair_code,
-        ...(body.session_id !== undefined && { pairSessionId: body.session_id }),
-        projectIds: body.project_ids
-      },
-      requireCommandContext(c, "cli.catalog.authorize")
-    );
-    return outcome.replayed
-      ? replayResponse(c, outcome.responseBody, outcome.responseStatus)
-      : ok(c, catalogResource(outcome.result), 201);
+    throw new AppError("cli.scope_denied");
   });
   routes.post("/:id/revoke", async (c) => {
     strictQuery(c);
@@ -218,14 +196,20 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
     const projectId = resourceId(c.req.param("projectId"));
     const sessionDigest = issuingSession(c, config);
     const body = await parseJsonBody(c, CliGrantRequestSchema);
+    if (body.period && c.req.header("X-Maestro-Version") !== "3")
+      throw new AppError("request.validation_failed");
     const outcome = await service.create(
       c.get("tenantContext"),
       sessionDigest,
       {
         projectId,
         pairCode: body.pair_code,
+        ...(body.session_id &&
+          versioned(c) &&
+          c.req.header("X-Maestro-Version") === "3" && { shared: true as const }),
         ...(body.session_id !== undefined && { pairSessionId: body.session_id }),
         ...(body.expected_grant_id !== undefined && { expectedGrantId: body.expected_grant_id }),
+        ...(body.period && { period: body.period }),
         question: body.question,
         materials: body.materials,
         allow: body.allow,
@@ -273,6 +257,20 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
       grantId: resourceId(c.req.param("grantId"))
     })
   );
+  routes.post("/:projectId/cli-grants/:grantId/extend", async (c) => {
+    strictQuery(c);
+    const body = await parseJsonBody(c, CliGrantExtendSchema);
+    const outcome = await service.extend(
+      c.get("tenantContext"),
+      resourceId(c.req.param("projectId")),
+      resourceId(c.req.param("grantId")),
+      body.expected_expires_at,
+      body.expires_at,
+      requireCommandContext(c, "cli.grant.extend")
+    );
+    if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    return ok(c, grantResource(outcome.result));
+  });
   routes.post("/:projectId/cli-grants/:grantId/revoke", async (c) => {
     strictQuery(c);
     const projectId = resourceId(c.req.param("projectId"));

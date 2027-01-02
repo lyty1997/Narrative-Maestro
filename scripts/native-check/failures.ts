@@ -165,7 +165,7 @@ export async function failures(row: Registration, cwd: string, run: RunScenario)
         throw new Error("未知结果期间收到了无关请求");
       }
     });
-    assert.deepEqual(received, ["submit", "receipt", "status"]);
+    assert.deepEqual(received, ["submit", "receipt", "status", "status"]);
     const answers = output.trimEnd().split("\n");
     assert.ok(
       answers.length === 7 &&
@@ -175,5 +175,28 @@ export async function failures(row: Registration, cwd: string, run: RunScenario)
         answers[6]?.includes(allowed.grant_id)
     );
   }
+  // 只在原件已经到达后撤权，确认受限内容没有到达输出。
+  const observed: string[] = [];
+  const late = await run({
+    row,
+    cwd,
+    status: 1,
+    input: lines([status, { op: "context" }]),
+    handle: (cmd, binding) => {
+      observed.push(cmd.op);
+      if (observed.length === 1) return { data: { ...allowed, binding } };
+      if (cmd.op === "context")
+        return {
+          data: {
+            basis_id: common.basis_id,
+            question: "在途",
+            materials: [{ ...allowed.materials[0], text: "不得交付" }]
+          }
+        };
+      return { status: 401, error_code: "cli.grant_invalid" };
+    }
+  });
+  assert.deepEqual(observed, ["status", "context", "status"]);
+  assert.ok(late.endsWith('{"error_code":"cli.grant_invalid"}\n') && !late.includes("不得交付"));
   console.log("断线、旧协议、声明和操作号失配均停止，500 和 503 仅按原号核对，未重投");
 }

@@ -40,7 +40,6 @@ import {
 import { versionInUse } from "../native/version-use.ts";
 import { runChild, system, win, type Shell } from "./process.ts";
 import { checkHelloProjection } from "./hello.ts";
-import { checkReminderWindow } from "./reminders.ts";
 import { independentTrials } from "./independent.ts";
 import { loopback } from "./pair.ts";
 import { writing } from "./writing.ts";
@@ -72,7 +71,7 @@ function build(number: string): string {
   const bundle = manifest.parse(JSON.parse(readFileSync(join(destination, "manifest.json"), "utf8")));
   assert.equal(bundle.version, number);
   assert.equal(releaseFiles(bundle).includes(windowsStore), win);
-  assert.equal(releaseFiles(bundle).includes(windowsReminder), win);
+  assert.equal(releaseFiles(bundle).includes(windowsReminder), false);
   assert.equal(releaseFiles(bundle).includes(windowsUse), win);
   if (win) {
     const older = {
@@ -85,7 +84,7 @@ function build(number: string): string {
       notice,
       windowsStore
     ]);
-    const previous = { ...older, [windowsReminder]: bundle.files[windowsReminder] };
+    const previous = { ...older, [windowsReminder]: bundle.files[client] };
     assert.deepEqual(releaseFiles(manifest.parse({ ...bundle, files: previous })), [
       client,
       notice,
@@ -94,7 +93,7 @@ function build(number: string): string {
     ]);
     assert.equal(
       manifest.safeParse({ ...bundle, files: { ...older, [windowsUse]: bundle.files[windowsUse] } }).success,
-      false
+      true
     );
     assert.equal(
       manifest.safeParse({ ...bundle, files: { ...previous, [windowsUse]: bundle.files[client] } }).success,
@@ -112,8 +111,7 @@ function current(number: string) {
   const row = readRegistration(root);
   assert.ok(row);
   if (win) assert.equal(fileHash(join(dirname(row.path), windowsStore)), row.package.files[windowsStore]);
-  if (win)
-    assert.equal(fileHash(join(dirname(row.path), windowsReminder)), row.package.files[windowsReminder]);
+  if (win) assert.ok(!existsSync(join(dirname(row.path), windowsReminder)));
   assert.equal(row.path, installPath(realpathSync.native(root), number));
   assert.equal(fileHash(row.path), row.package.files[client]);
   return row;
@@ -215,7 +213,6 @@ async function check(): Promise<void> {
     assert.ok(installed.includes("连接另一台电脑"));
     const row = current(first);
     assert.equal(row.entry.target, null);
-    if (win) checkReminderWindow(temp, cwd, row);
     writeFileSync(config, "我的设置");
     for (const shell of shells) {
       await offline(first, shell);
@@ -300,6 +297,9 @@ async function check(): Promise<void> {
       const originalFiles = Object.fromEntries(
         Object.entries(prior.package.files).filter(([name]) => name !== windowsUse)
       );
+      const legacyWindow = join(dirname(prior.path), windowsReminder);
+      copyFileSync(prior.path, legacyWindow);
+      originalFiles[windowsReminder] = fileHash(legacyWindow);
       const older = manifest.parse({ ...prior.package, files: originalFiles });
       const marker = join(dirname(prior.path), windowsUse);
       // 模拟升级已安装的第一版提醒。即使用户在旧版目录里自行创建同名文件也不探测或接管。

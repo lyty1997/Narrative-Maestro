@@ -15,6 +15,7 @@ describe("Gitea 测试资源", () => {
       [],
       ["-t", "outline"],
       ["CHAPTER-PUBLISH-E2E"],
+      ["web-writer-pause-e2e.test.ts"],
       ["tests/db-integration/writer-generate-e2e.test.ts:35"],
       ["--exclude", "**/writer-generate-e2e.test.ts"],
       ["outline-schema", "writer-generate"]

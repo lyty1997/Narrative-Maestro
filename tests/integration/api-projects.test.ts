@@ -259,6 +259,19 @@ function writeHeaders(idempotencyKey?: string): Record<string, string> {
   }
   return h;
 }
+it.each(["GET", "POST"])("未配置设置码管理员时 %s 仍返回不可用的标准错误且不缓存", async (method) => {
+  const app = buildApp();
+  const response = await app.request("/api/v1/account/author-setup", {
+    method,
+    headers: method === "GET" ? readHeaders : writeHeaders(),
+    ...(method === "POST" && { body: "{}" })
+  });
+  expect(response.status).toBe(404);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("content-type")).toContain("application/json");
+  expect(await response.json()).toMatchObject({ error_code: "auth.author_setup_unavailable" });
+});
+
 const CREATE_BODY = JSON.stringify({
   title: "我的书",
   template_id: "xuanhuan",

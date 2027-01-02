@@ -9,6 +9,9 @@
 import * as React from "react";
 import { useCallback, useEffect, useRef } from "react";
 
+import { isWorkbench } from "../../api/workbench.ts";
+import { CatalogAssistant } from "../cli/catalog-assistant.tsx";
+import { LogoutButton } from "../auth/components.tsx";
 import { useAppRouter } from "../../api/navigation.ts";
 import { presentProjectStatus } from "../../api/statuses.ts";
 import { AppState } from "../../ui/app-state.tsx";
@@ -77,7 +80,7 @@ function ProjectCard({
       <a
         aria-label={`打开作品：${project.title}`}
         className={styles["projectLink"]}
-        href={projectInspirationPath(project.id)}
+        href={(isWorkbench() ? "#" : "") + projectInspirationPath(project.id)}
       >
         <span className={styles["projectAccent"]} aria-hidden="true" />
         <span className={styles["projectBody"]}>
@@ -325,6 +328,18 @@ export function ProjectsHub({
     throw new Error("ProjectsHub 只能在 authenticated AuthGate 内渲染");
   }
   return (
-    <AuthenticatedProjectsHub accountAction={accountAction} timeZone={auth.state.session.user.timezone} />
+    <AuthenticatedProjectsHub
+      accountAction={
+        isWorkbench() ? (
+          <>
+            <CatalogAssistant />
+            <LogoutButton />
+          </>
+        ) : (
+          accountAction
+        )
+      }
+      timeZone={auth.state.session.user.timezone}
+    />
   );
 }

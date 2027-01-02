@@ -8,6 +8,7 @@ import { createHash, createPublicKey } from "node:crypto";
 import type { z } from "zod";
 import {
   DEVICE_BYTES,
+  parseUniqueJson,
   DeviceRequestSchema,
   DeviceAnswerSchema,
   SshPublicKeySchema,
@@ -30,28 +31,9 @@ export interface Transfer<T> {
   sha256: string;
   data: T;
 }
-function members(raw: string): number {
-  let count = 0,
-    quoted = false;
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw[i];
-    if (quoted && c === "\\") {
-      i++;
-      continue;
-    }
-    if (c === '"') quoted = !quoted;
-    else if (!quoted && c === ":") count++;
-  }
-  return count;
-}
-
-// JSON.parse 丢掉重复键。语法通过后比较字符串外的成员总数，
-// 包含嵌套入口和转义等价的键。原始字节从不按解析结果重新编码后算摘要。
-function uniqueObject<T>(raw: string, schema: z.ZodType<T>): T {
-  const parsed: unknown = JSON.parse(raw);
-  const data = schema.parse(parsed);
-  if (members(raw) !== members(JSON.stringify(parsed))) throw new Error("含有重复字段");
-  return data;
+// 原始字节从不按解析结果重新编码后算摘要。
+export function uniqueObject<T>(raw: string, schema: z.ZodType<T>): T {
+  return schema.parse(parseUniqueJson(raw));
 }
 
 export function transfer<T>(input: string | Buffer, schema: z.ZodType<T>): Transfer<T> {

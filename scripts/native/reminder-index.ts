@@ -115,6 +115,22 @@ export class ReminderIndex {
       ) ?? []
     );
   }
+  // 版本升级不换委托。仅移除原安装且原入口所有的提醒，不接管同用户的调度进程。
+  retireInstallation(row: Registration): void {
+    const root = dirname(dirname(row.path)),
+      owner = ownerOf(row);
+    this.access((local) => {
+      let removed = false;
+      for (const id of local.sessions()) {
+        const job = local.get(id, record);
+        if (job?.owner === owner && job.root === root) {
+          local.remove(id);
+          removed = true;
+        }
+      }
+      if (removed && !local.sessions().length) local.remove("start");
+    });
+  }
   update(job: Schedule, until: string): boolean {
     return (
       this.access((local) => {

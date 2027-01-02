@@ -4,6 +4,7 @@
  * 文件摘要：编排 Auth epoch capability、auth/me 对账、session 资源清理与外部 Tab reload。
  */
 
+import { isWorkbench, onWorkbenchDisconnect, WorkbenchDisconnectedError } from "../../api/workbench.ts";
 import {
   AuthMeResponseSchema,
   createUuidV7,
@@ -15,6 +16,8 @@ import {
   AuthEpochChangedError,
   AuthEpochUnavailableError,
   AuthTransitionSupersededError,
+  logoutReason,
+  type AuthLogoutReason,
   type AuthEpochCoordinator,
   type AuthEpochMarker,
   type AuthTransitionCapability,
@@ -26,7 +29,8 @@ import { ApiClientContractError, ApiError, type RequestContext } from "../../api
 import { qk } from "../../api/query-keys.ts";
 import type { SessionQueryClientOwner } from "../../api/session-query-client.ts";
 import {
-  DevCredentialsSchema,
+  LocalLoginSchema,
+  BrowserCredentialsSchema,
   fetchCurrentAuthSession,
   reconcileCurrentAuthSession,
   submitDevLogin,
@@ -73,7 +77,7 @@ export interface AuthSessionController {
   login(credentials: unknown): Promise<void>;
   logout(): Promise<void>;
   resumeLogin(): Promise<void>;
-  resumeLogout(): Promise<void>;
+  resumeLogout(confirmation?: "confirm_legacy"): Promise<void>;
   handleSessionExpired(error: unknown): Promise<void>;
   registerCheckpointConsumer(consumer: AuthTransitionCheckpointConsumer): () => void;
   registerMemoryConsumer(consumer: AuthTransitionMemoryConsumer): () => void;
@@ -127,9 +131,13 @@ function settledSession(input: unknown): Readonly<AuthMeResponse> {
   });
 }
 
-function pendingMarkerError(kind: AuthTransitionKind): AuthReconcileContractError {
+function pendingMarkerError(reason: AuthLogoutReason | undefined): AuthReconcileContractError {
   return new AuthReconcileContractError(
-    kind === "login" ? "检测到未收敛的登录；只能继续 auth/me 对账" : "检测到未收敛的退出；只能继续幂等 logout"
+    reason === "legacy"
+      ? "旧版无法区分退出和登录过期，请确认是否退出并收回授权"
+      : reason === "logout"
+        ? "上次退出尚未确认，请继续原来的退出操作"
+        : "需要重新核对登录状态"
   );
 }
 
@@ -149,12 +157,12 @@ export function createAuthSessionController(
   let startPromise: Promise<void> | undefined;
   let activeAuthOperation: Promise<void> | undefined;
   let pendingKind: AuthTransitionKind | undefined;
-  let pendingLogoutReason: "logout" | "session_expired" = "logout";
   let ownedEpochId: UUIDv7 | undefined;
   let initializingCoordinator = true;
   let stopped = false;
   let unsubscribeInvalidated: (() => void) | undefined;
   let unsubscribeSessionExpired: (() => void) | undefined;
+  let unsubscribeDisconnect: (() => void) | undefined;
   const lifetime = new AbortController();
   const listeners = new Set<() => void>();
   const managedOperations = new Set<Promise<unknown>>();
@@ -167,7 +175,7 @@ export function createAuthSessionController(
   };
 
   const transition = (event: AuthSessionEvent): void => {
-    if (stopped) return;
+    if (stopped || (state.kind === "fatal" && state.error instanceof WorkbenchDisconnectedError)) return;
     const next = reduceAuthSessionState(state, event);
     if (next === state) return;
     state = next;
@@ -284,7 +292,7 @@ export function createAuthSessionController(
           : {
               type: "begin_logout",
               epochId: marker.epoch_id,
-              reason: pendingLogoutReason
+              reason: logoutReason(marker) ?? "legacy"
             }
       );
       void ensureIsolation(marker.epoch_id);
@@ -348,7 +356,7 @@ export function createAuthSessionController(
   const reconcileLogout = async (
     capability: AuthTransitionCapability,
     context: RequestContext,
-    reason: "logout" | "session_expired"
+    reason: AuthLogoutReason
   ): Promise<void> => {
     try {
       const session = await gateway.reconcile(context, capability);
@@ -367,7 +375,7 @@ export function createAuthSessionController(
       if (isOwnershipLoss(error)) throw error;
       if (isAuthContractFailure(error)) throw error;
       if (isSessionExpired(error)) {
-        cacheAnonymous(capability, reason === "logout" ? "logout" : "session_expired");
+        cacheAnonymous(capability, reason === "session_expired" ? "session_expired" : "logout");
         return;
       }
       transition({ type: "logout_pending", epochId: capability.epochId, reason, error });
@@ -421,28 +429,34 @@ export function createAuthSessionController(
 
   const performLogout = async (
     epochId: UUIDv7 | undefined,
-    reason: "logout" | "session_expired",
-    skipLifecycle: boolean
+    reason: AuthLogoutReason,
+    confirmation?: "confirm_legacy"
   ): Promise<void> => {
     pendingKind = "logout";
-    pendingLogoutReason = reason;
     const context = operationContext(createTraceId());
     const operation = async (capability: AuthTransitionCapability): Promise<void> => {
-      if (capability.kind !== "logout") throw new AuthTransitionSupersededError();
+      if (capability.kind !== "logout" || capability.logoutReason !== reason)
+        throw new AuthTransitionSupersededError();
       ownedEpochId = capability.epochId;
       if (epochId !== undefined) {
         transition({ type: "begin_logout", epochId: capability.epochId, reason });
       }
       await ensureIsolation(capability.epochId);
-      if (state.kind !== "logout_transitioning" || state.epochId !== capability.epochId) {
+      capability.assertOwned();
+      if (
+        state.kind !== "logout_transitioning" ||
+        state.epochId !== capability.epochId ||
+        state.reason !== reason
+      ) {
         throw new AuthTransitionSupersededError();
       }
-      if (!skipLifecycle) {
+      if (reason !== "session_expired") {
         try {
           await gateway.logout(context, capability);
         } catch (error: unknown) {
           if (isOwnershipLoss(error)) throw error;
-          if (!isSessionExpired(error)) {
+          // 工作台丢失引用也会变成匿名，不能据此证明原登录已撤权。
+          if (isWorkbench() || !isSessionExpired(error)) {
             transition({
               type: "logout_pending",
               epochId: capability.epochId,
@@ -458,13 +472,13 @@ export function createAuthSessionController(
 
     try {
       if (epochId === undefined) {
-        await coordinator.runTransition("logout", operation);
+        if (reason === "legacy") throw new AuthTransitionSupersededError();
+        await coordinator.runTransition(reason, operation);
       } else {
-        await coordinator.resumeTransition(epochId, operation);
+        await coordinator.resumeTransition(epochId, operation, confirmation);
       }
     } finally {
       pendingKind = undefined;
-      pendingLogoutReason = "logout";
       ownedEpochId = undefined;
     }
   };
@@ -490,6 +504,15 @@ export function createAuthSessionController(
   };
 
   const boot = async (): Promise<void> => {
+    unsubscribeDisconnect = onWorkbenchDisconnect(() => {
+      if (stopped || lifetime.signal.aborted) return;
+      // 遮罩卸载编辑器前同步截取可恢复内容，随后清空业务内存。不改认证标记，不发注销。
+      void ensureIsolation(createTraceId());
+      const error = new WorkbenchDisconnectedError();
+      lifetime.abort(error);
+      failClosed(error);
+    });
+    if (state.kind === "fatal") return;
     unsubscribeInvalidated = coordinator.subscribeInvalidated(handleInvalidation);
     try {
       await coordinator.start();
@@ -520,7 +543,8 @@ export function createAuthSessionController(
         type: "resume_pending",
         epochId: marker.epoch_id,
         transitionKind: marker.kind,
-        error: pendingMarkerError(marker.kind)
+        reason: logoutReason(marker),
+        error: pendingMarkerError(logoutReason(marker))
       });
       return;
     }
@@ -578,7 +602,7 @@ export function createAuthSessionController(
 
     login(credentials): Promise<void> {
       if (state.kind !== "anonymous" || stopped) return Promise.resolve();
-      const parsed = DevCredentialsSchema.safeParse(credentials);
+      const parsed = (isWorkbench() ? BrowserCredentialsSchema : LocalLoginSchema).safeParse(credentials);
       if (!parsed.success) {
         transition({
           type: "login_validation_failed",
@@ -591,7 +615,7 @@ export function createAuthSessionController(
 
     logout(): Promise<void> {
       if (state.kind !== "authenticated" || stopped) return Promise.resolve();
-      return runExclusive(() => performLogout(undefined, "logout", false));
+      return runExclusive(() => performLogout(undefined, "logout"));
     },
 
     resumeLogin(): Promise<void> {
@@ -600,17 +624,18 @@ export function createAuthSessionController(
       return runExclusive(() => performResumeLogin(epochId));
     },
 
-    resumeLogout(): Promise<void> {
+    resumeLogout(confirmation?: "confirm_legacy"): Promise<void> {
       if (state.kind !== "logout_pending" || stopped) return Promise.resolve();
       const { epochId, reason } = state;
-      return runExclusive(() => performLogout(epochId, reason, false));
+      if ((reason === "legacy") !== (confirmation === "confirm_legacy")) return Promise.resolve();
+      return runExclusive(() => performLogout(epochId, reason, confirmation));
     },
 
     handleSessionExpired(): Promise<void> {
       if (stopped) return Promise.resolve();
       if (activeAuthOperation !== undefined) return activeAuthOperation;
       if (state.kind !== "authenticated") return Promise.resolve();
-      return runExclusive(() => performLogout(undefined, "session_expired", true));
+      return runExclusive(() => performLogout(undefined, "session_expired"));
     },
 
     registerCheckpointConsumer(consumer): () => void {
@@ -626,6 +651,7 @@ export function createAuthSessionController(
     stop(): void {
       if (stopped) return;
       stopped = true;
+      unsubscribeDisconnect?.();
       unsubscribeSessionExpired?.();
       unsubscribeInvalidated?.();
       lifetime.abort(new AuthEpochChangedError("AuthSessionController 已停止"));

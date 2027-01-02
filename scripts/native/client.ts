@@ -6,13 +6,17 @@
 
 import { cliExecutorLabel } from "@narrative-maestro/shared";
 import { dirname } from "node:path";
+import { manageDesktop, workbenchProcess } from "./desktop-home.ts";
+import { desktop } from "./desktop.ts";
 import { homedir } from "node:os";
 import { skillState } from "./skill-files.ts";
 import { connectionFiles, sshProgram } from "./ssh.ts";
 import { installed, inspect } from "./files.ts";
 import { independent } from "./independent.ts";
+import { serveWriting } from "./mcp.ts";
+import { skillTargets, skillView } from "./skill-choice.ts";
+import { hosts, hostState } from "./mcp-hosts.ts";
 import { foreground } from "./foreground.ts";
-import { acceptReminder } from "./reminder-launch.ts";
 import { versionNumber, windowsUse, type Registration } from "./package.ts";
 import { holdVersion } from "./version-use.ts";
 
@@ -43,6 +47,8 @@ async function main(args: string[]): Promise<number> {
       use = holdVersion(current);
     }
   } catch {
+    if (process.platform === "win32" && !args.length)
+      return desktop("unregistered", () => Promise.reject(new Error()));
     if (jsonl && !connected) console.log(JSON.stringify({ error_code: "cli.grant_invalid" }));
     console.error("入口未配置或安装内容与登记不符，请核对本机安装。");
     return 2;
@@ -61,15 +67,26 @@ async function run(
   connected: boolean,
   jsonl: boolean
 ) {
-  if (!args.length) {
-    const reminder = await acceptReminder(args);
-    if (reminder !== undefined) return reminder;
+  if (process.platform === "win32") {
+    if (!args.length) return manageDesktop(current);
+    if (args.length === 1 && args[0] === "__workbench") return workbenchProcess(current);
   }
+  if (args.length === 1 && args[0] === "mcp") return serveWriting(current);
   if (!diagnose && !connected) return independent(current, jsonl ? args.slice(0, -1) : args, jsonl);
   const { entry } = current;
   if (diagnose) {
+    console.log("设备配对 v2 · 共享分次业务 v3");
+    for (const host of hosts) console.log(host, "MCP", hostState(current, host));
     console.log("已登记入口", cliExecutorLabel(entry.assistant));
     const skill = skillState(homedir(), current);
+    for (const host of skillTargets(current)) {
+      if (host === entry.assistant || !current.skill_copies?.[host]) continue;
+      console.log(
+        host,
+        "Skill",
+        skillState(homedir(), skillView(current, host)) === "owned" ? "已核对" : "未核对"
+      );
+    }
     console.log(
       skill === "owned"
         ? "官方 Skill 文件与登记入口一致。助手是否自动选中还需在宿主核对。"
@@ -90,9 +107,7 @@ async function run(
   }
   if (!entry.target || diagnose) {
     if (!entry.target)
-      console.error(
-        "请在安装程序中指定本机写作机。连接另一台电脑，请先在写作机“设置 → 外部助手 → 添加电脑”核对准备步骤。"
-      );
+      console.error("在写作机网页点「连接新电脑」，然后由本人在本机终端运行 narrative-maestro auth。");
     return diagnose ? 0 : 2;
   }
   console.error("仅授权必要内容，助手宿主可能保留记录或将输入发送给模型。");

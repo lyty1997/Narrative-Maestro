@@ -4,7 +4,7 @@
  * 文件摘要：用真实原生帧对接受信测试入口，签名只由隔离标准密钥产生，不代表本人已通过验证。
  */
 
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, it, expect } from "vitest";
@@ -35,11 +35,11 @@ afterAll(async () => {
 });
 
 it.each(["project", "catalog"] as const)(
-  "%s 以原生帧和真实数据库核对取消、旧截止、回执丢失与签名保真",
+  "%s 以历史原生帧和真实数据库核对取消、旧截止、回执丢失与签名保真",
   async (scope) => {
     const g = await setup(f, scope, { mode: "foreground" });
     await g.shift();
-    const root = mkdtempSync(join(tmpdir(), "nm-native-renew-"));
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "nm-native-renew-")));
     const controller = new AbortController();
     const secret = Buffer.from(g.p.identity.proof, "base64url");
     try {
@@ -90,7 +90,8 @@ it.each(["project", "catalog"] as const)(
             expect(frame.proof === g.p.identity.proof).toBe(true);
             if (frame.op === "status") expect(frame.payload).toEqual({ for_renewal: true });
             calls.push(frame.op);
-            const result = await g.send(frame);
+            expect((await g.live(frame)).status).toBe(400);
+            const result = await g.historical(frame);
             if (lose && frame.op === "renew.confirm" && result.status === 200) throw new Error("回执丢失");
             return Buffer.from(JSON.stringify(result.body));
           },

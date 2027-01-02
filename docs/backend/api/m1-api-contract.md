@@ -665,7 +665,8 @@ interface UsagePayload {
   usage_event_id: UUIDv7;          // 对应已提交的 llm_usage_events.id
   attempt_no: number;              // 单次 Gateway 逻辑调用内从 1 递增；同 task 的 same-key reclaim 可重新从 1 开始
   attempt_status: "succeeded" | "failed" | "partial_failed";
-  provider: "mock" | "deepseek" | "kimi" | "glm";
+  // local 表示写作机上的本机推理，保留实际模型和用量。
+  provider: "mock" | "local" | "deepseek" | "kimi" | "glm";
   model_used: string;
   input_tokens: number;
   output_tokens: number;
@@ -1770,7 +1771,7 @@ logical operation，分别创建新的 `chapter.generate:<uuidv7>` 与 task；pa
 
 唤醒或重放**服务端已持久化**的 Reviewer textual request。正常审核由 Writer/publish/revert 进入 REVIEWING 的同一事务写
 `review.auto_requested` 后由 AutoReviewCoordinator 自动触发；M1 浏览器不显示“开始审核”按钮，也不生成 review key。
-M1 只跑 textual 轮，structural 留 M2。
+M1 只跑 textual 轮，structural 留 M2。 M1b 起该轮同样须核实完整候选及证据。唤醒只触发前置检查，不直接派发。涉及作者权限和旧请求时遵循[送审与执行分离](../services/auto-review-spec.md#送审请求与执行分离)。
 
 **Headers**：`Idempotency-Key`、`X-CSRF-Token`。
 
@@ -2735,7 +2736,7 @@ M1 API 相关任务完成时必须满足：
 
 本节各表及 §10.1 定义的状态码增补 §9。另有 `409 review.recovery_stale`、`409 review.reconciliation_required`、`429 review.retry_limited` 和 `429 quota.monthly_token_limit_reached`。冷却返回最早可重试时间，月度额度指出输入或输出。项目月度上限沿用 `quota.project_monthly_cost_limit_reached`。无有效价格或账本不可用停止外发。材料归属、重放冲突、文件与版本、内容安全仍先用原有准确错误，未知状态不得映射为成功。新旧客户端都只显示可翻译的原因和安全查询编号。支付前提见[费用保护](../../cross-cutting/quota-billing.md)。
 
-### 10.7 本机外部协作（#348，接口已确认）
+### 10.7 本机外部协作（#348，原接口已确认）
 
 > 下列条目描述原本机接口和主会话。自[单书交接和委托绑定](#单书交接和委托绑定)起为已确认的增量，按[子项](../../implementation-plan.md#348-m1-增补验收)分别验收。
 
@@ -2763,8 +2764,8 @@ M1 API 相关任务完成时必须满足：
 
 | 接口及操作 | 输入、结果和边界 |
 |---|---|
-| 网页 `POST /api/v1/cli-catalog-grants`、`POST /api/v1/cli-catalog-grants/{id}/revoke` | `cli.catalog.authorize` 必填 pair_code 与非空 project_ids（本人当前租户内的 UUID 数组，去重），可勾选当前全部。返回授权 ID 与到期时间。网页 GET /api/v1/cli-catalog-grants 仅列本人授权、范围、状态与到期时间，供重登后撤回。`cli.catalog.revoke` 撤回指定书目许可。书目与单书分别配对，复用原码拒绝 |
-| `GET X/projects`、`GET X/projects/{project_id}` | list、search（可选 q，非空标题子串）、show。仅返回获准且仍可见的 project_id、title、updated_at。无书目权时单书许可仅见本书。未知或越界 ID 统一 404 cli.resource_not_found，不泄露全库总数 |
+| 旧网页 `/api/v1/cli-catalog-grants`（迁移） | 停止新增，旧键重放不重新赋权。保留本人查看旧记录和撤回，旧书目证明不得读取新列表或作品。旧服务不得静默回退成全库可见 |
+| `GET X/projects`、`GET X/projects/{project_id}` | 单书通道只核验本书的 project_id、title、updated_at。未知或越界 ID 统一 404 cli.resource_not_found，不泄露全库总数。新 MCP 清单聚合见下文 |
 | 扩展 `POST P/cli-grants` | 可选 director_chat 布尔值，默认 false。可选 history_message_ids 为经本人预览的完整问答 ID 数组，默认空。可单独只读历史。允许对话即共享本次授权内的外部问答，不自动开放其他历史、站内新消息、稿件或提交种类 |
 | `GET X/director/history` | 按主会话 sequence 分页，返回允许的成对消息（id、role、content、sequence、reply_to_message_id、来源）、当前 conversation_revision 及本授权待答问题或空。仅读取，不返回隐藏提案、提示词和旁路线程。网页原 GET P/director/messages 的扩展读取返回来源，旧协议保持字段兼容 |
 | `POST X/director/turns` 或网页 `POST P/cli-grants/{id}/director/turns` | `cli.director.chat` 需要对话权、basis_id、expected_revision（非负整数，空会话为 0）、client_message_id（UUID）、content（沿用 §7.3 作者问题限制）。返回 turn_id、原问题和会话版本。网页明确选择外部助手，CLI 仅传作者实际提出的问题。授权时的问题不会自动发出 |
@@ -2776,15 +2777,42 @@ M1 API 相关任务完成时必须满足：
 
 **#541、#542 的委托契约。** 本节到「多 Agent 署名增量」覆盖 §10.7 上述本机基线的对应行为。所有新字段严格解析，ID 为 UUID，时间为服务端 UTC。网页沿用登录、CSRF（防止其他网站代发写入）、追踪、幂等键和错误封套。CLI 不能签发作品权限。租户、作者、原登录由写作机解析。登记设备、临时委托和单书授权分层，见[数据 §8.1](../data/data-model.md#委托与交接增量)。
 
+**#348 按书共享，v2 与 v3 分工已确认。** 保留 v2 设备登录和受限传输，在同一专用通道用 `v:3` 明确区分新分次业务。下表及后文的 v2 字段、旧署名校验仅适用于旧委托和前台。禁止协商失败后把旧授权当作共享、自动降级或把新请求投到旧路径。M1 不新增公网端点。
+
+| 阶段 | 新分次契约 |
+|---|---|
+| 设备与账号 | 由已登录本人在写作机确认该设备对应的工作空间及账号。自建版用设备码登记时核验的用户和租户确认设备归属，同一实例下一个登记仅对应一份账号和工作空间。登记不保存登录令牌，作品授权绑定批准当次网页登录。旧登记缺少可核验归属时须先由本人重新确认。业务帧不接受服务地址、设备、租户、用户或配置覆盖 |
+| 申请 | 使用受限帧 `{v:3,op,session_id,proof,payload}`，沿用 v2 长度、格式、时限及错误封套。`pair.begin` 的 payload 严格为 `{pair_code,mode:"independent"}`。原生层新建会话及证明，返回 `{session_id,pair_code,pending_until}`，沿用 10 分钟待批期限。服务端锁定已核验的设备与配置归属。未授权只可核对本申请，无作品权限 |
+| 网页 | 新网页用 `X-Maestro-Version: 3` 预览和批准。预览以同一账号、租户、设备登记匹配申请，返回 `{session_id,device_name,mode,sharing:"device",pending_until}`。明确同配置所有调用方可用。沿用原授权 POST、材料选择、单书 `expected_grant_id` 和幂等键。旧网页不能批准新码。授权列表与状态的共享 binding 用 `sharing:"device"` 代替助手字段。新网页对旧记录仍展示原绑定类型 |
+| 业务 | 本地单次 JSONL 帧以公开 `session_id` 选择原委托，或在本地传 `scope:"project"` 与 `project_id` 由当前配置唯一解析。两种选择方式互斥，本地选择字段不混入业务 payload，原业务所需字段照旧。线上只在顶层传一次会话号。设备来自连接，证明在原生层附加。写作机按原会话查回唯一单书授权，复核授权周期与撤销状态、租户、用户、设备、成员关系及期限。原有业务参数不扩权。材料、问题、版本、历史和回执逐项校验所属范围。不得借另一书的操作号查回 |
+| 续用与退出 | 换助手不产生申请，不改变授权、依据、原截止。首次获准后的 v3 `status` 提供原授权的 `scope`、`grant_id` 和单书的 `project_id` 以建立本地索引，不枚举其他分享。退出沿用原操作和限制，按原版本及同一委托验证。退出仅结束该份共享。前台、旧专属和新共享凭据互不通用 |
+| 失败 | 未知字段或非法枚举沿用 `400 request.validation_failed`。原配置或授权不匹配沿用 `401 cli.grant_invalid`，不返回其他租户或作品详情。替换竞争沿用 `409 cli.handoff_changed`。不支持新版本时客户端明确提示升级，禁止隐式重试其他版本 |
+
+同一租户、用户和作品的权限替换才做[交接事务](../data/repository-and-transaction-contract.md#8-service-facade)，包括设备、模式或范围变化。新周期记录签发来源，原网页登录自然过期不终止该周期，主动注销按下文撤销。 M1b 起，同书仍有收尾任务时，换发须本人明确同意，除 `expected_grant_id` 指向原行外还须传 `expected_finishing_tasks:[{task_id,generation}]`，为网页刚核实的完整非空集合。未确认、集合或授权变化均返回 `409 cli.handoff_changed`，重新核对。取消旧任务、释放对应独占和换发同事务完成。无收尾任务省略该字段。
+
+**v3 兼容命令的作品详情选择（已确认）。** `project.show` 允许用原 `session_id` 和目标 `project_id` 核对作品，也允许用 `scope:"project"` 和唯一的 `project_id` 在当前配置中解析有效委托，再以同一编号查询详情。选择字段不进入线上命令，详情查询所需的业务编号仍须保留。缺少编号、重复字段、混用选择方式或无法确认唯一委托时停止。写作机仍按原委托核对作品归属。其他命令、旧版 v2 和 MCP 均沿用原契约。
+
+**旧版 v2 兼容契约。** 下表只描述 v2。原 `entry_id`、`assistant` 与申请一致，逐次核对设备、入口、会话与原证明。旧模式保持原限制，不允许只凭公开编号重接。
+
 | 入口 | 输入与成功结果 | 限制 |
 |---|---|---|
 | 写作机专用通道 `pair.begin` | v2 严格输入 `{session_id, entry_id, assistant, pair_code, mode}`。mode 为 `foreground` 或 `independent`。返回 `{session_id, pair_code, pending_until}` | 设备来自[连接身份](../../cross-cutting/security-boundary.md#22-两台自管机器提案)，不能在消息里指定。assistant 为执行方枚举中除子代理外的四值。申请 10 分钟有效，原申请重试不延时 |
 | 网页 `POST /api/v1/cli-pair-previews` | `{pair_code}` → 200 `{session_id,device_name,assistant,pending_until}` | 已登录、校验来源、限频、不缓存，纯查询不领写入键。只显示待确认的公开信息。未知、已用、过期均不提供详情。旧版前台须单独明确选择，禁止把失效的新码当旧码 |
-| 网页原单书和书目授权 POST | 新入口带 `session_id` 及原字段。原子核对并消费同一申请。成功仍为 201，新增信息只在新版读协议返回 | 配对码、设备、入口、模式和申请一致。书目另取码，不能原码升权。旧入口不传 session_id，只可用未登记的本机码 |
+| 旧网页单书授权 POST | 新入口带 `session_id` 及原字段。原子核对并消费同一申请。成功仍为 201，新增信息只在新版读协议返回 | 配对码、设备、入口、模式和申请一致。停发书目码。旧入口不传 session_id，只可用未登记的本机码 |
 | 单书授权 POST 的交接条件 | 新网页必传 `expected_grant_id: UUID 或 null`。无旧授权传 null。成功返回新授权，产生新依据。书目不传此字段 | 比较同租户、作者、作品跨登录的实际有效授权。旧客户端省略等同仅在当前没有授权时创建。已存在或已变化时拒绝替换，重新展示当前助手和范围 |
 | 新版授权列表、授权详情和状态 | 以请求头 `X-Maestro-Version: 2` 选择，原数据增加 `binding: {session_id,device_name,assistant,mode} 或 null`。旧记录为 null | 只读本人或当前委托，未知协议拒绝。旧协议不附加字段。旧码新旧客户端均不得恢复或补签 |
 
-**#531 首次添加电脑的连接核对（2026-12-21 已确认）。** [向导](../services/agent-tools-spec.md#352-首次添加电脑)核对在下文业务帧之前独立完成。只在受限 SSH 中接受已由本机管理员预登记的实际公钥。网页、回环、助手命令与已进入业务的连接都不开放这两步。核对连接只能顺序交互一次，不能切换到业务。两步各为最大 32 KiB 的严格 UTF-8 单行对象，沿用 §1 响应、已有错误码和连接限时。
+**#348 设备登录体验及协议已确认。** 裸 `auth` 由本人执行。写作机网页只允许已登录作者以受保护的写操作开启或取消配对，状态查询不产生新码。客户端和[临时配对入口](../../cross-cutting/security-boundary.md#设备码登录)认证成功后自动交换原 v2 申请与答复，绑定本次目标、主机身份、申请及设备公钥，受限登记组件完成预登记。后续继续使用下列 `device.test` 和 `device.activate`。两步均成功才保存目标。禁止从助手 JSONL 发起设备登录。原 `pair.begin` 及作品委托接口不变。
+
+**设备登录协议增量（#348）。** 复用原 v2 设备字段和服务端受管文件。新增接口限启用本机协作的非生产写作机，不传输网页登录令牌或作品数据。
+
+- 写作机网页在原认证、CSRF、来源校验和禁止缓存下使用 `/api/v1/cli-device-pairing`。GET 查询就绪、候选私网 IPv4 与本人本次状态，不返回短码。POST 指定本机接口地址开启窗口，首次返回短码、截止、监听地址和本次编号。DELETE 指定本次编号取消。并发开启拒绝替换。原登录失效不能登记，配对结束即关闭监听。状态依次为 idle、waiting、registering、pending、connected，失败显示原因且允许重试，激活只以原设备记录为准。
+- 局域网用 [Bonjour](https://github.com/onlxltd/bonjour-service) 发现 `_nm-pair._tcp`，只播临时服务名和端点。临时监听使用固定 TCP 端口 43627，端口被占用时报告依赖不可用，禁止切换端口。发现失败可手输网页显示的私网地址与端口。单一连接按行交换 UTF-8 JSON，每帧至多 64 KiB，单次握手最多 30 秒且不得超过配对截止。只处理一次申请。独立于原受限 SSH。
+- 采用 [Serenity Kit OPAQUE](https://opaque-auth.com/) 现成实现。短码只在写作机内存中本地建立一次记录，客户端与写作机依次交换库产生的 loginRequest、loginResponse、finishLoginRequest。成功后使用库提供的会话密钥材料和标准 HKDF-SHA256 派生方向分离的密钥，用 [jose](https://github.com/panva/jose) 的紧凑 JWE（dir、A256GCM）分别保护一份申请与答复。禁止明文回退。认证完成前不处理申请。申请和答复严格解析，复核原始字节摘要、目标与设备归属，仍用固定主机身份执行 SSH 测试和激活。
+- Linux 管理员在部署时启动本机受限登记组件。组件只监听受管 Unix 套接字，校验内核对端为已配置的服务用户，仅处理固定设备登记和未激活过期清理。原 SSH 配置和 gate 摘要必须匹配。只有网页授权的短时配对可进入登记流程。组件不可用则提示管理员，禁止普通服务直接写入受管文件或代执行任意命令。
+- 服务端沿用输入错误、依赖不可用、权限及限频错误，短码失败统一提示重试，不暴露内部细节。客户端成功退出 0，输入或使用方式错误 2，依赖、认证或连接失败 1。旧版文件登录和业务帧不作协议降级路径。
+
+**#531 首次添加电脑的连接核对（2026-12-21 已确认）。** [向导](../services/agent-tools-spec.md#352-首次添加电脑)核对在下文业务帧之前独立完成。只在受限 SSH 中接受已由本机预登记的实际公钥。现行版本由本机管理员完成预登记。网页、回环、助手命令与已进入业务的连接都不开放这两步。核对连接只能顺序交互一次，不能切换到业务。两步各为最大 32 KiB 的严格 UTF-8 单行对象，沿用 §1 响应、已有错误码和连接限时。
 
 - `{v:2,op:"device.test",request_id,request_sha256,answer_sha256}` 按申请和答复各自的原始字节核对小写十六进制 SHA-256。只读回复 `{v:2,host_key}`。不得携带设备编号、入口、委托证明或其他字段。
 - 客户端核对版本和公开主机身份后，仅在原连接发送同字段的 `device.activate`。服务端复核原申请、实际公钥和启用状态，只按预登记的公开信息幂等登记设备，返回 `{activated:true}` 后关闭。客户端收到核对通过的回执才切换本机默认设置。失联可用原申请重测，禁用后不得重新激活。全程不申请委托、不发作品权限、不读书名或材料、不调模型。
@@ -2792,27 +2820,101 @@ M1 API 相关任务完成时必须满足：
 
 **v2 传输契约。** 除首次添加电脑的专用核对外，受限 SSH 的固定入口只收 UTF-8 单行帧 `{v:2,op,session_id,proof,payload}`。普通本机新版通过仅回环的 `POST X/session` 传同一帧，沿用 §2.1 的直连、来源和不缓存检查，独立校验 v2 证明，不与旧 Authorization 头混用。正式跨机入口只走受限本机通道。设备身份来自受信传输，帧不接收 device_id。proof 是原生层补入的 32 字节凭据的无填充 base64url 值，只在受保护的传输中存在，禁止记录请求体。session_id 为客户端新建 UUIDv7。表中同名参数在帧顶层只出现一次。登记时按[安全 §2.2](../../cross-cutting/security-boundary.md#22-两台自管机器提案)从 proof 核对公开码和验证摘要。旧绑定不得经新版协议恢复。
 
-- op 限 §10.7 业务动作（不含本地 exit）、pair.begin、auth.logout 以及本节列出的受限续期动作。payload 仅含原命令缺少外层字段后的参数。写入 operation_id 由首次发起方产生并保留。新版入口由绑定派生主助手声明。单帧含外层上限 4 MiB，业务数据仍守原分档。返回沿用 §1 成功与错误封套，SSH 每请求一帧，回环响应按原操作状态码。登记成功 201，查询状态、结束、挑战和续期成功 200。已登记待授权时 status 只回 `{state:"pending",pending_until}`。未绑定的业务调用返回 401。
+- op 限 §10.7 业务动作（不含本地 exit）、pair.begin、auth.logout 。payload 仅含原命令缺少外层字段后的参数。写入 operation_id 由首次发起方产生并保留。v2 入口由绑定派生主助手声明。单帧含外层上限 4 MiB，业务数据仍守原分档。返回沿用 §1 成功与错误封套，SSH 每请求一帧，回环响应按原操作状态码。登记成功 201，查询状态、结束成功 200。已登记待授权时 status 只回 `{state:"pending",pending_until}`。未绑定的业务调用返回 401。
 - 网页 v2 单书列表附 `meta.active_grant_id: UUID 或 null`，独立于当前页，按同一快照提供，确认前须能读到对应记录。原列表翻页找不到时可用 `GET P/cli-grants/{id}` 读取本人本书原授权，越权用 404。不得将当前页没有活动记录视为全书无授权。旧端遇未识别的署名应停止并提示升级，不能删去某一轮后伪装完整历史。
 - 交接先校验新申请、授权范围和版本，再按[事务 §8](../data/repository-and-transaction-contract.md#8-service-facade)比较并切换。撤旧和签新只允许一起提交。只保留已交回内容，不转移旧回执、未答问题或未选问答。新助手须按新授权重新发问。共享历史仍按原件逐对勾选。新授权失败不影响仍有效的旧授权。Codex 委派隔离子代理不经过此交接。
 
 - 新增 `409 cli.handoff_changed`（无参数），提示“这本书的授权已变化，请重新核对”。申请不匹配或过期用 `401 cli.grant_invalid`，重复消费用 `409 cli.pair_used`，版本或字段非法用 `400 request.validation_failed`。操作号冲突、原件变化、权限不足沿用 §10.7。相同创建请求重放只返回原签发事实，必须重新查列表，不再次收旧发新。
 - v2 每次操作带原委托证明，由写作机绑定至唯一授权，仍执行 X 相同的服务层校验。新增 `auth.logout` 只结束本委托，输入 `{session_id,operation_id}`，成功返回 `{ended:true}`。原证明只可核对同号结束结果，不得查询已撤回的业务回执。断线未确认显示“本机已退出，写作机是否收回尚未确认”，网页仍可收回。设备移除走独立管理通道。
 
+#### Windows 浏览器跨机工作台
+
+**#348 自部署通道修订稿，已确认。** 复用[现有页面、JSON 与流契约](../../frontend/m1-frontend-contract.md#windows-跨机工作台验收)。Windows 本地网关先占有回环端口，经已配对的固定 SSH 入口显式协商 `web.open`。仅接受 `{operation_id, origin_id, local_port}`，沿用操作号格式，`origin_id` 为每次网关启动独立生成的 16 字节随机值的小写十六进制编码，`local_port` 为实际绑定的 1024–65535 整数。两端按固定模板构造 `http://nm-<origin_id>.localhost:<local_port>`，不接收任意主机、URL、命令或上游端口。写作机从受信连接核验实例、登记、账号和空间，只返回 `{channel_id}`，不再下发 `site_host`。通道号仅定位当前代次，不能作登录凭据。未知字段或未协商能力拒绝，不回退普通 SSH。工作台不依赖作品申请或任何委托。
+
+**应用流。** 设备入口只允许绑定当前通道的固定 Web 流，经专用套接字按清单处理作者页面、静态资源、登录、API 与 SSE。每请求独立流，关联原请求号、方法、已登记相对路由、允许的头和有限请求体。回送原状态、允许响应头、正文或逐段事件。保留原请求大小、取消、追踪、事件游标及错误封套。任一层断开即取消对应流，未明写操作查原号。不允许客户端注入身份、Host 转发、外部重定向、任意代理或管理用途。SSH 断开使该代次失效，恢复创建新通道，不继承旧视图或会话引用。
+
+**作者会话适配。** 由同源 SharedWorker 复用现有请求清单，只处理白名单业务请求，不提供任意 fetch 或会话导出。按 [Fetch 凭据语义](https://developer.mozilla.org/en-US/docs/Web/API/Request/credentials) 使用 `credentials: omit`。通过原 CSRF 入口为每个新 Worker 单独建立未登录上下文，返回引用与原 CSRF 响应，按连接限制并发与空闲留存。登录和所有变更保留原 CSRF 头与校验。由写作机为该浏览器上下文保管相互隔离的上游会话及 CSRF Cookie，禁止按设备或通道共用一个 Cookie 容器。由写作机经 SSH 和可信网关返回给 Worker 的专用响应头 `X-Maestro-Web-Session` 仅携带随机、不透明、限本通道的引用，该引用等同敏感凭据，后续请求仅由 Worker 用同名头提交，页面与托盘不取值。登录前引用仅能用于登录流程，登录成功原子轮换，退出或代次终止销毁。引用失效、错来源或错绑定时以既有未登录或无权限语义失败，不重放提交。浏览器的 Cookie、外来 Authorization 和上游 Set-Cookie 均不透传。流式请求沿用带头 fetch 和原 SSE 解析，不把会话放进 URL。普通 Linux 原站与云端的 Cookie 协议不变。
+
+浏览器单独登录，写作机对每一读写及持续交付复核登记、登录、空间、成员及资源归属。仅允许与登记相符的账号与空间。普通作者会话自然过期需浏览器重新登录，不重配设备，不影响独立授权。主动注销沿用原签发来源撤权规则。结束单书分享不注销作者或关闭工作台。建立通道本身不新增 MCP 权限，禁止将网页数据返回托盘。生产作者登录与产品路由须单独验收，不能借用开发登录或打开开发开关。
+
+##### 自部署应用流接线与已有作者登录（#583 已确认，#584 自设密码已确认）
+
+**隔离验收约束。** [E01–E07](../../cross-cutting/cross-machine-automation.md)复用全部正式接口、传输和错误封套。无新增测试路由、信任头、环境免检或凭据注入。v2 登记和网页独立登录分开断言，v3 按书访问通过标准客户端与实际安装程序交互。按原操作号查回与测试运行号分开，后者只供测试驱动关联。按阶段验 11、21、27 个工具，错误和拒绝同时比对状态与业务副作用。授权外材料只检查不可达，不允许以测试为由扩大可见范围。
+
+- 固定入口仍在原 Unix 套接字先验证内核对端与 SSH 公钥。首个业务行可为 `web.open ` 加上述严格 JSON 和 LF，独占本连接，答复为上述单行 JSON。收到成功答复后才在同一 SSH 字节流用 [HTTP/2](https://nodejs.org/api/http2.html#http2performserverhandshakesocket-options) 多路复用。固定虚拟 authority 为 `workbench.localhost`，每流校验 `X-Maestro-Web-Channel` 与当前通道号。拒绝 CONNECT、推送、升级、绝对 URL、任意转发及未列入发布清单的路径。每连接至多 8 流，长流至多 4，按流背压、取消、空闲回收。失败断开，不协商旧版。原 v2/v3 帧不变。
+- 写作机以受管登记的设备号及实际公钥指纹调用仅授予 system_role 的定向查询 `cli_web_owner(uuid,text)`。同时检查启用状态、不可变账号映射与当前 owner 成员关系。缺失返回空，不读取委托，不开表权限，不把账号或空间放进握手。每流及持续交付复核；实例与代次来自服务进程和当前连接。
+- H01 自部署已有作者用 `POST /api/auth/login` 提交严格的 `{email,password}`，首次在同一路由另带 `setup_code`。仅在受限 Web 应用中提供。参见[自设密码](../../cross-cutting/security-boundary.md#自部署已有作者登录)。先校验匿名上下文、CSRF、限流、现有作者和登记归属，再签发会话并轮换引用。成功沿用 `{user_id}` 封套，失败复用未认证、CSRF、会话已激活及限流语义。不得注册或覆盖用户。首条真实路径覆盖生产构建的登录页、工作台、必要静态资源、CSRF、本人信息、作品列表、打开样书及退出。后续 H02、H03 按清单扩展编辑与实时业务。
+
+##### 专用通道的交付完成证据（#348 已确认）
+
+在现有 SSH 内部 HTTP/2 的每个请求上要求固定能力头 `x-maestro-web-delivery: trailers-v1`。写作机在执行业务前核对，缺失、重复、未知值或新旧混用一律拒绝，不降级。沿用现有 `web.open` 和通道绑定，不对浏览器、MCP、v2 或 v3 增加字段。两端配套升级，不重新配对。
+
+对页面、资源、普通响应、错误及事件流一视同仁。只在内容交付和末次设备、登录复核全部成功后，由写作机在同一流发唯一的 HTTP/2 尾部字段 `x-maestro-web-complete: 1`，使用 [Node HTTP/2 trailers](https://nodejs.org/api/http2.html#http2streamsendtrailersheaders)。网关必须同时确认尾部字段、正常流结束和未取消。不得依赖关闭码为零、收到业务终态或等候若干毫秒推断成功。不能从浏览器转发或向其透传这两个字段。保持有界流式背压。
+
+写作机等待 `wantTrailers` 时仍保留本次交付的登录保护、设备绑定、取消信号和流名额。最后一次写入完成时，对端的流控窗口仍可能为零。等到可以发送尾部字段时再核验，在同一流交付确认前检查取消状态。等待期间注销或设备失权、超时、对端关闭都应中断并释放本流资源。并发流不得互相借用回执。正常响应头中出现内部完成字段也应拒绝。
+
+失败时未开始响应则返回现有通道失败，已开始则中断，不追加成功结束。对授权内已经交付的内容不作远程撤回承诺。已派发的写入不得重新生成、提交或计费，只按原号核实。覆盖末次复核立即失败和延迟失败、零窗口等待时撤权、空内容、正常分块、缺少或重复尾部、断开、同连接多流及双方版本不一致。
+
+##### Linux 原站认证增量（#599 已确认）
+
+依[生产首登方案](../../cross-cutting/security-boundary.md#linux-原站生产首登599-已确认)，仅自部署原站启用以下同源 POST，严格 JSON，拒绝多余字段、查询参数、跨机绑定和不符的来源。原站从服务端配置识别，不由请求声明。
+
+| 路径 | 请求字段 | 作用 |
+|---|---|---|
+| `/api/auth/register` | `email, invite_code, password` | 仅新户，原子创建用户、默认空间、原站凭据与会话 |
+| `/api/auth/origin-activate` | `email, activation_code, password` | 仅匹配部署者指定的存量账号、空间与未设密状态 |
+| `/api/auth/origin-login` | `email, password` | 原站重登，不接受上述一次性凭据 |
+
+成功沿用 `{ user_id }` 和新会话、CSRF Cookie。有效会话按 §1.3a 返回 409，超限按 §5 的 429 和 Retry-After 处理。邀请失败统一 `403 auth.invite_invalid`，激活或登录失败沿用 `401 auth.session_expired`，不区分账号存在、已设密、错码、错空间或已过期。无状态变更时不下发 Cookie。所有结果禁止缓存。与 Windows 的 `/api/auth/login`、原站发码接口分离。
+
+##### 写作机原站设置码接口
+
+**H05 #599、H06 #600 已确认。** 仅挂载于[自部署写作机原站](../../cross-cutting/security-boundary.md#写作机本机签发设置码)，绑定当前已认证账号和空间。Windows 专用流、MCP 和设备协议均不增加路由。未启用或无管理资格时不暴露目标状态。
+
+| 请求 | 行为 |
+|---|---|
+| `GET /api/v1/account/author-setup` | 只读返回 `state`（`unset`、`pending`、`expired`、`configured`）、`version`、`expires_at`。未签发或已设密时后两项为 null。身份显示沿用原站 `auth/me`。无明文或摘要 |
+| `POST /api/v1/account/author-setup` | 严格接收 `{expected_user_id, expected_tenant_id, expected_version}`。前两项仅与会话比对，不能选择目标。首次要求版本为 null，补发要求与当前未消费版本一致。成功返回 201，含新版本、`pending`、截止时间与仅本次返回的 `setup_code` |
+
+沿用原站鉴权、请求大小、同源、CSRF、认证严格档限流和统一响应封套。POST 同时核对原站来源及当前管理资格。拒绝额外字段及 `Idempotency-Key`。设置码不可重放，此处显式排除通用幂等响应缓存，以版本比较防止重复写入。无原站会话返回 401，未开放或无资格统一返回 404（`auth.author_setup_unavailable`），防伪失败返回 403，限流返回 429。使用 409 `auth.author_setup_changed` 用于身份快照不符、版本冲突或已设密，提示刷新，不返回目标详情。
+
+所有响应 `Cache-Control: no-store`。禁止将明文或摘要写入 URL、历史、浏览器存储、日志、追踪、错误快照、幂等表和审计。仅留操作者、空间、签发或补发、时间、结果与请求号。丢回包后只查状态，禁止自动重投或补读明文。首次设置仍走原 `POST /api/auth/login`。
+
+#### Windows 浏览器批准作品授权
+
+**#348 M1a 批准语义已确认，本地入口修订已确认。** 体验见[托盘与作品授权管理](../../frontend/director-and-author.md#windows-托盘与作品授权管理348-已确认)。下面为[本地网关方案](../../cross-cutting/security-boundary.md#windows-浏览器专用-web-入口)的协议。保留 v2 配对、v3 单书分享和原 MCP 清单。新增能力须显式协商，仅有旧入口时提示升级，不能把原普通网页或设备端凭据当作作者登录。
+
+| 调用方与动作 | 输入、结果与约束 |
+|---|---|
+| 本人点击申请 | 受管层仅对新意图执行一次 v3 `pair.begin`，持久保存可恢复的原申请引用及受保护的证明。重复点击、超时和重开先查原号，待批上限仍为 10 分钟。公开分享码留在原协议内，不传给浏览器 |
+| 设备端 `approval.open` | 沿用受限帧与原申请证明。payload 为 `{operation_id,channel_id}`，绑定已核验的工作台通道，未开时先建立，无须打开首页。返回 `{view_id,expires_at}`。网关从当前通道取回本地来源，入口绑定原申请、设备、配置、账号、空间、端口和代次。同号同参查回，显式重开换代使旧视图失效。仅允许固定目标的 SSH 专用应用流，写作机从可信连接取得绑定，不能用浏览器自报字段替代 |
+| 浏览器访问 | 受管层拼装当前本地来源与 `/approval/<view_id>`。随机视图编号仅供定位，不能凭链接登录、读取申请或作决定。GET 只展示，不消费。须验证连接绑定与当前视图一致。未登录时在该站点登录后回原路径，禁用任意 return URL。会话失效须重新登录、预览和本人确认，不重放 POST，不重新配对。仅复用同源 Worker 当前有效的作者会话 |
+| 本人核对和决定 | 同源页面按 v3 核验归属，仅向匹配的作者提供可授权选项。核对设备与申请尾号、账号及工作空间、作品、任务、材料版本、允许动作、设备共享范围、时长与预计截止。向当前视图的 `POST …/decision` 提交批准或拒绝，带 CSRF、版本与幂等键。批准复用原单书签发字段、交接比较和事务，由服务端补入绑定申请，拒绝不接受授权字段。错误身份、设备或申请均拒绝且不透露其他对象。实际截止以写作机签发结果为准 |
+| 设备端 `approval.result` 与 `approval.cancel` | 查询传 `{}`，取消传 `{operation_id}`，均须原设备和原证明。仅返回本笔 `{state,pending_until}`，状态限 `pending / approved / rejected / cancelled / expired`。取消只终止未决申请，不撤权。禁止列举、返回浏览器会话或披露未授权作品。托盘等待时有界退避查询，断线显示未核实。重连、重启先查结果，未决才允许本人重开。批准后另用原 v3 `status` 查当前授权，失效或已换发不得显示可用 |
+
+原申请由待批进入唯一终态。以服务端锁后时间裁决，到达截止不得接受新决定。批准成功但回包丢失，超过待批期限仍按原结果查回。并发决定、取消、原手工网页与重复点击不得重复签发，冲突返回原终态或按原交接冲突处理。关页、退出管理窗口、放弃登录或断线本身不代表拒绝。结果不可核实时不自动重提。设备、账号或成员关系失效优先拒绝访问。
+
+**已获准作品管理。** 管理入口以原有效委托证明和 `{operation_id,channel_id,grant_id,action}` 单独申请限定视图，动作限查看、延长、结束。该视图独立限时，最长 10 分钟，不改变单书截止。仍由浏览器本人按原授权、原截止和幂等契约确认，回到托盘重新核验。不得将待批入口复用于管理，或用申请取消代替结束授权。以上操作不注册成 MCP 工具。
+
 #### 作者活动与自动收回
 
-**#527–#529、#543、#544 的计时契约。** [计时规则](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)和[已登记操作](../data/repository-and-transaction-contract.md#8-service-facade)同时适用。#527 只登记操作与校验规则。网页活动使用 `cli.grant.activity`，设备本人确认使用 `cli.grant.renew`，当前委托退出使用 `cli.grant.end`。三个键后缀均为 UUIDv7。后两者由服务端按原 operation_id 派生，不接受网页请求头指定。
+**#348 单次创作授权，已确认。** [周期策略与旧授权](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)优先于本章旧登录、活动、挑战与提醒条款。设备配对 v2、业务 v3、MCP 清单不变。以下仅为网页增量。
 
-- 网页 `POST /api/v1/cli-grant-activity` 的严格请求体二选一。书内为 `{scope:"project",project_id:UUID,grant_id:UUID}`，书目页为 `{scope:"catalog",grant_id:UUID}`。每次只对页面已知的一份授权报告，书目页有多份时分别发送。校验原登录、作者、种类和原授权归属，客户端不得传时间、正文或登录标识。旧标签页发来的操作不能续新授权。空对象和混合字段返回 400。CLI 不开放此入口。
-- 成功为 200 `{updated:boolean}`，无匹配有效授权或无法再延长为 false，不披露其他人的授权。原键重放读取原结果，查询列表才代表现状。服务端在锁后复核并计时，不接受过期后补报。
-- **#543、#544 本人确认前的最小状态（2026-12-21 已确认）。** Windows 提醒程序经已登记的设备通道以 v2 `status` 和严格的 `payload: {"for_renewal":true}` 查询原委托。只接受该委托的证明，不接受设备或授权编号。已生效时仅返回 `{scope,grant_id,expires_at,binding}`，单书另含 `title` 供本人核对。待确认仍只回 `{state:"pending",pending_until}`，失权沿用 401。该查询不续期，不读取书目列表、材料、历史或正文。CLI 助手输入、原 `status {}`、本机回环和旧协议均不增加字段。本人确认仍需原授权编号、挑战和签名。
-- Windows 原生提醒程序仅经已登记设备的专用通道调用 `renew.challenge {session_id,grant_id,operation_id}`。只在剩余时间大于 0 且不超过 300 秒、仍可延长时签发。返回 `{challenge_id,challenge,expires_at,grant_expires_at}`，一次性随机挑战 32 字节，最长 120 秒，不超过当前授权截止。重复申请同号不刷新有效期。
-- `renew.confirm {session_id,grant_id,operation_id,challenge_id,signature}` 复用挑战的操作号。挑战与签名均为无填充 base64url。写作机使用登记的本人验证公钥，按[安全 §2.1](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)核验后返回 `{updated:true,expires_at}`。同号同参只回原结果，过期撤权后仍拒绝。拒绝签名、非本人入口或提前请求用 403 `cli.scope_denied`，证明失效或已收权用 401，截止点已变先刷新，不得沿用旧挑战。此操作不能扩大范围。
-- 列表与 `status.expires_at` 取若无后续操作时的截止点。空闲用 `expired`，人工收回、交接或移除用 `revoked`，原登录结束用 `session_ended`。已收结果仍可由本人网页查看。
+- 单书批准 POST 新增显式 `period`，严格二选一 `{hours:2|8|24}` 或 `{until:带时区的 ISO 8601 时间}`。新表单默认选 8 并显式发送。服务端拒绝非未来、无时区、越界或混填。省略仅兼容旧单书策略。批准前须核验服务支持新契约，旧服务不识别时停止，不忽略字段重发。原幂等摘要只对新输入增加规范化周期，重试不重算截止。
+- 仅已认证本人网页可 `POST P/cli-grants/{id}/extend`（`cli.grant.extend`，P 同本章作品前缀）。请求 `{expected_expires_at,expires_at}` 为带时区绝对时间。沿用 CSRF、来源、幂等与权限校验，成功 200 返回更新后的单条授权。结束沿用原 revoke。失效不可延期，截止冲突复用 409 `cli.handoff_changed` 要求重读，非法期限沿用 400 `request.validation_failed`。不得用设备证明管理期限。
+- **精度与存量（已确认）。** 保持带时区 ISO 输入。创建、自定义延期目标、预期截止与回读使用同一 UTC 毫秒，舍弃不足一毫秒的尾数，不向后舍入。对存量微秒值，按账号、空间、书、授权和精确的回读毫秒定位数据库原值，再由现有锁后比较检查完整数据库值。仅在延期成功后写入新毫秒值，不批量改历史记录，不引入容差。旧预期重用或同时延期只允许一个不同操作成功。客户端墙钟只影响展示或触发复核，授权以写作机裁决为准。
+- 业务状态和列表沿用 expires_at。过期、撤权、无权均按原错误边界，不暴露跨租户原因。关闭网页或登录自然过期后，业务用独立委托复核；管理操作仍要求新鲜有效的本人登录。 M1b 起仅下述原任务收尾例外。原签发记录自然到期后仍可由本人对原授权执行 revoke，立即终止所有未完成任务。
+
+**历史幂等键。** `cli.catalog.authorize` 仅保留历史记录，禁止新发。存量书目可用 `cli.catalog.revoke` 撤回。`cli.grant.activity`、`cli.grant.renew` 仅供兼容与防重放，不得延长授权。`cli.grant.end` 对应当前委托的显式退出，不等同于关闭窗口。
+- 停发 cli-grant-activity、renew.challenge、renew.confirm 与提醒专用状态请求。旧请求按原协议拒绝或返回未更新，不产生延长、授权或提醒。保留原操作键防重放。
 
 #### 多 Agent 署名增量
 
 沿用原贡献和答复路由、操作名及 `source=external_cli`。跨机只允许受限通道。租户、作者和分享范围不由助手指定，署名不增加权限。
+
+**新共享委托。** `director.reply` 与 `submit` 的 `executor` 均可省略。有值须属于下列枚举，按该条声明保存，缺省不推断，显示“外部助手”。声明与省略状态进入新版本幂等摘要，同号修改声明按原幂等冲突处理。服务端审计使用已核验的实际授权归属。自报不影响工具权限、计费或正式审核资格。历史记录、旧版摘要及读投影不重写。
+
+**下列必填与主入口约束仅适用于旧协议。**
 
 - `executor` 为客户端声明的字符串枚举，允许 `codex | codex_subagent | antigravity | claude_code | external_agent`。通用外部助手明确选用最后一项，拒绝把未知字符串映射为通用助手。配置由作者在助手外指定并固定到本次入口，Codex 子代理仍须按 §3.4 隔离并由主助手核实后交回。模型不可自由传入或覆盖执行方。仅凭声明不能认证厂商、模型或审核资格。
 - #522 继续要求 `director.reply` 和对应 HTTP 请求必填执行方。原轮回执、主会话及获准历史投影原样返回。原有两值和幂等摘要算法保持不变。
@@ -2820,20 +2922,58 @@ M1 API 相关任务完成时必须满足：
 - #524 主入口声明固定。仅 Codex 入口可在隔离与交接证明核实后，由主助手标明本轮 Director 回答来自 codex_subagent。隔离失败不得代签。贡献仍由入口署名。其余越过配置的声明在客户端和写作机均拒绝。新绑定缺声明不得按旧客户端处理。配置或用法错退出 2，传输或协议失败退出 1，禁止换人、改签、移除字段或换目标重投。
 - 已知字段的非法值或缺少必填字段用 `400 request.validation_failed`。先验原授权，同号换署名用 `409 request.idempotency_conflict`，撤权后用 `401 cli.grant_invalid`。原操作结果未知只按原号核对。先升级[数据约束](../data/data-model.md)及所有读端，再启用写入。新值不兼容旧严格读端时提示升级，不删改历史。无新增业务错误码。
 
-#### 客户端工具适配提案
+#### 外部写作工具契约
 
-MCP 适配另议，本轮 M1 增补可独立验收。若以后采纳，[发现与连接](../services/agent-tools-spec.md#35-发现与连接提案)拟为明确选择的客户端提供本地 MCP 标准输入输出适配。此适配无新增 HTTP 端点、通用代理、登录方式和业务错误码。
+**统一契约增量（已确认）**。服务名 `narrative-maestro`。同一发布版本、协议及能力组合只维护一份工具表，M1a 为 11 项，后续阶段随版本统一扩展。对照 [MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)，`tools/list` 比较名称、描述、输入输出 schema（含必填、枚举及未知字段策略）和注解。发现不随授权改变。宿主展示前缀、排序、审批弹窗不改变线上工具名与行为。
 
-| 工具名 | 输入与结果 |
-|---|---|
-| `maestro_pair`、`maestro_status`、`maestro_close` | 无参数。分别建立前台会话并返回公开配对码、读本次授权、释放进程。已打开时重复配对沿用同一进程和码。换书或从书目进单书须明确关闭再配对。 |
-| `maestro_project_list`、`maestro_project_search`、`maestro_project_show` | 依次映射 `project.list`、`project.search`、`project.show`，查询条件和分页沿用 §10.7。 |
-| `maestro_context`、`maestro_director_history` | 分别映射无参 `context` 与可分页 `director.history`。只返回网页已授权范围。 |
-| `maestro_director_chat`、`maestro_director_reply`、`maestro_submit`、`maestro_receipt` | 沿用上述逐行命令的输入与回执，工具名确定动作。回复执行方由已配置的客户端入口声明，不作为模型可选参数。写入分配唯一操作号，丢失回执后须按原号查回。 |
+固定同一授权范围、任务状态、数据版本和请求后，`tools/call` 的成功数据、等义文本、失败分层、业务错误码及参数、幂等与副作用必须一致。分别检查 JSON-RPC 错误、SDK 入参校验失败、域服务拒绝；SDK 可先返回工具错误文本，不承诺每次校验失败都有业务码。仅归一请求 ID、动态时间与新生成标识，引用对应关系和同一操作回执不得抹去。跨协议仅允许规范要求的封装差异。宿主拒绝、未发出或过滤结果须单列，不能伪装成服务端拒绝。
 
-适配层不得接受 URL、任意命令、目录、凭据、租户或用户参数。配对密钥始终由前台 CLI 持有。客户端在派发写入前保留原操作号、单书依据、目标及原问题身份，禁止把过期意图重新绑定到最新稿。未配对、连接失败或版本不兼容时报告本地工具失败，不伪造业务结果。服务端错误保留原错误码。未知结果保留操作号，断线或重复请求不能自行创建新操作。失去配对只能由本人在网页核对。
+**#348 MCP 增量已确认设计。** 取代原前台适配提案。按 [TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) 实现固定工具集，选型须验证原生打包。仅使用 [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)，标准输出只写协议帧，诊断脱敏走标准错误。按[版本规则](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)分别测 2026-07-28 逐请求声明与 [2025-11-25 初始化](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)。不支持的版本按协议拒绝。MCP 版本和内部 v2、v3 独立。列工具、发现能力、关闭进程均不登录、不改变委托。读写走原生组件与 v3 服务，不经 shell，不把 MCP 帧透传 SSH。不新增公网监听。
 
-如提供适配，回复与交稿均沿用[多 Agent 署名增量](#多-agent-署名增量)。
+**[工具](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)公共约定。** 下表工具统一添加 `maestro_`。参数为严格对象，无标记即必填，`?` 表示可省，ID 为 UUID，版本沿用领域类型，分页沿用 §1。工具名固定映射动作，禁传连接地址、路径、命令、凭据、身份、角色权限和目标覆盖。只读提示仅帮助发现。正文和证据作为数据返回。提供输入与输出 schema、结构化成功结果和等义简短文本。协议错误按 JSON-RPC 返回，业务失败用 `isError=true` 携带原 `error_code + params` 和可操作提示，不输出栈或跨域信息。追踪由入口注入。宿主帧号不作业务幂等键。
+
+**按实际版本发现。** 完整集共 27 个工具。M1a 提供申请、状态、书目、基础材料、历史、问答、普通贡献与回执共 11 个。M1b 增加 5 个任务工具和候选预检、提交、查看候选、差异、证据共 5 个，合计 21 个。M1c 再开放 6 个正式图查询。各版本只列自己交付的工具，旧服务缺少能力时停在缺项，不静默改用普通贡献。
+
+- 书目仅聚合当前配置内有效单书分享，申请和查询申请状态以外的单书调用显式带 `project_id`，通常由本机唯一解析，收尾按原任务索引定位，不能猜最近一本。全部写操作沿用 §10.7 的 `operation_id`、服务端幂等和回执规则，原生层首次派发前持久登记原号。断线、取消、宿主退出均不证明回滚。有效期内原委托未明操作由 `status` 分页给出待查号，按[逐操作恢复](../data/repository-and-transaction-contract.md#逐操作恢复)独立查回，不换号重投。重新执行同一业务意图须沿用原号和摘要。不同意图分别编号。任务提交、图谱提案和取消须先核对任务终态，已写入则回原结果。不得以重启、超时或调用方自报为新意图。单书初次申请按 `pair.begin` 自身的会话规则去重。
+- 新业务在原 v3 帧内使用下表的固定动作，去掉工具前缀，本机选择字段不转发。`request_access` 复用 `pair.begin`，已有书目、上下文、对话、贡献、回执动作沿用 §10.7 操作名和大小限制。新增操作走相同白名单、域服务、幂等清单和配额检查，旧客户端不获新增权限。授权失败、范围不足、资源隐匿、版本变化、重复写入按 §10.7 第 4、5 项及 §1 分别处理。新增作品忙和缺抽取前置两种[可恢复错误](../../cross-cutting/i18n-and-error-codes.md)，不复用幂等冲突。
+
+| 工具（省略前缀） | 额外输入 | 结果和约束 |
+|---|---|---|
+| `request_access`、`status` | 前者仅 `scope:project`，可带已知作品 ID。后者用原申请 ID 或单书选择器，互斥。新版拒绝 `scope:catalog` | 仅主动申请时返回公开分享码、申请 ID 与截止，绝不返回设备登录码。网页决定实际作品，预选不符须停止。轮询仅限本人发起的申请。已获准返回范围、期限、依据、可用动作、未明操作号 |
+| `project_list`、`project_search`、`project_show` | 沿用分页、搜索词或作品 ID，无独立书目码 | 当前配置内按本机已持有的单书委托逐份向服务端复核，仅合并已确认可见的最少元数据。无分享返回空列表，失效项排除，服务不可用不得用缓存冒充。分页游标绑定配置、查询和授权集合，换页重验，集合变化重新查询。禁止按标题自动选书 |
+| `context`、`director_history` | 原材料或历史分页参数 | 仅作未进入角色任务的基础协作。`context` 不返回任务材料、图谱或本轮成果。有角色任务时用 `task_context`。独占时不提供通用取材 |
+| `director_chat`、`director_reply`、`submit`、`receipt` | 沿用原动作字段与会话版本，回执用原操作号 | 前两项处理普通对话。`submit` 只用于非任务的单次讨论、候选或一般意见，永远不结束任务、不形成有效审核、不签发抽取凭据。拒收任务关联字段。审核期间仅允许查原回执 |
+| `start_task` | `basis_id`、`role:director/writer/reviewer/graphbuilder/stylist`、`source_id?`、`review_id?`、`execution?:host_subagent/main`。Reviewer 须指定 `source_id`，另必填 `round_id`、`patch_id`、`content_revision` | 非 Director 的章节任务绑定原章。输入来自授权清单，首次空章 Writer 和纯讨论 Director 可省来源。新抽取由服务端分配轮次。审核原子核验本轮成功记录和独占。返回任务 ID、执行代次 `generation`、角色说明版本、输入清单与允许输出。执行方式自报。外部任务不返回任务截止时间，原委托有效期由 `status` 单独返回 |
+| `list_tasks`、`task_context` | 前者分页，后者 `task_id`、`cursor?` | 原委托任务、状态、执行代次、来源及成果引用，或冻结的角色指令、必要材料、来源和缺项。`task_context` 只交付指定任务的冻结输入，可选 `result_id` 仅供获准的下游任务取回清单内的上游正文与意见。未勾选共享输出时只列自身任务元数据和回执，不夹带内容。无其他委托的结果 |
+| `submit_task`、`cancel_task` | `task_id`、`generation`。提交另带 `basis_id` 和输出。取消可带 `reason:cancelled/failed`，缺省取消 | 只交回本任务。Director 交讨论或汇总，Writer、Stylist 交 `draft`，Reviewer 交下述结构化 `review_note`。GraphBuilder 只走候选提交。失败或取消只结束本任务，保存终态回执。授权到期按[在途任务](../services/agent-tools-spec.md#创作授权到期时的在途任务)处理，终止后拒绝迟到成果 |
+
+**网页授权增量。** 仅新 v3 单书 `POST P/cli-grants` 增加可选 `workflow`，严格字段为 `roles[]`（上表枚举无重复）、`share_outputs:boolean`、`graph_read:boolean`、`graph_propose:boolean`、`through_chapter_id?:UUID`。省略整体即无任务或图谱权。任务写入与原 `allow` 取交集，Director 讨论需 `discussion`，Writer 与 Stylist 需 `draft`，Reviewer 需 `review_note`。单独授权图谱提案无需交稿权。`share_outputs` 仅含本次委托同章、同依据的任务成果。显式勾选且能交稿时可授权审阅本轮新候选，此时不要求同时分享已有原稿。未勾选时只能基于本人选定的原稿给一般意见，不能创建需要共享本轮成果的 Reviewer。图谱读取必选书内截止章并限制在已确认前情，提案需 GraphBuilder 和明确可读来源，不能推导出读图权。授权预览、替换、状态、网页详情和摘要都覆盖这些字段。旧授权需本人显式换发。取材规则见[角色分工](../services/agent-tools-spec.md#mcp-主入口与角色分工)。
+
+**审核准入与交回（M1b）。** 角色清单含 Reviewer 时，申请必须包含同稿抽取、差异、证据和正式前情所需的 `graph_propose`、`graph_read`、GraphBuilder、`share_outputs` 和 `review_note`。截止章可选目标章，正式前情取材仍排除目标章及以后。缺权时拒绝相应审核请求，提示本人调整分享。只交普通意见不要求以上权限，不得标为已审核。目标稿必须有稳定 `source_id` 和版本。候选提交回执返回 `round_id,patch_id,content_revision,outcome`。内容修订为正整数，核对决定的 `patch_revision` 另计。新抽取或换稿后旧轮次不能申请审核。
+
+**站内与外部的接续。** 站内送审只读投影在 M1b 增加可选 `review_gate`，含 `state:needs_extraction/waiting_for_book/ready/running/stale` 及就绪后绑定的 `round_id,patch_id,content_revision`。本人从送审原件页面明确选择“分享本次原件供抽取”时，v3 单书授权 `workflow` 可另带 `review_request_id:UUID`，由服务端核对同作者同书同章、仍有效的请求及冻结版本，仅将选中的原件纳入材料。普通外部审核不填此字段。站内请求只能接纳对应请求的完整抽取，不得按最近章节或相同文本关联，不把外部意见写成平台报告。已有送审授权和费用条件仍须独立核对，若同时有两类申请也不能同时启动两个 Reviewer。
+
+- 审核提交除 `text` 还要有匹配的 `round_id,patch_id,content_revision`，以及 `findings[]`、`limitations[]`。问题项含 `kind:knowledge/timeline/foreshadowing/missing/misattributed/unsupported/other`、非空说明 `text`、非空 `evidence_ids:UUID[]` 和可选 `item_id`。漏提可无条目。逐项核对本轮证据引用。空问题清单仅表示未提出问题，不能自动批准。任务结果按原号查回，网页展示结构化差异与依据。
+- 所有任务读写核实原绑定和作品状态。自然到期只允许下列收尾。审核专用读取只以本次任务解析冻结范围，禁止客户端另选稿件或快照。作品忙返回 `409 review.project_busy`，尚无完整抽取返回 `409 review.extraction_required`。旧代次、来源变化或已结束任务的新写入返回 `409 cli.basis_changed`。先按原规则验权及隐藏跨域资源，再处理回执重放及状态冲突。状态与任务列表对失效任务只提供获准的历史引用。
+
+**自然到期后的 v3 收尾（M1b 起）。** 复用原工具，不新增发现或换证入口。
+
+- 仅限截止前已获执行权的原任务。按原配置、授权、`project_id`、`task_id`、`generation` 恢复原证明，交回还须校验 `basis_id`、冻结版本、输出种类及范围。服务端独立复核，不以自报角色或任务号认定身份。只许 `submit_task`、GraphBuilder 的 `graph_propose_patch` 或 `cancel_task`（含失败），每次按原规则携带 `operation_id`。不能用普通 `submit`、`start_task`、`task_context`、图谱预检或分页继续取材。列表与普通状态不暴露已到期书。
+- 本机先持久关联操作号、原任务及代次，`receipt` 按原作品与操作号恢复该关联，服务端验证原证明及操作归属。到期后上述写入成功、同参重放和回执查询均最多返回 `{operation_id,task_id,generation,state}`，不返回正文、图谱、成果详情或其他操作。无回执不推定失败。异参同号仍冲突。未获准的过期请求、主动撤权后的收尾和查回均按 `401 cli.grant_invalid` 处理，已验权的旧代次或重复新写按上文冲突处理。不得改用新授权查旧回执。
+
+**图谱工具。** 各项必传 `task_id`，M1b 的 `graph_read` 限前情依据、候选、差异和证据，M1c 增加正式图查询。`graph_read` 只供 Director、Writer、Reviewer、GraphBuilder 按冻结范围取材。Stylist 不可用图谱工具。仅开放下列操作，所有读取先按授权、时间及来源过滤再分页。图谱快照号为服务端冻结的作品内修订号。查询无结果返回空集与覆盖情况，缺材料不得声称不存在。M1 不接受查询语言。
+
+| 工具（省略前缀） | 额外输入 | 输出 |
+|---|---|---|
+| `graph_search`、`graph_get_entity` | 非空 `q` 与分页，或 `entity_id` | 限定人物、地点、物品、剧情事件的匹配项或一项状态，含稳定 ID、快照号和证据引用 |
+| `graph_get_relations`、`graph_get_subgraph` | `entity_id` 与分页 | 可见一跳边，后者带可见端点摘要。禁止对不可见端点返回条数 |
+| `graph_get_timeline`、`graph_get_snapshot`、`graph_get_evidence` | 前两项分页，后一项 `evidence_id` | 已发生事件、截至冻结章节的事实页或定位。原句只向另获对应原文权限的任务返回 |
+| `graph_validate_patch`、`graph_propose_patch` | `basis_id`、`source_id`、`generation`、`round_id`、`patch`、`coverage`、`outcome`、`empty_reason?`，见[候选规则](../agents/graphbuilder-spec.md#外部章节抽取) | 均要求原 GraphBuilder 任务和 `graph_propose`。前者只读返回可定位到条目的校验结果，后者重新校验并原子交一份 pending 与回执。预检不锁定成功 |
+| `graph_get_pending`、`graph_get_diff` | 前者分页，后者 `patch_id` | 审核期只读冻结的本轮候选和差异。与正式图对比须另有读取权。无读图权时只返回本任务的原提案与状态，不返回对齐对象、差异或命中计数 |
+
+**网页进度（M1b）。** `GET P/external-tasks` 按 §1 分页，可选 `chapter_id`，按本人作品列任务、状态、执行方式（自报）、输入版本和成果引用。`POST P/external-tasks/{id}/cancel`（`external.task.cancel`）仅本人按原任务取消，使用 §1 写防护及幂等键，返回终态。取消须带预期 `generation`。已提交不可取消，重查成果。任务已结束后的新写入、终局条目重复决定沿用 `409 cli.basis_changed`，原操作号同参重放除外。返回原授权 ID 和派生布尔值 `finish_only`，仅自然到期仍在途的 `open` 任务为真。本人重新登录仍能列出和取消收尾任务，毋须原设备在线。换发须按原授权跨章节核全任务集合。终态仅保留历史核对。
+
+**仅网页本人。** `GET P/graph-patches/{id}` 从 M1b 起返回来源、证据、差异、版本与冲突，M1c 增加逐项决定。仅 M1c 注册 `POST P/graph-patches/{id}/decisions`（`graph.patch.decide`）使用 §1 网页登录、写防护和幂等键。必传 `patch_revision`、`graph_revision`、`chapter_revision`、`items:[{item_id,decision:accept/reject/defer,alignment?:new/existing,target_id?}]`，非空且去重。歧义对齐须明确新建或关联已有实体，仅关联时必填本书目标。返回新版本、逐项状态及剩余项。网页从本章任务列表取得关联提案 ID。版本冲突沿用 `409 cli.basis_changed`，刷新后重新决定。没有经 MCP 批准、合并、改授权、续期、切账号或调用站内模型的工具。
 
 ## 关联文档
 

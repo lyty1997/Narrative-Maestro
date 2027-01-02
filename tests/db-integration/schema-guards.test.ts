@@ -23,6 +23,8 @@ import type { DbClient } from "@narrative-maestro/core";
 // 白盒：直接 reach 进 core 内部 schema（schema.ts 不进 core 公共 index，是查询层内部件）。
 import {
   autoReviewScanWorkset,
+  inviteCodes,
+  originCredentials,
   chapters,
   cliGrants,
   cliContributions,
@@ -40,6 +42,7 @@ import {
   eventStore,
   idempotencyKeys,
   legacyReviewUnresolved,
+  llmGatewayAttempts,
   llmUsageEvents,
   outlines,
   projects,
@@ -54,6 +57,8 @@ import {
 
 // core Repository 触及的全部表（Drizzle 镜像 vs 真 PG 比对范围）。
 const TABLES: readonly Table[] = [
+  inviteCodes,
+  originCredentials,
   users,
   tenants,
   tenantMembers,
@@ -77,6 +82,7 @@ const TABLES: readonly Table[] = [
   chapterVersions,
   eventStore,
   autoReviewScanWorkset,
+  llmGatewayAttempts,
   llmUsageEvents,
   legacyReviewUnresolved,
   quotaMonthlyBuckets,

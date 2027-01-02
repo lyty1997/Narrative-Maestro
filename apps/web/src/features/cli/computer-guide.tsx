@@ -3,23 +3,241 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：只说明如何在本机准备受限连接，将设备设置和作品分享分开。
+ * 文件摘要：按作者会话管理一次性设备配对，作品授权保持独立。
  */
 
 import * as React from "react";
+import { SetupSection } from "../auth/author-setup.tsx";
 import styles from "./assistant.module.css";
 
-export function ComputerGuide(): React.ReactElement {
-  const dialog = React.useRef<HTMLDialogElement>(null);
-  const [steps, setSteps] = React.useState(false);
-  const heading = React.useRef<HTMLHeadingElement>(null);
-  const add = React.useRef<HTMLButtonElement>(null);
-  React.useLayoutEffect(() => {
-    if (dialog.current?.open) {
-      if (steps) heading.current?.focus();
-      else add.current?.focus();
+import { z } from "zod";
+import { defineEndpoint, requestJson } from "../../api/client.ts";
+import { createQueryOperationContextOwner } from "../../api/query-options.ts";
+
+const path = () => "/api/v1/cli-device-pairing";
+const write = { csrf: "required", idempotency: "forbidden", response: "json" } as const;
+const state = z.strictObject({
+  ready: z.boolean(),
+  hosts: z.array(z.ipv4()),
+  id: z.uuid().nullable(),
+  failed: z.boolean(),
+  phase: z.enum(["idle", "waiting", "registering", "pending", "connected"]),
+  device: z.string().nullable()
+});
+const opened = z.strictObject({
+  id: z.uuid(),
+  host: z.ipv4(),
+  port: z.int(),
+  expires: z.int(),
+  code: z.string().regex(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/u)
+});
+const query = defineEndpoint({
+  method: "GET",
+  path,
+  requestSchema: z.strictObject({}),
+  responseSchema: state,
+  policy: { ...write, csrf: "none" }
+});
+const start = defineEndpoint({
+  method: "POST",
+  path,
+  requestSchema: z.strictObject({ host: z.ipv4() }),
+  body: (b) => b,
+  responseSchema: opened,
+  policy: write
+});
+const cancel = defineEndpoint({
+  method: "DELETE",
+  path,
+  requestSchema: z.strictObject({ id: z.uuid() }),
+  body: (b) => b,
+  responseSchema: z.strictObject({ cancelled: z.literal(true) }),
+  policy: write
+});
+const context = () => createQueryOperationContextOwner()(AbortSignal.timeout(12000));
+
+function DeviceCode({ active }: { active: z.infer<typeof opened> }) {
+  const [now, setNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    const timer = setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, []);
+  const left = Math.ceil((active.expires - now) / 1000);
+  if (left <= 0) return <p role="status">配对码已过期。</p>;
+  return (
+    <div className={styles["stack"]}>
+      <p>在新电脑打开 Narrative Maestro 的「连接写作机」，输入以下设备配对码。</p>
+      <strong className={styles["deviceCode"]}>{active.code}</strong>
+      <p>
+        剩余 {Math.floor(left / 60)} 分 {left % 60} 秒。仅限本人使用，切勿发给助手。
+      </p>
+      <details>
+        <summary>没有自动发现写作机？</summary>
+        <p>
+          请在新电脑的连接窗口输入{" "}
+          <code>
+            {active.host}:{active.port}
+          </code>
+          。
+        </p>
+      </details>
+    </div>
+  );
+}
+
+function PairPanel() {
+  const [status, update] = React.useState<z.infer<typeof state>>();
+  const [active, show] = React.useState<z.infer<typeof opened>>();
+  const [selected, choose] = React.useState("");
+  const [error, fail] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const activeId = React.useRef<string | null>(null);
+  const epoch = React.useRef(0);
+  const alive = React.useRef(true);
+  const host = status?.hosts.find((h) => h === selected) ?? status?.hosts[0];
+  const assembling = status && ["registering", "pending", "waiting"].includes(status.phase);
+  const refresh = React.useCallback(async () => {
+    const ticket = ++epoch.current;
+    try {
+      const { data } = await requestJson(query, { input: {}, context: context() });
+      if (!alive.current || ticket !== epoch.current) return;
+      update(data);
+      if (data.phase !== "waiting" || data.id !== activeId.current) show(undefined);
+      if (data.phase === "idle" || data.phase === "connected") activeId.current = null;
+    } catch {
+      if (alive.current && ticket === epoch.current) {
+        show(undefined);
+        fail("未能查询设备状态，请检查登录和写作服务。");
+      }
     }
-  }, [steps]);
+  }, []);
+  React.useEffect(() => {
+    alive.current = true;
+    void refresh();
+    return () => {
+      alive.current = false;
+      epoch.current++;
+      const id = activeId.current;
+      if (id) void requestJson(cancel, { input: { id }, context: context() }).catch(() => undefined);
+    };
+  }, [refresh]);
+  React.useEffect(() => {
+    if (!assembling || busy) return;
+    const timer = setTimeout(() => {
+      void refresh();
+    }, 1500);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [assembling, busy, refresh, status]);
+  async function change() {
+    if (busy) return;
+    setBusy(true);
+    fail("");
+    epoch.current++;
+    try {
+      if (assembling && status.id) {
+        await requestJson(cancel, { input: { id: status.id }, context: context() });
+        activeId.current = null;
+        show(undefined);
+      } else if (host) {
+        const { data } = await requestJson(start, { input: { host }, context: context() });
+        if (!alive.current) {
+          await requestJson(cancel, { input: { id: data.id }, context: context() });
+          return;
+        }
+        activeId.current = data.id;
+        show(data);
+      }
+    } catch {
+      fail("操作未确认。请核对当前连接状态和登记服务后重试。");
+    } finally {
+      if (alive.current) {
+        await refresh();
+        setBusy(false);
+      }
+    }
+  }
+  return (
+    <div className={styles["stack"]}>
+      <h3>连接新电脑</h3>
+      <p>配对只连接设备。分享单本作品后，此设备上的助手共用你批准的范围。</p>
+      {error && <p role="alert">{error}</p>}
+      {status?.failed && <p role="alert">配对已结束，可能是验证码失效或连接中断。请重新连接。</p>}
+      {status?.phase === "connected" && <p role="status">已连接到{status.device}。尚未分享作品。</p>}
+      {status?.phase === "waiting" &&
+        (active?.id === status.id ? (
+          <DeviceCode key={active.id} active={active} />
+        ) : (
+          <p>已在其他页面开启配对。可取消后重试。</p>
+        ))}
+      {(status?.phase === "registering" || status?.phase === "pending") && (
+        <p role="status">正在核对{status.device ?? "新电脑"}的连接…</p>
+      )}
+      {!assembling &&
+        status &&
+        (!status.ready ? (
+          <p>
+            请管理员检查本机协作和私网地址，并在 Linux 写作机本机启动{" "}
+            <code>sudo ./maestro-writer pairing</code>。
+          </p>
+        ) : (
+          <label>
+            写作机地址{" "}
+            <select
+              value={host}
+              onChange={(e) => {
+                choose(e.target.value);
+              }}
+            >
+              {status.hosts.map((h) => (
+                <option key={h}>{h}</option>
+              ))}
+            </select>
+          </label>
+        ))}
+      <div className={styles["buttons"]}>
+        <button
+          type="button"
+          disabled={busy || (!assembling && !status?.ready)}
+          className={styles["primary"]}
+          onClick={() => {
+            void change();
+          }}
+        >
+          {assembling ? "取消配对" : status?.phase === "idle" && status.id ? "重新生成" : "连接新电脑"}
+        </button>
+        {(!status?.ready || error) && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              fail("");
+              void refresh();
+            }}
+          >
+            刷新
+          </button>
+        )}
+      </div>
+      <details>
+        <summary>移除电脑或收回分享</summary>
+        <p>
+          在 Linux 写作机运行 <code>sudo ./maestro-writer remove</code>{" "}
+          移除设备。只收回作品分享时，请进入作品的“外部助手”。书名查找许可可在项目列表单独收回。
+        </p>
+      </details>
+    </div>
+  );
+}
+
+export function ComputerGuide({ pairing = true }: Readonly<{ pairing?: boolean }> = {}): React.ReactElement {
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = React.useState(false);
   return (
     <>
       <button
@@ -27,6 +245,7 @@ export function ComputerGuide(): React.ReactElement {
         className={styles["open"]}
         aria-haspopup="dialog"
         onClick={() => {
+          setOpen(true);
           dialog.current?.showModal();
         }}
       >
@@ -34,110 +253,30 @@ export function ComputerGuide(): React.ReactElement {
       </button>
       <dialog
         ref={dialog}
-        aria-label="外部助手"
+        aria-label="设备与账号设置"
         className={styles["dialog"]}
         onClose={() => {
-          setSteps(false);
+          setOpen(false);
         }}
       >
         <header className={styles["header"]}>
           <div>
             <span>设置</span>
-            <h2>外部助手</h2>
+            <h2>设备与账号</h2>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              dialog.current?.close();
-            }}
-          >
+          <button type="button" onClick={() => dialog.current?.close()}>
             关闭
           </button>
         </header>
         <div className={styles["body"]}>
-          {steps ? (
-            <div className={styles["stack"]}>
-              <h3 ref={heading} tabIndex={-1}>
-                添加电脑
-              </h3>
-              <p>请在运行 Narrative Maestro 的 Linux 写作机上操作。网页无法更改电脑设置。</p>
-              <ol className={styles["steps"]}>
-                <li>
-                  <strong>先检查连接</strong>
-                  <p>
-                    核对写作机安装包后，在 <code>writer</code> 文件夹打开终端运行检查命令。
-                  </p>
-                  <code className={styles["instruction"]}>./maestro-writer inspect</code>
-                </li>
-                <li>
-                  <strong>按提示准备专用入口</strong>
-                  <p>
-                    缺少 SSH
-                    服务时，请联系管理员。若只缺专用入口，请管理员在本机运行准备程序，核对改动后再确认。
-                  </p>
-                  <code className={styles["instruction"]}>sudo ./maestro-writer prepare</code>
-                </li>
-                <li>
-                  <strong>确认写作机已就绪</strong>
-                  <p>按提示重启写作服务，再由管理员检查状态。确认已就绪后，在另一台电脑发起连接申请。</p>
-                  <code className={styles["instruction"]}>sudo ./maestro-writer status</code>
-                </li>
-                <li>
-                  <strong>允许另一台电脑连接</strong>
-                  <p>
-                    在另一台电脑的安装程序选
-                    4，生成连接申请。请管理员在写作机导入申请，核对设备、助手和两边的完整校验码后再允许。
-                  </p>
-                  <code className={styles["instruction"]}>sudo ./maestro-writer approve</code>
-                </li>
-                <li>
-                  <strong>回到申请电脑测试</strong>
-                  <p>
-                    导入写作机的答复，核对主机和答复校验码。测试通过后才切换写作机。两次传递都可以用文件。
-                  </p>
-                </li>
-              </ol>
-              <p className={styles["muted"]}>添加电脑不会分享作品。不要把登录口令或私钥交给助手。</p>
-              <div className={styles["buttons"]}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSteps(false);
-                  }}
-                >
-                  返回设置
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className={styles["stack"]}>
-              <section className={styles["stack"]}>
-                <h3>已连接的电脑</h3>
-                <p>连接后，助手仍需你单独授权。</p>
-                <p>
-                  要移除电脑，请管理员在 Linux 写作机上打开写作机设置程序，选
-                  5「移除电脑」，核对完整设备编号后再确认。此操作会停止这台电脑的所有协作。
-                </p>
-                <div className={styles["buttons"]}>
-                  <button
-                    ref={add}
-                    className={styles["primary"]}
-                    type="button"
-                    onClick={() => {
-                      setSteps(true);
-                    }}
-                  >
-                    添加电脑
-                  </button>
-                </div>
-              </section>
-              <section className={styles["stack"]}>
-                <h3>正在分享的作品</h3>
-                <p>
-                  到对应作品的“外部助手”里查看或收回分享。查找书名的许可可在项目列表的“允许查找书名”里单独收回。
-                </p>
-              </section>
-            </div>
+          {open && (
+            <SetupSection>
+              {pairing ? (
+                <PairPanel />
+              ) : (
+                <p>本机尚未启用设备连接。已指定的管理员可在「账号管理」中准备设置码。</p>
+              )}
+            </SetupSection>
           )}
         </div>
       </dialog>

@@ -17,6 +17,7 @@ import {
   SshRegistrySchema
 } from "@narrative-maestro/shared";
 import { openCliTransport, type CliTransport } from "../../apps/api/src/cli/transport.ts";
+import { DomainError } from "../../packages/core/src/errors.ts";
 import {
   openCliFixture,
   revokeSingle,
@@ -89,7 +90,13 @@ async function loseNetwork(): Promise<void> {
 async function confirm(f: CliFixture, a: CliAuthor, pair_code: string, session: string, prompt = question) {
   const preview = await f.web(a, previewPath, { pair_code }, undefined, originHeaders);
   const p = z.object({ data: CliPreviewSchema }).parse(preview.body).data;
-  check(p.session_id === session && p.assistant === "antigravity" && p.device_name === deviceName, "预览");
+  check(
+    p.session_id === session &&
+      "assistant" in p &&
+      p.assistant === "antigravity" &&
+      p.device_name === deviceName,
+    "预览"
+  );
   const issued = await f.web(
     a,
     a.grants,
@@ -141,32 +148,13 @@ async function exercise(): Promise<void> {
     const operations: string[] = [];
     let grant: Awaited<ReturnType<typeof confirm>> | undefined;
     let ended = 0;
+    let lookups = 0;
+    let retainedWritten = false;
+    let removalRequested = false;
     const service = f.cliService;
     // 仅验收用作者。看到服务确认的待配对状态后，从本机预览并通过已登录的网页接口授权。
     bridge = await openCliTransport({
       ...service,
-      renewal: {
-        ...service.renewal,
-        async status(source) {
-          const current = await service.renewal.status(source);
-          if ("binding" in current && current.binding.mode === "independent") {
-            const [stored] = await f.admin`SELECT g.expires_at FROM cli_grants g
-              JOIN cli_pair_sessions p ON p.id=g.pair_session_id
-              WHERE p.id=${source.sessionId} AND g.id=${current.grant_id}`;
-            check(
-              grant &&
-                current.scope === "project" &&
-                current.grant_id === grant.grant_id &&
-                current.binding.session_id === source.sessionId &&
-                Date.parse(current.expires_at) === Date.parse(grant.expires_at) &&
-                z.coerce.date().parse(stored?.["expires_at"]).getTime() === Date.parse(grant.expires_at),
-              "提醒仅核对原授权和截止点"
-            );
-            console.log("NM-REMINDER");
-          }
-          return current;
-        }
-      },
       pairing: {
         ...service.pairing,
         async activateDevice(device) {
@@ -212,13 +200,32 @@ async function exercise(): Promise<void> {
         check(grant && !ended, "独立退出");
         const result = await service.endSession(source, id);
         const [state] =
-          await f.admin`SELECT p.ended_at IS NOT NULL AS ended,g.revoked_at IS NOT NULL AS revoked
+          await f.admin`SELECT p.ended_at IS NOT NULL AS ended,g.revoked_at IS NOT NULL AS revoked,g.expires_at
         FROM cli_grants g JOIN cli_pair_sessions p ON p.id=g.pair_session_id
         WHERE g.id=${grant.grant_id} AND p.id=${source.sessionId} AND p.mode='independent'`;
         check(state?.["ended"] && state["revoked"], "退出结果");
+        check(
+          z.coerce.date().parse(state["expires_at"]).getTime() === Date.parse(grant.expires_at),
+          "跨进程读取和退出不得改变原授权截止"
+        );
         grant = undefined;
         ended++;
         console.log("NM-ENDED");
+        return result;
+      },
+      async context(source, signal) {
+        const result = await service.context(source, signal);
+        // 已写入与前台已交付是两个不同事件。幸存连接只在另一台收到回执后才发出此读。
+        if (
+          retainedWritten &&
+          !removalRequested &&
+          typeof source !== "string" &&
+          source.channel?.deviceId === d.deviceId
+        ) {
+          check(result.question === question, "幸存连接的原授权");
+          removalRequested = true;
+          console.log("NM-STILLIVE");
+        }
         return result;
       },
       async receipt(source, id) {
@@ -230,7 +237,16 @@ async function exercise(): Promise<void> {
           z.coerce.date().parse(row?.["expires_at"]).getTime() === Date.parse(grant.expires_at),
           "调用不续期"
         );
+        // 第一次让真实回执完整送达。第二次服务端已读到原件，在交付复核前撤权。
+        lookups++;
+        if (lookups === 1) return result;
+        check(lookups === 2, "同号查回次数");
         await revokeSingle(f, a, grant.grant_id);
+        const denied = await service.context(source).then(
+          () => false,
+          (error: unknown) => error instanceof DomainError && error.code === "cli.grant_invalid"
+        );
+        check(denied, "撤权后原身份不可取材");
         grant = undefined;
         console.log("NM-REVOKED");
         return result;
@@ -243,7 +259,8 @@ async function exercise(): Promise<void> {
             "仅删公钥的旧连接"
           );
           await readBack(f, b, retainedOperation, suggestion, secondQuestion);
-          console.log("NM-STILLIVE");
+          check(!retainedWritten, "仅删公钥后只交一次");
+          retainedWritten = true;
           return result;
         }
         operations.push(args[1]);
@@ -275,6 +292,7 @@ async function exercise(): Promise<void> {
       "重复或换号交稿"
     );
     await readBack(f, a, lostOperation, unknown);
+    check(lookups === 2 && removalRequested, "原号查回、撤权和移除确认");
     check(retained && removedId && grant, "双机分别授权");
     await readBack(f, b, retainedOperation, suggestion, secondQuestion);
     const [removed] =

@@ -5,12 +5,14 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { fogHarbor, harbor } from "../helpers/fog-harbor.ts";
 
 import {
   BudgetExceededError,
   ConflictDomainError,
   ContextSourceContractError,
   DomainError,
+  createWriterContextSource,
   createContextOrchestrator
 } from "@narrative-maestro/core";
 import type {
@@ -20,6 +22,7 @@ import type {
   DirectorContextSourcePort,
   DirectorContextSources,
   TenantContext,
+  TenantDb,
   WriterContextSources
 } from "@narrative-maestro/core";
 import { LlmGateway, MockLlmProvider } from "@narrative-maestro/llm";
@@ -188,6 +191,100 @@ function withoutProvider(deps: Readonly<MeteredLlmCallDeps>): Omit<MeteredLlmCal
 }
 
 describe("ContextOrchestrator Writer M1", () => {
+  it("120 章取材对照：同卷最近三章按引用读回，改版后旧交接不再出现，远期事实缺失可见", async () => {
+    const sources = fullSources();
+    if (!sources.rule || !sources.chapter || !sources.project) throw Error("fixture");
+    const book = fogHarbor(IDS.project, IDS.volume);
+    const archive = book.slice(0, -1);
+    const chapter = { ...sources.chapter, chapterNumber: 120, filePath: "chapters/v01/ch120.md" };
+    const rule = { ...sources.rule, chapterNumber: 120, detailedOutline: "核对最新一册日志。" };
+    const reads: number[] = [];
+    const tx = {
+      projects: { findProjectById: () => sources.project },
+      volumes: { findActiveById: () => sources.volume },
+      chapters: {
+        findChapterById: () => chapter,
+        findRecentPublishedBefore: (q: { limit: number }) => {
+          expect(q).toEqual({ projectId: IDS.project, volumeId: IDS.volume, chapterNumber: 120, limit: 3 });
+          return archive
+            .slice(-q.limit)
+            .reverse()
+            .map((r) => ({
+              ...r,
+              id: r.chapterId,
+              filePath: "chapters/v01/ch" + String(r.chapterNumber) + ".md"
+            }));
+        }
+      },
+      rules: { findRuleById: () => rule },
+      materials: { links: () => [] }
+    } as unknown as TenantDb;
+    const source = createWriterContextSource({
+      withTenantTransaction: (ctx, fn) => {
+        expect(ctx).toEqual(TENANT_CONTEXT);
+        return fn(tx);
+      },
+      gitContentStore: {
+        getFile: (repo, path, ref) => {
+          expect(repo).toBe("repos/" + IDS.project);
+          const row = archive.find((r) => r.gitRef === ref);
+          if (!row) throw Error("unknown version");
+          expect(path).toBe("chapters/v01/ch" + String(row.chapterNumber) + ".md");
+          reads.push(row.chapterNumber);
+          return Promise.resolve({ content: row.content, lastCommitSha: ref, blobSha: ref });
+        },
+        commitFile: () => Promise.reject(Error("read only"))
+      }
+    });
+    const service = createContextOrchestrator({
+      source,
+      createTaskId: () => IDS.task1,
+      toRuleConflictCurrent: () => ({})
+    });
+    const first = await service.assemble(TENANT_CONTEXT, request());
+    const text = first.messages.map((m) => m.content).join("\n");
+    expect(reads).toEqual([119, 118, 117]);
+    expect(text).toContain(harbor.handover);
+    expect(text.indexOf(harbor.handover)).toBeLessThan(text.indexOf(harbor.knowledge));
+    expect(text.indexOf(harbor.knowledge)).toBeLessThan(text.indexOf(harbor.time));
+    expect(text).not.toContain(harbor.contradiction);
+    expect(archive[3]?.content).toContain(harbor.secret);
+    expect(text).not.toContain(harbor.secret);
+    expect(first.metadata.itemsUnavailable).toContainEqual({
+      kind: "foreshadowing_states",
+      reason: "not_persisted"
+    });
+    const original = archive[116];
+    if (!original) throw Error("fixture");
+    // 对照时只挪动藏处的揭示位置。相同文字进入近章后应当可见。
+    const early = archive[3];
+    if (!early) throw Error("fixture");
+    archive[3] = { ...early, gitRef: "d".repeat(40), content: early.content.replace(harbor.secret, "") };
+    archive[116] = {
+      ...original,
+      gitRef: "f".repeat(40),
+      content: original.content + "\n\n" + harbor.secret
+    };
+    const moved = await service.assemble(TENANT_CONTEXT, request());
+    expect(moved.messages.map((m) => m.content).join("\n")).toContain(harbor.secret);
+    archive[3] = early;
+    const corrected = {
+      ...original,
+      content: original.content.replace(harbor.handover, harbor.correction),
+      gitRef: "e".repeat(40)
+    };
+    archive[116] = corrected;
+    const second = await service.assemble(TENANT_CONTEXT, request());
+    const changed = second.messages.map((m) => m.content).join("\n");
+    expect(changed).toContain(harbor.correction);
+    expect(changed).not.toContain(harbor.secret);
+    expect(changed).not.toContain(harbor.handover);
+    expect(second.baseline.items.find((item) => item.kind === "recent_chapters")?.sourceRefs[0]).toEqual({
+      kind: "chapter_git",
+      chapterId: original.chapterId,
+      gitRef: corrected.gitRef
+    });
+  });
   it("同一来源两次产出字节级相同 messages/cache hashes，随机 task_id 与时间不进 prompt", async () => {
     const taskIds = [IDS.task1, IDS.task2];
     let index = 0;

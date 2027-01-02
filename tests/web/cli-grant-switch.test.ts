@@ -7,6 +7,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createUuidV7 as uuid, type CliBoundGrant } from "@narrative-maestro/shared";
 import { activeGrant, grantOverview } from "../../apps/web/src/features/cli/api.ts";
+import { readClocks } from "../../apps/web/src/features/cli/activity-api.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 
 const project = uuid(),
@@ -48,14 +49,34 @@ afterEach(async () => {
   await disposeDefaultAuthEpochCoordinator();
 });
 
+it("历史书目核对只调用 v3 只读列表，不上报活动或续签", async () => {
+  const { grant_id, state, created_at, expires_at } = current;
+  const fetch = mock(
+    Response.json({
+      data: [{ grant_id, state, created_at, expires_at, project_ids: [project], binding: null }],
+      meta,
+      page: { cursor: null, next_cursor: null, limit: 20, has_more: false }
+    })
+  );
+  const clocks = await readClocks("catalog", new AbortController().signal);
+  expect(clocks.get(grant_id)).toEqual({ state, expires_at });
+  expect(
+    fetch.mock.calls.map(([url, init]) => [
+      url,
+      init?.method,
+      new Headers(init?.headers).get("x-maestro-version")
+    ])
+  ).toEqual([["/api/v1/cli-catalog-grants?limit=20", "GET", "3"]]);
+});
+
 it("有后页时只按全书活动指针取本人本书详情。页内和空位不额外读取", async () => {
   const fetch = mock(head());
   expect(await read()).toEqual(current);
   expect(
     fetch.mock.calls.map(([url, init]) => [url, new Headers(init?.headers).get("x-maestro-version")])
   ).toEqual([
-    [path + "?limit=20", "2"],
-    [path + "/" + current.grant_id, "2"]
+    [path + "?limit=20", "3"],
+    [path + "/" + current.grant_id, "3"]
   ]);
   mock(head());
   const view = await grantOverview(project, { traceId: uuid() });
@@ -68,6 +89,14 @@ it("有后页时只按全书活动指针取本人本书详情。页内和空位�
   const empty = mock(page([], null));
   expect(await read()).toBeNull();
   expect(empty).toHaveBeenCalledTimes(1);
+});
+it("v3 页外详情保留设备共享范围，不填入旧助手身份", async () => {
+  const shared: CliBoundGrant = {
+    ...current,
+    binding: { sharing: "device", device_name: "电脑", mode: "independent", session_id: uuid() }
+  };
+  mock(head(), shared);
+  expect(await read()).toStrictEqual(shared);
 });
 it.each(["其他作品", "其他授权", "已收回"] as const)("页外详情为%s时不能拿旧快照确认", async (why) => {
   mock(head(), {

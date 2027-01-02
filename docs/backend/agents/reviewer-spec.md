@@ -77,11 +77,22 @@ M1 不要求用户点击“开始审核”。进入 REVIEWING 与 `review.auto_r
 
 ### 3.2 在章节工作流中的位置
 
+#### 同书独占审核
+
+**#348 修订已确认。** M1b 起，任何 Reviewer 任务先有本轮 GraphBuilder 成功结果，再取得作品独占，最后才可开始审核。下文旧版文字审核的触发条件只说明历史基线。新规则覆盖站内、外部、人工发起和自动恢复入口。自主定稿不触发审核，也不产生审核通过结论。
+
+- **冻结对象。** 用同一作品、原章、轮次、正文版本及摘要、候选 ID 和内容修订、基线图快照、目录与材料版本定位。锁内核对本轮完成凭据，匹配内容但来源不同仍拒绝。证据、候选、正式前情和计划分栏。正式旧稿、当前工作稿、本轮候选互不替代。
+- **读什么。** 按授权读取本章创作意图、大纲、细纲、正式前情、受审稿全文、候选增量、对照差异和原句定位。未创作的计划明确记为缺项。确无前情时使用可核实的空基线。缺少访问权、已选原件丢失、抽取失败或只完成部分时不得启动。不能用空数组冒充无变化。完整抽取且有[空增量凭据](graphbuilder-spec.md#外部章节抽取)时允许查漏。
+- **怎样审核。** 从正文回查候选是否漏提人物、变化与伏笔，再逐项反查原句、端点、时间与归因。分别核对故事发生顺序、读者获知时点和角色所知，检查提前泄露、误归因、无依据推断及与已确认事实的矛盾。允许指出抽取错漏并提出质疑，必须写明材料缺口和不确定性。不得修改正文、候选或正式图，不得批准、合并或代为修复。
+- **执行边界。** [作品级互斥](../data/repository-and-transaction-contract.md#作品级审核互斥)覆盖从成功占用到终态提交或失效。外部 Reviewer 不设执行时长，失联时作者仍可从网页停止。审核中不得启动 Director 核验、另一章审阅或其他角色。作者仍能编辑，已保存的新版本立即使相关旧任务失效，未同步编辑由网页先标待核对。版本变动后原报告只留历史。要复核修订稿时先完成新抽取，再发起新审核。仅重试未改稿且未变更任何审核依据的失败审核，可复用同轮有效抽取，新任务不得复用旧执行权。
+- **创作授权自然到期。** [已准入的外部审核](../services/agent-tools-spec.md#创作授权到期时的在途任务)仅用已获材料完成同轮审核，无独立时限。原持有者在失联、重启和两轮检查之间持续独占，禁止换人、补读证据、启动其他任务或由 Director 抢先汇总。证据不足时报告局限或明确失败，不得伪造通过。一次有效交回、失败、取消、本人强制停止、撤权或依据失效才释放对应代次。作者始终可手改、停止审核或结束本次创作。旧代次迟到不能写入或释放后来审核。
+- **结果。** 外部逐项意见按[工具契约](../api/m1-api-contract.md#外部写作工具契约)交回，记录执行方式。无法独立时不标独立复核。站内报告仍按本规范留证。结束后 Director 才能解读，作者保留最终决定。下图中的 Director 发起和收取仅表示交接，等待期间无活跃 Director 任务。
+
+#### 站内分层审核
+
 Reviewer 坐落在章节生成与用户确认之间，是整条生产链上**唯一的质量关卡**。一次章节审核对外是**一个任务**（Layer C 任务边界），但任务内部由 Reviewer 自行编排两轮 LLM 调用——textual 轮与 structural 轮（见 §6.1）。两轮对 Director 透明，Director 只看到一份合并后的 `ReviewReport`。完整时序如下：
 
-下图描述完整 Phase 1 目标链；M1 的 dispatch 例外是：Writer/publish/revert 先原子写 durable auto request，由
-AutoReviewCoordinator 直接调 ReviewerService，不经 Director 或前端按钮。M1 当前只执行 textual 轮，GraphBuilder/pending 与
-structural 轮仍后续接入同一 request/basis。
+下图描述完整 Phase 1 目标链。原自动请求持久化与启动审核分开，旧版 M1 直接调用文字审核的行为只保留为迁移基线。新调度按[审核启动约束](../services/auto-review-spec.md#送审请求与执行分离)执行。
 
 ```plantuml
 @startuml
@@ -153,7 +164,7 @@ end
 
 [自主定稿](../../frontend/editor-and-author-mode.md)本次不触发送审或生成报告，保留同版已有报告及其原依据。审核跳写或补写章节时按 [Director §5](director-spec.md)核对未来剧情、揭晓时点与人物所知，指出提前泄露或破坏铺垫的风险，不能要求角色提前履行未来计划。
 
-**两轮的独立性与合并。** textual 轮备齐 §4.2 的冻结材料后即可发起，不等待完整结构基线、正式图谱或 pending。此时可并行装配 structural 轮所需材料。两轮通过 `task_id` 共享任务上下文，Layer B 管理跨轮工具结果的预算与折旧。合并问题时保留各自的 `dimension`，只在 `ReviewReport` 顶层综合评估 `conclusion` 与 `overall_recommendation`。
+**两轮的独立性与合并。** 先完成候选与差异冻结并取得独占。需要两轮时，在同一独占内先 textual 后 structural，禁止在两轮间插入其他角色。两轮通过 `task_id` 共享任务上下文，Layer B 管理跨轮工具结果的预算与折旧。合并问题时保留各自的 `dimension`，只在 `ReviewReport` 顶层综合评估 `conclusion` 与 `overall_recommendation`。
 
 **两轮内部允许自驱查证**：textual / structural 是装配模板与审核层次，不是固定死的工具轮次。Reviewer 在同一个 `chapter_review` 任务内可以根据当前证据自主决定是否继续调用 `resolveEvidence`、`computeMetrics`、pending patch 对照或补充上下文，直到足以产出报告、达到预算 / tool round 上限，或触发 `uncertain_needs_user` / `circuit_breaker`。这一自驱循环必须遵循 `../../architecture.md §8.7.2.1` 与 `../services/context-orchestrator-spec.md §5.2`，每轮继续查证都要有结构化 `rationale`。
 
@@ -187,7 +198,7 @@ Reviewer 的两轮审核（见 §6.1）各自有**不同的附加强基线**—�
 - 当前 Arc 摘要
 - auto request 冻结的当前章 `review_basis`：Rule detailed outline、writing constraints、hook design 与 author intents；它只用于解释
   用户明确意图和 textual consistency，不提前执行 structural 六维
-- M1 跳写、补写新增一项有限例外。只从获准且当前适用的已确认计划、可引用的后文中选取与本章相关的揭晓约束。逐项保留原句、稳定出处、版本、适用位置，以及哪名角色或读者在何时可以知道什么。未来安排只能用于对照。仍不装配其余大纲节点、正式图谱或 pending 增量。
+- M1 跳写、补写新增一项有限例外。只从获准且当前适用的已确认计划、可引用的后文中选取与本章相关的揭晓约束。逐项保留原句、稳定出处、版本、适用位置，以及哪名角色或读者在何时可以知道什么。未来安排只能用于对照。M1b 起只补充与本轮相关且已授权的大纲、细纲、正式前情、候选与差异，禁止扩展为全书任意查询。
 - 本次请求首次取材时固定上述依据，后续分段和恢复沿用同一份。核对裁剪后实际进入审核的内容。计划改动或撤回后，旧报告只说明当时所查，新请求重新取材。授权不足、证据缺失、互相冲突或被裁掉时明确提示无法核实。新增装配和持久化契约另行确认。
 
 **structural 轮的附加强基线**（`assembly_template: 'reviewer_structural'`，同一 `chapter_review` 任务的第 2 轮）：
@@ -215,7 +226,7 @@ Reviewer 在 Phase 1 中的正式审核基线包括：
 
 这四类基线共同构成 Reviewer 的正式判断依据。
 
-M1 只有 textual 轮时，至少还必须消费 auto request 内冻结的当前章 Rule + author intents。Intent 表示用户授权的变化，不等于
+M1b 即使只执行 textual 轮，也要对照冻结候选及证据，并核对 auto request 内冻结的当前章 Rule + author intents。Intent 表示用户授权的变化，不等于
 通过：Reviewer 不得只因旧 Outline 未出现就判错，但仍应检查人物/世界规则/因果冲突、正文是否真正执行 intent，并可建议同步
 上游。Rule 在 request 后修改不能改写本次基线。
 

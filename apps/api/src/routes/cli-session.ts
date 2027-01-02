@@ -16,11 +16,11 @@ import {
 import {
   CLI_FRAME_BYTES,
   CliCommandSchema,
+  CliSharedCommandSchema,
   CliBeginPayloadSchema,
+  CliSharedBeginSchema,
   CliGrantEndPayloadSchema,
   CliRenewStatusPayloadSchema,
-  CliRenewChallengePayloadSchema,
-  CliRenewConfirmPayloadSchema,
   CliPairCodeSchema,
   CliSessionStatusSchema,
   type CliCommand
@@ -40,7 +40,7 @@ import type { AppEnv } from "../types.ts";
 import { JSON_BODY_LIMIT_BYTES } from "../middleware/json-body-limit.ts";
 
 const frameSchema = z.strictObject({
-  v: z.literal(2),
+  v: z.union([z.literal(2), z.literal(3)]),
   op: z.string(),
   session_id: z.uuidv7().toLowerCase(),
   proof: CliPairCodeSchema,
@@ -97,7 +97,12 @@ async function status(service: CliService, source: CliSessionProof) {
             pending_turn_id: access.pendingTurnId
           })
         }
-      : { scope: "catalog", expires_at: access.expiresAt.toISOString(), binding: access.binding }
+      : {
+          scope: "catalog",
+          ...(source.shared && { grant_id: access.id }),
+          expires_at: access.expiresAt.toISOString(),
+          binding: access.binding
+        }
   );
 }
 
@@ -171,7 +176,7 @@ async function dispatch(c: Context<AppEnv>, service: CliService, source: CliSess
           : await service.director.reply(
               source,
               cmd.operation_id,
-              { ...common, turnId: cmd.turn_id, executor: cmd.executor },
+              { ...common, turnId: cmd.turn_id, executor: cmd.executor ?? null },
               request
             );
       return result.replayed
@@ -179,11 +184,16 @@ async function dispatch(c: Context<AppEnv>, service: CliService, source: CliSess
         : ok(c, turnReceipt(result.result), 201);
     }
     case "submit": {
-      if (!cmd.executor) invalid();
+      if (!source.shared && !cmd.executor) invalid();
       const result = await service.submit(
         source,
         cmd.operation_id,
-        { basisId: cmd.basis_id, kind: cmd.kind, text: cmd.text, executor: cmd.executor },
+        {
+          basisId: cmd.basis_id,
+          kind: cmd.kind,
+          text: cmd.text,
+          ...(cmd.executor && { executor: cmd.executor })
+        },
         request
       );
       return result.replayed
@@ -211,9 +221,10 @@ export async function handleCliFrame(
   if (op !== "submit" && size > JSON_BODY_LIMIT_BYTES.compact)
     throw new AppError("request.body_too_large", { params: { max_bytes: JSON_BODY_LIMIT_BYTES.compact } });
   const identity = typeof channel === "function" ? await channel(frame) : channel;
-  const source = cliSessionProof(identity, frame.session_id, frame.proof);
+  if (frame.v === 3 && (!identity || identity.foregroundSession)) invalid();
+  const source = cliSessionProof(identity, frame.session_id, frame.proof, frame.v);
   if (op === "pair.begin") {
-    const begin = CliBeginPayloadSchema.safeParse(payload);
+    const begin = (frame.v === 3 ? CliSharedBeginSchema : CliBeginPayloadSchema).safeParse(payload);
     if (!begin.success) invalid();
     return ok(c, await service.pairing.begin(source, begin.data), 201);
   }
@@ -225,22 +236,13 @@ export async function handleCliFrame(
       ? replayResponse(c, result.responseBody, result.responseStatus)
       : ok(c, result.result);
   }
-  if (op === "status" && identity && CliRenewStatusPayloadSchema.safeParse(payload).success)
-    return ok(c, await service.renewal.status(source));
-  if (op === "renew.challenge") {
-    const ask = CliRenewChallengePayloadSchema.safeParse(payload);
-    if (!ask.success) invalid();
-    return ok(c, await service.renewal.challenge(source, ask.data));
-  }
-  if (op === "renew.confirm") {
-    const confirmation = CliRenewConfirmPayloadSchema.safeParse(payload);
-    if (!confirmation.success) invalid();
-    const result = await service.renewal.confirm(source, confirmation.data);
-    return result.replayed
-      ? replayResponse(c, result.responseBody, result.responseStatus)
-      : ok(c, result.result);
-  }
-  const input = CliCommandSchema.safeParse({ op, ...payload });
+  if (
+    op === "renew.challenge" ||
+    op === "renew.confirm" ||
+    (op === "status" && identity && CliRenewStatusPayloadSchema.safeParse(payload).success)
+  )
+    invalid();
+  const input = (source.shared ? CliSharedCommandSchema : CliCommandSchema).safeParse({ op, ...payload });
   if (!input.success || input.data.op === "exit") invalid();
   return dispatch(c, service, source, input.data);
 }

@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：为模拟 Writer 提供派发和计量两端都必须执行的校验。
+ * 文件摘要：为模拟与本机 Writer 提供派发和计量两端都必须执行的校验。
  */
 
 import type { TenantDb } from "../db/transaction.ts";

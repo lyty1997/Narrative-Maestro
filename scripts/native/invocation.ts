@@ -7,6 +7,7 @@
 import { z } from "zod";
 import {
   CliCommandSchema,
+  CliSharedCommandSchema,
   CliGrantEndPayloadSchema,
   CliKindSchema,
   cliExecutorMatches,
@@ -48,19 +49,40 @@ const actions = new Map([
   ["receipt", "receipt"]
 ]);
 
+interface ByBook {
+  book: string;
+  command: Action | z.infer<typeof end>;
+}
 export function parseAction(
   raw: string,
   op: string,
   kind: string | undefined,
-  assistant: CliAssistant
-): Invocation {
+  assistant: CliAssistant,
+  shared = false,
+  select?: (scope: string) => string
+): Invocation | ByBook {
   const row = commandObject(raw);
   if (row?.["op"] !== op) throw new InvalidInput();
   if (op === "pair.begin") return begin.parse(row);
   if (op === "remote.list") return list.parse(row);
-  const { session_id, ...fields } = row;
-  const command = op === "auth.logout" ? end.parse(fields) : CliCommandSchema.parse(fields);
+  const { session_id, scope, ...fields } = row;
+  let book: string | undefined;
+  if (scope !== undefined) {
+    if (!shared || session_id !== undefined || (scope !== "catalog" && scope !== "project"))
+      throw new InvalidInput();
+    if (scope === "project") {
+      book = z.uuid().toLowerCase().parse(fields["project_id"]);
+      // 作品详情用同一个编号选择委托并指定查询目标。其余命令只在本机选书。
+      if (op !== "project.show") delete fields["project_id"];
+    } else book = "catalog";
+  }
+  const command =
+    op === "auth.logout"
+      ? end.parse(fields)
+      : (shared ? CliSharedCommandSchema : CliCommandSchema).parse(fields);
   if (command.op === "exit" || (command.op === "submit" && command.kind !== kind)) throw new InvalidInput();
+  if (book) return select ? { session_id: reference.parse(select(book)), command } : { book, command };
+  if (shared) return { session_id: reference.parse(session_id), command };
   const checked =
     command.op === "submit" && command.executor === undefined ? { ...command, executor: assistant } : command;
   if (
@@ -76,7 +98,9 @@ export async function invocation(
   jsonl: boolean,
   assistant: CliAssistant,
   input: Readable,
-  tty: boolean
+  tty: boolean,
+  shared = false,
+  select?: (scope: string) => Promise<string>
 ): Promise<Invocation> {
   if (args.some((word) => !/^[a-z_]+$/u.test(word))) throw new InvalidInput();
   const kind = args[0] === "submit" && args.length === 2 ? CliKindSchema.safeParse(args[1]).data : undefined;
@@ -101,9 +125,13 @@ export async function invocation(
       ...(op === "auth.logout" && { operation_id: createUuidV7() })
     });
   }
+  let parsed: Invocation | ByBook;
   try {
-    return parseAction(line, op, kind, assistant);
+    parsed = parseAction(line, op, kind, assistant, shared);
   } catch {
     throw new InvalidInput();
   }
+  if (!("book" in parsed)) return parsed;
+  if (!select) throw new InvalidInput();
+  return { session_id: reference.parse(await select(parsed.book)), command: parsed.command };
 }

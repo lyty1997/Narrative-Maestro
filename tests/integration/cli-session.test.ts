@@ -7,7 +7,7 @@
 import { afterEach, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -54,7 +54,8 @@ interface Answer {
   status?: number;
 }
 async function fixture(assistant: CliAssistant = "codex") {
-  const root = mkdtempSync(join(tmpdir(), "nm-524-"));
+  // Windows 的 TEMP 可为短路径。模拟安装器写入的规范路径。
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "nm-524-")));
   roots.push(root);
   const responses: Answer[] = [];
   const sent: { op: string; payload: Record<string, unknown> }[] = [];
@@ -124,7 +125,30 @@ async function fixture(assistant: CliAssistant = "codex") {
     { secret, session_id, registration, signal: new AbortController().signal },
     pending_until
   );
-  return { send, binding, pending_until, responses, sent };
+  function authorization(
+    grant: { project_id: string; basis_id: string } = { project_id: id(), basis_id: id() }
+  ) {
+    return {
+      data: {
+        scope: "project",
+        grant_id: id(),
+        project_id: grant.project_id,
+        basis_id: grant.basis_id,
+        chapter_id: null,
+        director_chat: true,
+        pending_turn_id: null,
+        conversation_revision: 0,
+        materials: [],
+        allow: ["discussion"],
+        title: "同名书",
+        state: "active",
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 3300000).toISOString(),
+        binding
+      }
+    };
+  }
+  return { send, binding, pending_until, responses, sent, authorization };
 }
 const cursor = { cursor: null, next_cursor: null, limit: 20, has_more: false };
 
@@ -133,7 +157,7 @@ it.each([
   [503, "gitea.unavailable"],
   [409, "request.idempotency_in_progress"]
 ] as const)("交稿返回 %i %s 后只核对原号，查无回执时仍不重投", async (status, error_code) => {
-  const { responses, send, sent } = await fixture();
+  const { responses, send, sent, authorization } = await fixture();
   const input = {
     op: "submit",
     basis_id: id(),
@@ -157,6 +181,7 @@ it.each([
     { status, data: error_code },
     { status: 404, data: "cli.resource_not_found" },
     { data: receipt },
+    authorization(receipt),
     { status: 403, data: "cli.scope_denied" }
   );
   const result = await send(input);
@@ -170,8 +195,98 @@ it.each([
   expect(await send(query)).toEqual(receipt);
   expect(send.outstanding()).toBeUndefined();
   expect(await send({ ...input, operation_id: id() })).toEqual({ error_code: "cli.scope_denied" });
-  expect(sent.map((c) => c.op)).toEqual(["submit", "receipt", "receipt", "submit"]);
+  expect(sent.map((c) => c.op)).toEqual(["submit", "receipt", "receipt", "status", "submit"]);
   expect(explain(result, "submit")).toMatch(/receipt.*不要重复提交/u);
+});
+
+it.each(["撤权", "断线", "换书", "只读"] as const)(
+  "前台写入后在线复核%s，未核实的回执不能解开原号",
+  async (fault) => {
+    const { send, sent, responses, authorization } = await fixture();
+    const { data: grant } = authorization();
+    const input = {
+      op: "submit",
+      basis_id: grant.basis_id,
+      operation_id: id(),
+      kind: "discussion",
+      text: "回环夹具"
+    } as const;
+    const response = {
+      operation_id: input.operation_id,
+      basis_id: input.basis_id,
+      kind: input.kind,
+      project_id: grant.project_id,
+      chapter_id: null,
+      contribution_id: id(),
+      created_at: grant.created_at,
+      executor: "codex",
+      source: "external_cli"
+    };
+    responses.push({ status: 201, data: response });
+    if (fault === "撤权") responses.push({ status: 401, data: "cli.grant_invalid" });
+    else if (fault === "断线") responses.push({ status: 503, data: "system.dependency_unavailable" });
+    else
+      responses.push({ data: fault === "换书" ? { ...grant, project_id: id() } : { ...grant, allow: [] } });
+    if (fault === "撤权" || fault === "断线")
+      expect(await send(input)).toEqual({
+        error_code: fault === "撤权" ? "cli.grant_invalid" : "system.dependency_unavailable"
+      });
+    else await expect(send(input)).rejects.toThrow("作品或授权依据不一致");
+    expect(send.outstanding()).toBe(input.operation_id);
+    expect(await send({ ...input, operation_id: id() })).toEqual({
+      error_code: "request.idempotency_in_progress"
+    });
+    expect(sent.map((r) => r.op)).toEqual(["submit", "status"]);
+    if (fault === "断线") {
+      responses.push({ data: response }, { data: grant });
+      expect(await send({ op: "receipt", operation_id: input.operation_id })).toMatchObject({
+        contribution_id: response.contribution_id
+      });
+      expect(send.outstanding()).toBeUndefined();
+      expect(sent.map((r) => r.op)).toEqual(["submit", "status", "receipt", "status"]);
+    }
+  }
+);
+
+it.each(["撤权", "断线"] as const)("有效回执已交付，再次查回时%s不得复用旧回执", async (fault) => {
+  const { send, sent, responses, authorization } = await fixture("antigravity");
+  const active = authorization();
+  const { basis_id, project_id, created_at } = active.data;
+  const operation_id = id();
+  const receipt = {
+    basis_id,
+    project_id,
+    operation_id,
+    created_at,
+    kind: "discussion",
+    chapter_id: null,
+    contribution_id: id(),
+    source: "external_cli",
+    executor: "antigravity"
+  };
+  responses.push(
+    { status: 201, data: receipt },
+    active,
+    { data: receipt },
+    active,
+    { data: receipt },
+    fault === "撤权"
+      ? { status: 401, data: "cli.grant_invalid" }
+      : { status: 503, data: "system.dependency_unavailable" }
+  );
+  const query = { op: "receipt", operation_id } as const;
+  expect(
+    await send({ op: "submit", basis_id, operation_id, kind: "discussion", text: "联验" })
+  ).toStrictEqual(receipt);
+  expect(await send(query)).toStrictEqual(receipt);
+  expect(await send(query)).toStrictEqual({
+    error_code: fault === "撤权" ? "cli.grant_invalid" : "system.dependency_unavailable"
+  });
+  expect(sent.map((item) => item.op)).toEqual(["submit", "status", "receipt", "status", "receipt", "status"]);
+  expect(sent.filter((item) => item.op === "receipt").map((item) => item.payload)).toEqual([
+    { operation_id },
+    { operation_id }
+  ]);
 });
 
 it("写入已发出但回执损坏，原号在调用抛错后仍然有效", async () => {
@@ -193,12 +308,18 @@ it("写入已发出但回执损坏，原号在调用抛错后仍然有效", asyn
 });
 
 it("书目仅发原查询参数，检索和详情严格核对书名与作品号", async () => {
-  const { responses, send, sent } = await fixture("claude_code");
+  const { responses, send, sent, binding } = await fixture("claude_code");
+  const catalog = {
+    data: { scope: "catalog", binding, expires_at: new Date(Date.now() + 600000).toISOString() }
+  };
   const book = { project_id: id(), title: "一场雨", updated_at: new Date().toISOString() };
   responses.push(
     { data: [book], page: { ...cursor, limit: 1, next_cursor: "next", has_more: true } },
+    catalog,
     { data: [book], page: { ...cursor, cursor: "next" } },
+    catalog,
     { data: book },
+    catalog,
     { data: [book], page: cursor },
     { data: book }
   );
@@ -212,22 +333,30 @@ it("书目仅发原查询参数，检索和详情严格核对书名与作品号"
   });
   await expect(send({ op: "project.show", project_id: book.project_id })).resolves.toEqual(book);
   await expect(send({ op: "project.search", q: "雪" })).rejects.toThrow("书目返回不匹配");
-  await expect(send({ op: "project.show", project_id: id() })).rejects.toThrow("书名与所选作品不符");
-  expect(sent.slice(0, 3)).toEqual([
+  const another = id();
+  await expect(send({ op: "project.show", project_id: another })).rejects.toThrow("书名与所选作品不符");
+  const check = { op: "status", payload: {} };
+  expect(sent).toEqual([
     { op: "project.list", payload: { limit: 1 } },
+    check,
     { op: "project.search", payload: { q: "雨", cursor: "next" } },
-    { op: "project.show", payload: { project_id: book.project_id } }
+    check,
+    { op: "project.show", payload: { project_id: book.project_id } },
+    check,
+    { op: "project.search", payload: { q: "雪" } },
+    { op: "project.show", payload: { project_id: another } }
   ]);
 });
 
 it("允许分享其他助手的原问答，拒绝更换历史署名和游标", async () => {
-  const { responses, send } = await fixture("antigravity");
+  const { responses, send, authorization } = await fixture("antigravity");
   const from = { source: "external_cli", executor: "codex_subagent" };
   const q = { ...from, id: id(), role: "user", content: "问题", sequence: 1, reply_to_message_id: null };
   const a = { ...from, id: id(), role: "director", content: "答复", sequence: 2, reply_to_message_id: q.id };
   const data = { conversation_revision: 2, messages: [q, a], pending_turn: null };
   responses.push(
     { data, page: cursor },
+    authorization(),
     { data: { ...data, messages: [q, { ...a, executor: "antigravity" }] }, page: cursor },
     { data, page: cursor },
     { data: { ...data, messages: [] }, page: { ...cursor, has_more: true, next_cursor: "older" } },
@@ -238,6 +367,53 @@ it("允许分享其他助手的原问答，拒绝更换历史署名和游标", a
   await expect(send({ op: "director.history", cursor: "elsewhere" })).rejects.toThrow("历史分页不匹配");
   await expect(send({ op: "director.history" })).rejects.toThrow("历史分页不匹配");
   await expect(send({ op: "director.history", cursor: "older" })).rejects.toThrow("历史分页不匹配");
+});
+
+it.each([true, false])("历史仅能交付本人所选站内问答，对话权 %s 不扩大范围", async (enabled) => {
+  const { responses, send, authorization, sent } = await fixture();
+  const origin = { source: "platform", executor: null };
+  const question = {
+    ...origin,
+    id: id(),
+    role: "user",
+    content: "问题",
+    sequence: 1,
+    reply_to_message_id: null
+  };
+  const answer = {
+    ...origin,
+    id: id(),
+    role: "director",
+    content: "回答",
+    sequence: 2,
+    reply_to_message_id: question.id
+  };
+  const data = { messages: [question, answer], pending_turn: null, conversation_revision: 2 };
+  const approval = {
+    data: {
+      ...authorization().data,
+      history_message_ids: [question.id, answer.id],
+      ...(!enabled && {
+        director_chat: undefined,
+        pending_turn_id: undefined,
+        conversation_revision: undefined
+      })
+    }
+  };
+  const other = id();
+  const changed = [
+    { ...question, id: other },
+    { ...answer, id: id(), reply_to_message_id: other }
+  ];
+  responses.push(
+    { data, page: cursor },
+    approval,
+    { data: { ...data, messages: changed }, page: cursor },
+    approval
+  );
+  expect(await send({ op: "director.history" })).toMatchObject(data);
+  await expect(send({ op: "director.history" })).rejects.toThrow("作品或授权依据不一致");
+  expect(sent.map((s) => s.op)).toEqual(["director.history", "status", "director.history", "status"]);
 });
 
 it("等待确认只接受原期限，一旦获准不能换回待确认或换设备", async () => {
@@ -259,7 +435,7 @@ it("等待确认只接受原期限，一旦获准不能换回待确认或换设�
 });
 
 it("32 KiB 按编码后的业务字节核对，超出时不建立连接", async () => {
-  const { send, sent, responses } = await fixture();
+  const { send, sent, responses, authorization } = await fixture();
   const payload = {
     operation_id: id(),
     basis_id: id(),
@@ -289,13 +465,16 @@ it("32 KiB 按编码后的业务字节核对，超出时不建立连接", async 
     user_message_id: id(),
     assistant_message_id: id()
   };
-  responses.push({ status: 201, data: result });
+  responses.push({ status: 201, data: result }, authorization(result));
   await expect(send(input)).resolves.toEqual(result);
-  expect(sent).toEqual([{ op: "director.reply", payload }]);
+  expect(sent).toEqual([
+    { op: "director.reply", payload },
+    { op: "status", payload: {} }
+  ]);
 });
 
 it("原号回执采用原记录，同为允许的主助手也不能替换历史子代理答案", async () => {
-  const { send, responses } = await fixture();
+  const { send, responses, authorization } = await fixture();
   const input = {
     op: "director.reply" as const,
     operation_id: id(),
@@ -320,7 +499,15 @@ it("原号回执采用原记录，同为允许的主助手也不能替换历史�
     user_message_id: id(),
     assistant_message_id: id()
   };
-  responses.push({ status: 201, data: old }, { data: old }, { data: { ...old, executor: "codex" } });
+  const current = authorization(old);
+  responses.push(
+    { status: 201, data: old },
+    current,
+    { data: old },
+    current,
+    { data: { ...old, executor: "codex" } },
+    current
+  );
   await expect(send(input)).resolves.toEqual(old);
   const query = { op: "receipt" as const, operation_id: input.operation_id };
   await expect(send(query)).resolves.toEqual(old);
@@ -330,7 +517,7 @@ it("原号回执采用原记录，同为允许的主助手也不能替换历史�
 it.each(["署名", "原轮", "依据", "版本", "完整"])(
   "结果未知后第一次查回也必须对应原回答 %s",
   async (mismatch) => {
-    const { send, responses, sent } = await fixture();
+    const { send, responses, sent, authorization } = await fixture();
     const input = {
       op: "director.reply" as const,
       operation_id: id(),
@@ -356,38 +543,30 @@ it.each(["署名", "原轮", "依据", "版本", "完整"])(
       user_sequence: revision - 1,
       assistant_sequence: revision
     };
-    responses.push({ status: 503, data: null }, { data: reply });
+    responses.push(
+      { status: 503, data: null },
+      { data: reply },
+      authorization({ project_id: reply.project_id, basis_id: input.basis_id })
+    );
     await expect(send(input)).resolves.toEqual({ error_code: "system.dependency_unavailable" });
     await expect(send(input)).resolves.toEqual({ error_code: "request.idempotency_in_progress" });
     const next = send({ op: "receipt", operation_id: input.operation_id });
     if (mismatch === "完整") await expect(next).resolves.toEqual(reply);
-    else await expect(next).rejects.toThrow();
-    expect(sent.map((c) => c.op)).toEqual(["director.reply", "receipt"]);
+    else
+      await expect(next).rejects.toThrow(
+        /原操作署名不符|回执与本轮对话不符|授权依据不一致|回执的操作号或依据不符/u
+      );
+    expect(send.outstanding()).toBe(mismatch === "完整" ? undefined : input.operation_id);
+    expect(sent.map((c) => c.op)).toEqual(["director.reply", "receipt", "status"]);
   }
 );
 
 it.each(["context", "receipt", "project.list", "director.history"] as const)(
   "单书状态确认后拒绝其他项目或依据的 %s 响应",
   async (op) => {
-    const { binding, send, responses } = await fixture();
+    const { authorization, send, responses } = await fixture();
     const time = new Date().toISOString();
-    const active = {
-      scope: "project",
-      grant_id: id(),
-      project_id: id(),
-      basis_id: id(),
-      chapter_id: null,
-      director_chat: true,
-      pending_turn_id: null,
-      conversation_revision: 0,
-      materials: [],
-      allow: ["discussion"],
-      title: "同名书",
-      state: "active",
-      created_at: time,
-      expires_at: new Date(Date.now() + 3300000).toISOString(),
-      binding
-    };
+    const { data: active } = authorization();
     responses.push({ data: active });
     await send({ op: "status" });
     const operation_id = id();
@@ -423,6 +602,9 @@ it.each(["context", "receipt", "project.list", "director.history"] as const)(
         },
         page: cursor
       });
-    await expect(send(op === "receipt" ? { op, operation_id } : { op })).rejects.toThrow();
+    responses.push({ data: active });
+    await expect(send(op === "receipt" ? { op, operation_id } : { op })).rejects.toThrow(
+      "作品或授权依据不一致"
+    );
   }
 );

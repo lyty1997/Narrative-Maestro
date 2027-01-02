@@ -12,6 +12,7 @@ import { createUuidV7 as uuid, type CliPreview, type CliGrantRequest } from "@na
 import { it, expect, vi } from "vitest";
 import type * as Client from "../../apps/web/src/api/client.ts";
 import { GrantEditor } from "../../apps/web/src/features/cli/grant-editor.tsx";
+import { pairName } from "../../apps/web/src/features/cli/pair-preview.tsx";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("../../apps/web/src/api/client.ts", async (importOriginal) => ({
@@ -42,6 +43,19 @@ function entry(name: string) {
   };
 }
 
+it("同名设备的两次分享用申请尾号区分，不把申请编号称为设备编号", () => {
+  const preview: CliPreview = {
+    device_name: "写作电脑",
+    mode: "independent",
+    sharing: "device",
+    pending_until: new Date(Date.now() + 600000).toISOString(),
+    session_id: "018f0000-0000-7000-8000-000000123456"
+  };
+  const next = { ...preview, session_id: "018f0000-0000-7000-8000-000000789abc" };
+  expect(pairName(preview)).toBe("所有助手共享 · 写作电脑 · 申请尾号 123456");
+  expect(pairName(next)).toBe("所有助手共享 · 写作电脑 · 申请尾号 789abc");
+});
+
 it.each(["返回修改", "原登录终止"] as const)("核对期间%s，旧响应不再控制确认页", async (action) => {
   request.mockReset();
   const owner = new AbortController();
@@ -70,7 +84,7 @@ it.each(["返回修改", "原登录终止"] as const)("核对期间%s，旧响�
   const click = (name: string) => fireEvent.click(view.getByRole("button", { name }));
   try {
     const first = entry("旧设备");
-    input("配对码", "A".repeat(43));
+    input("作品分享码", "A".repeat(43));
     input("想请助手做什么", "本次提问");
     click("核对授权");
     expect(request).toHaveBeenCalledTimes(1);
@@ -84,7 +98,7 @@ it.each(["返回修改", "原登录终止"] as const)("核对期间%s，旧响�
     }
     click("返回修改");
     const next = entry("新设备");
-    input("配对码", "B".repeat(42) + "A");
+    input("作品分享码", "B".repeat(42) + "A");
     click("核对授权");
     request.mockResolvedValueOnce({
       data: [],
@@ -158,7 +172,7 @@ it.each(["完成核对", "返回修改", "退出登录"] as const)(
           page: { limit: 20, cursor: null, next_cursor: "older", has_more: true }
         })
         .mockReturnValueOnce(delayed);
-      fireEvent.change(view.getByLabelText("配对码"), { target: { value: "A".repeat(43) } });
+      fireEvent.change(view.getByLabelText("作品分享码"), { target: { value: "A".repeat(43) } });
       fireEvent.change(view.getByLabelText("想请助手做什么"), { target: { value: "本次提问" } });
       const click = (name: string) => fireEvent.click(view.getByRole("button", { name }));
       click("核对授权");

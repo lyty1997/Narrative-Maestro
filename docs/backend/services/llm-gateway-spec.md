@@ -679,13 +679,56 @@ HTTP body 不进入 wire。每个错误对应明确处理建议，调用方据�
 - **ProviderAdapter 适配**：Gateway 内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 封装多 provider 差异；不依赖 LiteLLM TS SDK。LiteLLM Proxy / New API 仅作为外部 OpenAI-compatible provider adapter 预留，避免与本文档 §5 兜底链 / §6 路由表重复实现冲突
 - **BYOK 不暴露给用户**：Phase 1 所有 LLM 调用走平台 key 池；BYOK 仅作为平台运维侧的内部 key 管理能力
 - **官方 key 池规模**：M1 只要求 DeepSeek 官方配置入口；Moonshot / 智谱与多家族中转站随 M3 路由任务接入
-- **M1 配置装配**：provider 凭据（`DEEPSEEK_API_KEY` / base URL / 超时）与缺省模型经 `packages/llm/src/env.ts` 的 `loadLlmConfigFromEnv` 在系统边界 zod 校验（key **可选**：缺则无真实 provider，本地可注入 mock 跑通链路）；`createLlmGateway`（`packages/llm/src/gateway-factory.ts`）是 Gateway **唯一装配点**——注册 provider、钉死 M1 极简路由、注入计量依赖，缺 key 且不注入 mock 时**装配期 fail-fast**（不静默降级到假流）。同一 Gateway 内 `providerId` 必须唯一，真实 adapter 与注入 mock 等任意重复 ID 均在装配期 fail-fast，禁止后注册实例覆盖既有 provider 后仍沿用旧路由 family / 计量身份。模型**单价表**是官方定价配置数据、不进 env loader，由组合根注入（`cost.ts`「不内置假价」）；完整多渠道路由 / §6.3 `ModelRoutingConfig` 落地留 M3
+- **M1 配置装配**：以下说明 DeepSeek 和模拟渠道，本机独立装配见 §10.1。provider 凭据（`DEEPSEEK_API_KEY` / base URL / 超时）与缺省模型经 `packages/llm/src/env.ts` 的 `loadLlmConfigFromEnv` 在系统边界 zod 校验（key **可选**：缺则无真实 provider，本地可注入 mock 跑通链路）；`createLlmGateway`（`packages/llm/src/gateway-factory.ts`）是 Gateway **唯一装配点**——注册 provider、钉死 M1 极简路由、注入计量依赖，缺 key 且不注入 mock 时**装配期 fail-fast**（不静默降级到假流）。同一 Gateway 内 `providerId` 必须唯一，真实 adapter 与注入 mock 等任意重复 ID 均在装配期 fail-fast，禁止后注册实例覆盖既有 provider 后仍沿用旧路由 family / 计量身份。模型**单价表**是官方定价配置数据、不进 env loader，由组合根注入（`cost.ts`「不内置假价」）；完整多渠道路由 / §6.3 `ModelRoutingConfig` 落地留 M3
 - **流式断线恢复**：M1 断线后服务端继续拉取并完成业务，但不持久化 / 重放 chunk；刷新读取章节最终状态。chunk 持久化与 sequence 续传留 Phase 2
 - **多实例流式路由**：Phase 1 用 sticky session 让 SSE 连接绑定到处理它的实例；消息总线模式留 Phase 2
 - **成本预警。** 用户月输入、月输出、项目月费用和本次授权共同约束，保留余量提示，达到硬限不得新增外呼。日配额和跨项目月成本上限后移。
 - **健康检查**：provider pool 健康窗口随 M3 完整路由接入；M1 只记录单次调用结果与可观测错误
 - **重试。** M1 受 §4 的执行证据、输出、授权和次数共同约束。完整降级与任务切片留 M3。
 - **缓存**：Phase 1 仅自动消费 DeepSeek `prompt_cache_hit_tokens` 折扣；不主动做 provider-specific `cache_control` 优化（Kimi / GLM 当前无公开 prompt cache 接口）。但 Orchestrator 必须按 `context-orchestrator-spec.md §4.4` 做 prompt-cache-friendly 确定性装配，Gateway 必须记录 cache 诊断字段；高级显式缓存策略留 Phase 2
+
+---
+
+### 10.1 自部署本地推理（已确认）
+
+**使用方式。** 写作机管理员显式选用本机模型后，作者仍在原工作台对话、起草和审核。Windows 端无需安装模型或修改助手配置。首轮在 162 的隔离开发实例验证，沿用现有生产配额准入和内容安全检查。已部署的写作服务、164 与 168 的零计费模拟回归不自动切换。这里的本地推理独立于 #17、#369 的付费服务验收。
+
+**配置和边界。** 由 `loadLlmConfigFromEnv` 校验，`createLlmGateway` 统一装配。未选择本地模式时，API 和既有测试保持原行为。仅设置默认模型名或放入云端密钥不能启用本地推理。
+
+| 写作机配置 | 本轮取值 | 用途 |
+|---|---|---|
+| `LLM_PROVIDER` | `local` | 显式选择本地渠道，拒绝未知模式 |
+| `LOCAL_LLM_BASE_URL` | `http://127.0.0.1:18081/v1` | 本机回环服务，须为固定 IPv4 回环、显式端口和该路径 |
+| `LLM_DEFAULT_MODEL` | `qwen4-35b-a3b` | 必填，按原名请求、验证和记账 |
+| `LOCAL_LLM_CONTEXT_TOKENS` | `131072` | 必填，按实际服务配置，可用 32K、128K、256K、512K 或 1M 等单槽窗口 |
+
+浏览器、作品、MCP 和模型输出均不能指定地址或改写模型。拒绝域名、其他地址、用户信息、查询、片段、额外路径和重定向。直连回环，不转发平台密钥、作者登录态或设备凭据。管理员负责信任本机服务及其日志策略。不可用、超时、模型不符、协议异常或预算不足均明确失败，不切换云端或模拟回复。正式调用不依赖管理端点 `/props`。
+
+**调用和取材。** 经现有 Director、Writer、Reviewer 的服务入口和上下文编排器，按 [llama.cpp 的 Chat Completions 接口](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)支持同步与流式请求。首个实测配置关闭思考输出，推理字段不得混入正文、历史或报告。结构化任务沿用各自输出契约和服务端校验，Reviewer 可随请求提供从现有校验器导出的 JSON Schema。禁止修剪非法输出后冒充成功。新增渠道不改变审核顺序、署名、快照及作品权限。
+
+仅为本地路由调整调用计划。保留 4,096 token 余量，窗口足够时保留原预算，128K 下 Writer 为 100,000 输入与 16,000 输出，审核为 80,000 输入与 8,000 输出。窗口不足时才将最大输出收至原任务上限与 4,096 中较小值。输入上限取原任务上限与剩余窗口中较小值。例如 32,768 的窗口为起草和审核各保留最多 24,576 输入、4,096 输出。按调整后的计划组装上下文和执行，不能先按云端窗口取材再截字符串。必需材料放不下时沿用 `llm.budget_exceeded` 等既有异常路径。不能伪造容量或把截断结尾当完整结果。
+
+**计量和流式终态。** 写作机账本 `llm_usage_events.provider` 记录渠道 ID `local_openai`，工作台流式用量事件的 `provider` 记录渠道类别 `local`。只对显式配置的本机模型按外部 API 支出零元结算，实际 token 仍按尝试计入原账本。流式请求设置 [include_usage](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)。校验同一响应标识、精确模型名、单一结束原因、唯一用量和结束标记。支持用量随最后一个选择返回或独立空选择帧。输入总量已含缓存，不能重复计入。缺失、冲突、断流和取消沿用已有失败及计量规则，未知消耗不得补零，已输出后不得自动重发。日志不留正文、原始响应或思考内容。
+
+**验收。** 先验证配置、窗口边界、请求与响应、取消及故障反例，再用 162 的独立虚构作者和作品验证工作台到模型的实际调用。分别核对 Director 对话、Writer 候选、Reviewer 证据与报告、流式回读和账本。模型输出不合格要记录为失败。停用本地模式后复跑默认模拟路径。验证错误模型、错误地址、异常终帧、超预算、断线及本地服务离线均不调用付费渠道。窗口扩容另用 128K 与 256K 实例测速度、稳定性和审核质量，百万字样书作为后续系统验收，保留 120 章快速回归。单独的 HTTP 探测、外部助手、模拟回归和 120 章质量实验不能代替应用接入验收。
+
+### 10.2 本地候选稿的计价记录（已确认）
+
+从编辑器点「起草一版」会产生 `director_planning` 和 `writer_proposal` 两次独立调用。后者必须先登记 `writing_attempts`。0036 仅允许模拟计价快照，直接生成章节的 `writer_chapter_draft` 不经过这张表。0056 及后续版本同时适配网关与[计价快照约束](../data/data-model.md#本地候选计价增量已确认)。
+
+只允许组合根登记的本机适配器与精确模型使用 `local` 计价。保留已确认的零外部支出、实际用量、月份、租约、未明结果不得重发和按书隔离。未登记的渠道、仿冒同名的模拟渠道、有价调用、BYOK 和旧库均拒绝本机候选外呼。验收时从网页发起，逐项核对尝试与流水，先确认原稿未改，再对比、采用并重开。拒绝和断线反例也要核实未擅自覆盖原稿。
+
+### 10.3 网关尝试与历史价格（已确认）
+
+#417、#423 的流式校验和按时计价按 §10 的已确认规则在本地回放。#418、#426 在[独立尝试记录](../data/data-model.md#网关调用尝试增量已确认)中保留重启后的执行证据与可复算的价格。仅接入 DeepSeek 渠道，隔离验收用本机 HTTP 替身，不打开网页付费渠道。候选稿仍按 §10.2 单独处理。
+
+以服务端逻辑请求标识关联同一任务的一至两次物理调用。派发前冻结请求名、模型、渠道、作者月份、计价版本、时段、各项单价、倍率及币种。使用明确覆盖所选北京日期的节假日表。计价配置和日历均由部署者提供，样例不作线上默认。只有受信渠道明确返回未受理的限流响应、未收到任何内容、首个尝试已持久释放且重试条件仍成立，才允许再发一次。裸断线、超时、取消、未知响应与结算失败保留待核。未决调用不能因重启再发。有效终态的原始计数、流水、月累计和尝试完成一次提交。无相应存储能力的真实渠道在发出请求前终止。#368 另验完整配额和当次费用授权，#511 另经本人授权后才可发真实请求。
+
+**本轮回放约定**
+
+- 同一业务任务只有一次模型请求时，服务端可复用任务 ID 作为 `requestId`。一个任务需要多次独立请求时，由编排方为每次请求保留不同且稳定的 ID。恢复时只用原编号查询 `gatewayAttempts.listByRequest`，也可按物理调用 ID 查询 `read`。未明结果不能改编号转发。本文不增加面向作者的网络接口。
+- 0057 记录每次派发。结算和未受理两列均空表示待核。对账按原流水和冻结的十进制费率复算，命中、未命中和输出分开，先合计再乘倍率，最后四舍五入一次。部署者在 `flashTariff` 中提供计价版本、两档单价及北京自然日逐日标记。缺日、缺价或未知模型在派发前停止。
+- 本机计数替身的未受理反例采用 HTTP 429 和严格匹配的 JSON 错误对象，类型为 `rate_limit_error`，代码为 `request_not_accepted`。这是回放证据格式，尚无官方实测可证明普通 429 具备相同语义。真实渠道无明确证明时一律待核。仅使用测试密钥占位，回放不接入任何计费账号。
 
 ---
 

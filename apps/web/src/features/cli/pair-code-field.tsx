@@ -3,7 +3,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：在查找书名和单书授权时说明配对码来源，并提示重新复制无效的码。
+ * 文件摘要：在查找书名和单书授权时说明作品分享码来源，并提示重新复制无效的码。
  */
 
 import * as React from "react";
@@ -20,13 +20,13 @@ export function PairCodeField({ code, change }: Props): React.ReactElement {
   return (
     <div>
       <label>
-        配对码
+        作品分享码
         <input
           required
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
-          placeholder="外部 Agent 助手获取的配对码"
+          placeholder="粘贴外部助手提供的作品分享码"
           aria-describedby={invalid ? errorId : undefined}
           aria-invalid={invalid}
           value={code}
@@ -37,7 +37,7 @@ export function PairCodeField({ code, change }: Props): React.ReactElement {
       </label>
       {invalid && (
         <p id={errorId} role="alert">
-          配对码格式不对，请重新复制完整的配对码。
+          作品分享码格式不对，请重新复制完整的作品分享码。
         </p>
       )}
     </div>

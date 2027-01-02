@@ -13,6 +13,7 @@ import {
 } from "@narrative-maestro/shared";
 import type { Command } from "./commands.ts";
 import type { Action, Result } from "./results.ts";
+import { checkScope, type Approved } from "./scope.ts";
 
 type Write = Extract<Command, { op: "submit" | "director.chat" | "director.reply" }>;
 const digest = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -49,12 +50,23 @@ export function uncertainWrite(code: ErrorCode): boolean {
 }
 
 // 两个前台均逐条执行。原请求可能已经提交，只有内容和署名均匹配的回执能解开限制。
-export function guardWrites(send: (command: Action) => Promise<Result>, assistant?: CliAssistant) {
+export function guardWrites(
+  send: (command: Action) => Promise<Result>,
+  signal: AbortSignal,
+  assistant?: CliAssistant
+) {
+  let active: Approved | undefined;
+  function accept(status: Approved) {
+    if (active) checkScope(active, status);
+    active = status;
+  }
   const received = new Map<string, string>();
   let uncertain: ExpectedReceipt | undefined;
   async function run(input: Action): Promise<Result> {
     if (uncertain && (input.op !== "receipt" || input.operation_id !== uncertain.operation_id))
       return { error_code: "request.idempotency_in_progress" };
+    if (active?.scope === "project" && "basis_id" in input && input.basis_id !== active.basis_id)
+      return { error_code: "cli.basis_changed" };
     const command =
       assistant && input.op === "submit" && input.executor === undefined
         ? { ...input, executor: assistant }
@@ -64,9 +76,31 @@ export function guardWrites(send: (command: Action) => Promise<Result>, assistan
       command.op === "submit" || command.op === "director.chat" || command.op === "director.reply";
     if (writing) uncertain = expectedReceipt(command);
     const result = await send(command);
+    signal.throwIfAborted();
     if ("error_code" in result) {
       if (writing && !uncertainWrite(result.error_code)) uncertain = undefined;
-    } else if ("operation_id" in result) {
+      return result;
+    }
+    if ("scope" in result) {
+      accept(result);
+      return result;
+    }
+    if ("pending_until" in result) {
+      if (active) throw new Error("申请不符");
+      return result;
+    }
+    // 仅状态请求自身可以直接交付。业务帧在途时可能撤权。复核失败不能被
+    // 解释成原写入未受理，必须保留原操作号，不能再次提交。
+    const latest = await send({ op: "status" });
+    signal.throwIfAborted();
+    if ("error_code" in latest)
+      return latest.error_code === "cli.grant_invalid"
+        ? latest
+        : { error_code: "system.dependency_unavailable" };
+    if (!("scope" in latest)) throw new Error("缺少原授权");
+    accept(latest);
+    checkScope(latest, result);
+    if ("operation_id" in result) {
       // 即时回执已由 readResult 对照本条请求核验。
       if (command.op === "receipt" && uncertain) checkReceipt(uncertain, result);
       const checksum = digest(JSON.stringify(result));

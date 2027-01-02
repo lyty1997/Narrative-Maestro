@@ -26,7 +26,7 @@ import { offer, publicInput, type Ask } from "../native/public-files.ts";
 import { insist, SetupStop } from "./system.ts";
 import { account, authorizedKey } from "./restrictions.ts";
 import type { Installation } from "./installation.ts";
-import { register } from "./registry.ts";
+import { register, type RegistrationCheck } from "./registry.ts";
 
 export function priorAnswer(registry: SshRegistry, request: Transfer<DeviceRequest>) {
   const key = sshFingerprint(request.data.ssh_public_key);
@@ -113,20 +113,7 @@ export async function approve(
     const name = MachineNameSchema.parse(
       (await ask("请输入便于辨认的写作机名称，按回车使用本机名称。")) || hostname()
     );
-    response = deviceAnswer(
-      JSON.stringify({
-        v: 2,
-        request_id: data.request_id,
-        request_sha256: request.sha256,
-        device_id: createUuidV7(),
-        writer_name: name,
-        host,
-        port: site.listener.port,
-        account,
-        host_key: site.listener.hostKey
-      }),
-      request
-    );
+    response = issueAnswer(site, request, host, name);
     console.log("允许连接", data.device_name, "→", name, host, "端口", site.listener.port);
     console.log("将新增一份待核对登记及一条专用公钥。只允许设备核对，不授予作品权限。");
     if ((await ask("输入 ALLOW 允许连接，其他输入取消。")) !== "ALLOW") {
@@ -134,17 +121,7 @@ export async function approve(
       return;
     }
     insist(addresses().has(host), "所选地址已变化，未登记。");
-    const device = {
-      deviceId: response.data.device_id,
-      fingerprint: sshFingerprint(data.ssh_public_key),
-      entries: entriesFor(data),
-      enrollment: { request: request.raw, answer: response.raw }
-    };
-    const registry = SshRegistrySchema.parse({
-      ...site.registry,
-      devices: [...site.registry.devices, device]
-    });
-    await register(site, registry, authorizedKey(data.ssh_public_key), hash, signal);
+    await saveEnrollment(site, request, response, hash, signal);
     console.log("待核对。请在另一台电脑导入连接信息并测试。");
   }
   console.log("答复校验码 SHA-256", response.sha256);
@@ -153,4 +130,46 @@ export async function approve(
   } catch {
     throw new SetupStop("已保留登记，但未能导出连接信息。可以再次导入原申请，选择新的空目录或复制。");
   }
+}
+export function issueAnswer(
+  site: Installation,
+  request: Transfer<DeviceRequest>,
+  host: string,
+  name: string
+) {
+  return deviceAnswer(
+    JSON.stringify({
+      v: 2,
+      request_id: request.data.request_id,
+      request_sha256: request.sha256,
+      device_id: createUuidV7(),
+      writer_name: name,
+      host,
+      port: site.listener.port,
+      account,
+      host_key: site.listener.hostKey
+    }),
+    request
+  );
+}
+export async function saveEnrollment(
+  site: Installation,
+  request: Transfer<DeviceRequest>,
+  response: ReturnType<typeof issueAnswer>,
+  hash: string,
+  signal: AbortSignal,
+  check?: RegistrationCheck
+) {
+  const data = request.data;
+  const device = {
+    deviceId: response.data.device_id,
+    fingerprint: sshFingerprint(data.ssh_public_key),
+    entries: entriesFor(data),
+    enrollment: { request: request.raw, answer: response.raw }
+  };
+  const registry = SshRegistrySchema.parse({
+    ...site.registry,
+    devices: [...site.registry.devices, device]
+  });
+  await register(site, registry, authorizedKey(data.ssh_public_key), hash, signal, check);
 }

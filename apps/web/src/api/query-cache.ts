@@ -4,6 +4,7 @@
  * 文件摘要：提供由 query-key 工厂驱动的精确 cache invalidation 与 draft remove 基元。
  */
 
+import { isRequestTimeout, requestTimeout } from "./request-timeout.ts";
 import {
   CancelledError,
   QueryObserver,
@@ -25,6 +26,35 @@ interface RefreshOwner {
   readonly generation: number | undefined;
 }
 const refreshOwners = new WeakMap<Promise<unknown>, RefreshOwner>();
+// TanStack 取消会新建 AbortError。保留同次物理读取的信号身份和重试上下文，
+// 只有当前 owner 真正取消这次读取时才传递它的截止原因，旧 owner 不得跨次传播。
+const physicalReads = new WeakMap<AbortSignal, AbortSignal>();
+export function queryReadSignal({
+  client,
+  queryKey,
+  signal
+}: {
+  client: QueryClient;
+  queryKey: QueryKey;
+  signal: AbortSignal;
+}): AbortSignal {
+  const existing = physicalReads.get(signal);
+  if (existing) return existing;
+  const pending = client.getQueryCache().find({ queryKey, exact: true })?.promise;
+  if (!pending || signal.aborted) return signal;
+  const relay = new AbortController();
+  signal.addEventListener(
+    "abort",
+    () => {
+      const owner = refreshOwners.get(pending)?.signal;
+      relay.abort(owner?.aborted && isRequestTimeout(owner.reason) ? owner.reason : signal.reason);
+    },
+    { once: true }
+  );
+  physicalReads.set(signal, relay.signal);
+  return relay.signal;
+}
+
 const readTraces = new WeakMap<Promise<unknown>, string>();
 
 /** 只关联本次启动的物理读取。绑定到 queryFn 配置会令后续独立的焦点刷新也继承旧 trace。 */
@@ -71,7 +101,7 @@ export async function withQueryReadTimeout<T>(
   const deadline = new AbortController();
   const signal = AbortSignal.any([owner, deadline.signal]);
   const timer = setTimeout(() => {
-    deadline.abort(new QueryReadTimeoutError("刷新等待超时"));
+    deadline.abort(requestTimeout(new QueryReadTimeoutError("刷新等待超时")));
   }, 30_000);
   try {
     return await read(signal);

@@ -26,6 +26,7 @@ const EXPECTED_OPERATION_TYPES = [
   "outline.delete",
   "rule.create",
   "cli.grant.create",
+  "cli.grant.extend",
   "cli.grant.revoke",
   "cli.contribution.create",
   "cli.catalog.authorize",
@@ -81,7 +82,7 @@ const PRODUCTION_SOURCES = ["apps", "packages"].flatMap((directory) =>
 
 function relativeSourcesMatching(pattern: RegExp): readonly string[] {
   return PRODUCTION_SOURCES.filter((file) => pattern.test(readFileSync(file, "utf8"))).map((file) =>
-    path.relative(REPO_ROOT, file)
+    path.relative(REPO_ROOT, file).split(path.sep).join("/")
   );
 }
 

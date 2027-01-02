@@ -64,7 +64,7 @@ it("活动授权位于页尾、页首、空页外，分页不插队，详情不�
   });
   const full = single.parse(out.body).data;
   expect(full).toEqual(page.parse(head.body).data[0]);
-  expect(full.binding?.assistant).toBe("claude_code");
+  expect(full.binding).toMatchObject({ assistant: "claude_code" });
   expect(out.cache).toBe("no-store");
   // 已签发行按创建微秒排，不能用 UUID 顺序推断活动行。
   await f.admin`UPDATE cli_grants SET created_at=created_at-interval '4 minutes',
@@ -97,7 +97,8 @@ it("活动授权位于页尾、页首、空页外，分页不插队，详情不�
   }
   expect((await f.web(a, path, undefined, undefined, { ...v2, Cookie: "" })).status).toBe(401);
   expect((await f.web(a, path + "?limit=1")).status).toBe(400);
-  expect((await f.web(a, path, undefined, undefined, { "X-Maestro-Version": "3" })).status).toBe(400);
+  expect((await f.web(a, path, undefined, undefined, { "X-Maestro-Version": "3" })).status).toBe(200);
+  expect((await f.web(a, path, undefined, undefined, { "X-Maestro-Version": "4" })).status).toBe(400);
   // 复用原游标。作者看完上一页后记录位置改变，页内不再有条目也必须能找到活动授权。
   await f.admin`UPDATE cli_grants SET created_at=created_at+interval '4 minutes',
     last_author_activity_at=last_author_activity_at+interval '4 minutes',

@@ -162,7 +162,7 @@ export function createCliDirectorService(deps: CliServiceDeps): CliDirectorServi
           externalEffect: async () => {
             if (!answering) return null;
             // 委托和入口签发后不可更改。原号改签先由幂等摘要拒绝，新的错误署名不能抢占主会话。
-            checkCliExecutor(grant, "director.reply", input.executor);
+            checkCliExecutor(grant, "director.reply", input.executor ?? undefined);
             try {
               return await coordinated(() => guard.acquire());
             } catch (error) {

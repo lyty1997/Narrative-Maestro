@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import type * as Os from "node:os";
 import { CliSessionStatusSchema, createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { example } from "../../scripts/native-check/writing.ts";
 import {
@@ -30,6 +31,7 @@ import {
   type Registration
 } from "../../scripts/native/package.ts";
 import { ReminderIndex } from "../../scripts/native/reminder-index.ts";
+import { commitUpgrade, plan } from "../../scripts/native/install.ts";
 import { vaultEnvironment } from "../../scripts/native/windows-vault.ts";
 import { spawn } from "node:child_process";
 import { foregroundChecks } from "../../scripts/native/reminder-foreground.ts";
@@ -38,8 +40,15 @@ import { serveReminders } from "../../scripts/native/reminder-service.ts";
 import { setTimeout as wait } from "node:timers/promises";
 import { sampleDevice } from "./device-sample.ts";
 
+const profile = vi.hoisted(() => ({ home: "" }));
+vi.mock("node:os", async (load) => ({
+  ...(await load<typeof Os>()),
+  homedir: () => profile.home
+}));
+
 const roots: string[] = [];
 afterEach(() => {
+  profile.home = "";
   vi.useRealTimers();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -78,6 +87,55 @@ function setup() {
   const until = new Date(Date.now() + 3600000).toISOString();
   return { index, peer, row, other, until, home };
 }
+it.runIf(process.platform === "win32")("保留原入口升级只清理本安装旧调度，发布失败不清理", () => {
+  const { home, index, row, other, until } = setup();
+  profile.home = home;
+  writeFileSync(join(dirname(row.path), notice), "说明");
+  const first = uuid(),
+    second = uuid(),
+    foreign = uuid(),
+    sibling = uuid();
+  index.arm(row, first, until);
+  index.arm(row, second, until);
+  index.arm(other, foreign, until);
+  index.arm({ ...row, entry: { ...row.entry, entry_id: uuid() } }, sibling, until);
+  const root = dirname(dirname(row.path));
+  const job = plan(root, { ...row.package, version: "1.1.0" }, row, row.entry);
+  const before = index.list();
+  expect(before).toHaveLength(4);
+  expect(() => {
+    commitUpgrade(job, () => {
+      throw Error("登记失败");
+    });
+  }).toThrow("登记失败");
+  expect(index.list()).toEqual(before);
+  commitUpgrade(job, () => {
+    if (!job.next) throw Error("缺少新版");
+    writeFileSync(join(root, receipt), encode(job.next));
+  });
+  expect(
+    index
+      .list()
+      .map((job) => job.id)
+      .sort()
+  ).toEqual([foreign, sibling].sort());
+});
+it("最后一份旧调度清除后不可沿用启动票，重复清理不影响其他安装", () => {
+  const { index, row, other, until } = setup();
+  const old = index.arm(row, uuid(), until);
+  if (!old) throw Error("缺少旧票");
+  index.retireInstallation(row);
+  expect(index.list()).toEqual([]);
+  const next = index.arm(other, uuid(), until);
+  if (!next) throw Error("缺少新票");
+  index.retireInstallation(row);
+  try {
+    expect(index.take(old)).toBe(false);
+    expect(index.take(next)).toBe(true);
+  } finally {
+    index.release();
+  }
+});
 it("同用户多个入口只有一个进程持有调度，原进程释放前新加入的授权仍有归属", () => {
   const { index, peer, row, other, until } = setup();
   const a = uuid(),

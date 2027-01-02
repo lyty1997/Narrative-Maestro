@@ -22,6 +22,8 @@
  *       provider.call / callStream 若抛传输层异常（无 terminal usage）则直接上抛，由上层（A.12）的重试处理。
  */
 import type {
+  GatewayReservation,
+  GatewayReceipt,
   LlmUsageEventInput,
   LlmUsageEventRecord,
   ProjectId,
@@ -33,7 +35,11 @@ import type {
 } from "@narrative-maestro/core";
 import { UuidSchema, type CurrencyCode } from "@narrative-maestro/shared";
 
+import { DeepSeekProvider } from "./deepseek-provider.ts";
+import { FLASH_MODEL, isFlashModel } from "./deepseek-models.ts";
+import { LlmProviderError, NotAcceptedError } from "./provider-error.ts";
 import { MockLlmProvider } from "./mock-provider.ts";
+import { LOCAL_PROVIDER_ID, LocalLlmProvider } from "./local-provider.ts";
 import type {
   LlmProvider,
   LlmProviderCallOptions,
@@ -50,6 +56,8 @@ import type {
 import {
   computeCostMicrounits,
   resolveModelPricing,
+  resolveFlashPricing,
+  type FlashTariff,
   type ModelPricing,
   type ModelPricingTable
 } from "./cost.ts";
@@ -98,6 +106,7 @@ export interface MeteredLlmCallDeps {
   withTenantTransaction: WithTenantTransaction;
   // 模型单价表（配置数据，A.12 供正式价；actual attempt 外呼前解析并校验，缺登记即 fail-fast）。
   pricing: ModelPricingTable;
+  readonly flashTariff?: FlashTariff;
   // provider 加价系数（ProviderPool.cost_multiplier）；组合根必须显式注入，mock 也显式返回 1，禁止缺配置静默错计。
   providerCostMultiplier: (provider: ProviderId) => number;
   // 章节归因强校验钩子：带 chapterId 的调用必传，解析章节实属 project 与归因比对（DB 查询委托调用方，保持本层 DB 无关）。
@@ -211,6 +220,7 @@ function assertProviderAttempt(
 }
 
 interface PreparedMeteredAttempt {
+  readonly reservation?: GatewayReservation;
   readonly tenantCtx: TenantContext;
   readonly modelPricing: Readonly<ModelPricing>;
   readonly providerCostMultiplier: number;
@@ -234,7 +244,7 @@ async function prepareMeteredAttempt(
       `provider attempt 非法：maxOutputTokens 必须是正安全整数，实际为 ${String(input.maxOutputTokens)}`
     );
   }
-  const modelPricing = resolveModelPricing(input.attempt.model, deps.pricing);
+  const cloud = deps.provider instanceof DeepSeekProvider;
   const providerCostMultiplier = deps.providerCostMultiplier(input.attempt.providerId);
   if (!Number.isFinite(providerCostMultiplier) || providerCostMultiplier < 0) {
     throw new InvalidProviderCostMultiplierError(input.attempt.providerId, providerCostMultiplier);
@@ -244,7 +254,46 @@ async function prepareMeteredAttempt(
   const timeZone = deps.resolveUserTimezone
     ? await deps.resolveUserTimezone(tenantCtx)
     : PERIOD_FALLBACK_TIMEZONE;
-  const periodMonth = resolvePeriodMonth(deps.clock.now(), timeZone);
+  const requestedAt = deps.clock.now();
+  const periodMonth = resolvePeriodMonth(requestedAt, timeZone);
+  if (cloud) {
+    const attempt = input.attempt;
+    if (
+      input.isByok ||
+      attempt.model !== FLASH_MODEL ||
+      attempt.providerId !== "deepseek" ||
+      input.taskKind === "writer_proposal" ||
+      providerCostMultiplier <= 0 ||
+      attempt.attemptNo > 2
+    )
+      throw new ProviderAttemptError("未登记的 DeepSeek 调用");
+    const rate = resolveFlashPricing(input.modelRequested, requestedAt, deps.flashTariff);
+    const reservation: GatewayReservation = {
+      ...tenantCtx,
+      projectId: meterCtx.projectId,
+      chapterId: meterCtx.chapterId,
+      callId: attempt.callId,
+      requestId: input.requestId ?? input.taskId,
+      attemptNo: attempt.attemptNo,
+      taskId: input.taskId,
+      taskKind: input.taskKind,
+      traceId: input.traceId,
+      provider: attempt.providerId,
+      modelRequested: input.modelRequested,
+      modelPlanned: attempt.model,
+      periodMonth,
+      requestedAt,
+      tariffVersion: rate.version,
+      band: rate.band,
+      currency: deps.currency,
+      inputRate: String(rate.inputPerToken),
+      hitRate: String(rate.cacheHitPerToken),
+      outputRate: String(rate.outputPerToken),
+      multiplier: String(providerCostMultiplier)
+    };
+    return { tenantCtx, modelPricing: rate, providerCostMultiplier, periodMonth, isByok: false, reservation };
+  }
+  const modelPricing = resolveModelPricing(input.attempt.model, deps.pricing);
 
   return {
     tenantCtx,
@@ -267,6 +316,7 @@ function toProviderRequest(input: Readonly<MeteredLlmCallInput>): LlmProviderReq
 }
 
 function assertProviderResult(
+  flash: boolean,
   input: Readonly<MeteredLlmCallInput>,
   result: Readonly<LlmProviderResult>
 ): void {
@@ -275,7 +325,7 @@ function assertProviderResult(
       `provider 返回的 callId 不匹配：计划为 ${input.attempt.callId}，实际为 ${result.callId}`
     );
   }
-  if (result.model !== input.attempt.model) {
+  if (result.model !== input.attempt.model && !(flash && isFlashModel(result.model))) {
     throw new ProviderAttemptError(
       `provider 返回的 model 不匹配：计划为 ${input.attempt.model}，实际为 ${result.model}`
     );
@@ -323,7 +373,7 @@ async function finalizeMeteredAttempt(
   prepared: Readonly<PreparedMeteredAttempt>,
   result: Readonly<LlmProviderResult>
 ): Promise<MeteredLlmCallResult> {
-  assertProviderResult(input, result);
+  assertProviderResult(prepared.reservation !== undefined, input, result);
 
   // 算成本：只使用外呼前已经解析/验证并快照的实际 attempt 模型价格与 multiplier。
   const costMicrounits = computeCostMicrounits(
@@ -347,7 +397,7 @@ async function finalizeMeteredAttempt(
     taskKind: input.taskKind,
     provider: input.attempt.providerId,
     modelRequested: input.modelRequested,
-    modelUsed: input.attempt.model,
+    modelUsed: result.model,
     status: result.status,
     isByok: prepared.isByok,
     inputTokens: result.usage.inputTokens,
@@ -383,10 +433,18 @@ async function finalizeMeteredAttempt(
           )
         );
       }
+      if (prepared.reservation) {
+        if (!tx.usage.gatewayAttempts) throw new ProviderAttemptError("缺少网关尝试记录");
+        await tx.usage.gatewayAttempts.finish(result.callId, { usageId: appended.id });
+      }
       if (input.taskKind === "writer_proposal") {
         if (!deps.writingAttempt) throw new ProviderAttemptError("缺少写作尝试");
         // 租约失效或不再是原代次时，一并回滚流水和两级月度累计。
-        await deps.writingAttempt.settle(tx, appended, result.finishReason);
+        await deps.writingAttempt.settle(
+          tx,
+          appended,
+          result.finishReason === "aborted" ? "error" : result.finishReason
+        );
       }
       return appended;
     });
@@ -401,7 +459,7 @@ async function finalizeMeteredAttempt(
     finishReason: result.finishReason,
     attemptNo: input.attempt.attemptNo,
     modelRequested: input.modelRequested,
-    modelUsed: input.attempt.model,
+    modelUsed: result.model,
     providerUsed: input.attempt.providerId,
     content: result.content,
     usage: result.usage,
@@ -414,6 +472,57 @@ async function finalizeMeteredAttempt(
   };
 }
 
+export class ReleasedAttemptError extends LlmProviderError {}
+
+// 不跨网络持有数据库事务。任何未明确提交的终态保留原占位，重启仍不能再发。
+async function dispatch(
+  deps: Readonly<MeteredLlmCallDeps>,
+  prepared: PreparedMeteredAttempt,
+  options: Readonly<LlmProviderCallOptions> | undefined,
+  received: () => boolean,
+  send: () => Promise<LlmProviderResult>
+) {
+  const r = prepared.reservation;
+  if (!r) return send();
+  options?.signal?.throwIfAborted();
+  async function persist(reservation: GatewayReservation, rejected: boolean) {
+    try {
+      await deps.withTenantTransaction(prepared.tenantCtx, async (tx) => {
+        const store = tx.usage.gatewayAttempts;
+        if (!store) throw new ProviderAttemptError("缺少持久网关尝试记录");
+        if (rejected) await store.finish(reservation.callId, { rejection: "429_not_accepted" });
+        else await store.reserve(reservation);
+      });
+    } catch (cause) {
+      throw new MeteringWriteError(cause);
+    }
+  }
+  await persist(r, false);
+  options?.signal?.throwIfAborted();
+  try {
+    return await send();
+  } catch (error) {
+    if (error instanceof NotAcceptedError && !received() && !options?.signal?.aborted) {
+      await persist(r, true);
+      throw new ReleasedAttemptError(error.message, error);
+    }
+    throw error;
+  }
+}
+
+export function replayGatewayCost(row: GatewayReceipt): number | null {
+  if (!row.usage) return null;
+  return computeCostMicrounits(
+    row.usage,
+    {
+      inputPerToken: Number(row.inputRate),
+      cacheHitPerToken: Number(row.hitRate),
+      outputPerToken: Number(row.outputRate)
+    },
+    Number(row.multiplier)
+  );
+}
+
 export async function meteredLlmCall(
   deps: Readonly<MeteredLlmCallDeps>,
   meterCtx: Readonly<MeteringContext>,
@@ -423,8 +532,13 @@ export async function meteredLlmCall(
   if (input.taskKind === "writer_proposal") throw new ProviderAttemptError("候选写作只允许受管流式调用");
   const prepared = await prepareMeteredAttempt(deps, meterCtx, input);
   const request = toProviderRequest(input);
-  const result =
-    options === undefined ? await deps.provider.call(request) : await deps.provider.call(request, options);
+  const result = await dispatch(
+    deps,
+    prepared,
+    options,
+    () => false,
+    () => (options === undefined ? deps.provider.call(request) : deps.provider.call(request, options))
+  );
   return finalizeMeteredAttempt(deps, meterCtx, input, prepared, result);
 }
 
@@ -439,10 +553,14 @@ export async function meteredLlmStream(
   const request = toProviderRequest(input);
   if (input.taskKind === "writer_proposal") {
     const guard = deps.writingAttempt;
-    // 这里只验收模拟预留，真实渠道必须等独立的费用保护。不能把缺配置当成零价。
+    const local = deps.provider instanceof LocalLlmProvider ? deps.provider : undefined;
+    // 本机必须与登记的实际适配器和模型一致。同名 mock、远端零价或仅凭自报渠道均不放行。
+    const eligible = local
+      ? local.providerId === LOCAL_PROVIDER_ID && local.model === input.attempt.model
+      : deps.provider instanceof MockLlmProvider && deps.provider.providerId !== LOCAL_PROVIDER_ID;
     if (
       !guard ||
-      !(deps.provider instanceof MockLlmProvider) ||
+      !eligible ||
       !meterCtx.projectId ||
       !meterCtx.chapterId ||
       input.attempt.attemptNo !== guard.number ||
@@ -450,10 +568,11 @@ export async function meteredLlmStream(
       prepared.isByok ||
       prepared.modelPricing.inputPerToken !== 0 ||
       prepared.modelPricing.outputPerToken !== 0 ||
+      (prepared.modelPricing.cacheHitPerToken ?? 0) !== 0 ||
       prepared.providerCostMultiplier !== 1 ||
       input.modelRequested !== input.attempt.model
     )
-      throw new ProviderAttemptError("候选写作缺少受管模拟尝试或计价依据");
+      throw new ProviderAttemptError("候选写作缺少受管尝试或计价依据");
     await guard.reserve({
       ...prepared.tenantCtx,
       projectId: meterCtx.projectId,
@@ -465,10 +584,13 @@ export async function meteredLlmStream(
       provider: input.attempt.providerId,
       model: input.attempt.model,
       periodMonth: prepared.periodMonth,
-      maxInputTokens: Math.max(
-        1,
-        input.messages.reduce((sum, m) => sum + Buffer.byteLength(m.content, "utf8"), 0)
-      ),
+      // 本机聊天模板还会附加角色和分隔符，以单槽容量作为物理上界。
+      maxInputTokens:
+        local?.contextTokens ??
+        Math.max(
+          1,
+          input.messages.reduce((sum, m) => sum + Buffer.byteLength(m.content, "utf8"), 0)
+        ),
       maxOutputTokens: input.maxOutputTokens
     });
     options?.signal?.throwIfAborted();
@@ -481,18 +603,26 @@ export async function meteredLlmStream(
       observed ??= deps.writingAttempt.observe(input.attempt.callId);
     return observed;
   }
+  let received = false;
   let streamedContent = "";
   const validatingObserver: LlmProviderStreamObserver = {
     onDelta: async (delta) => {
+      received = true;
       if (delta.text.length) await recordResponse();
       if (delta.type === "content") streamedContent += delta.text;
       await observer.onDelta(delta);
     }
   };
-  const result =
-    options === undefined
-      ? await deps.provider.callStream(request, validatingObserver)
-      : await deps.provider.callStream(request, validatingObserver, options);
+  const result = await dispatch(
+    deps,
+    prepared,
+    options,
+    () => received,
+    () =>
+      options === undefined
+        ? deps.provider.callStream(request, validatingObserver)
+        : deps.provider.callStream(request, validatingObserver, options)
+  );
   await recordResponse();
   if (result.content !== streamedContent) {
     throw new ProviderAttemptError("provider stream delta 与终态 content 不一致");

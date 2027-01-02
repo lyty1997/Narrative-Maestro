@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：声明外部助手可获得的材料身份、提交权限和配对码范围。
+ * 文件摘要：声明外部助手可获得的材料身份、提交权限和作品分享码范围。
  */
 
 import { z } from "zod";

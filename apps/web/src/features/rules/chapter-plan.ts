@@ -16,7 +16,12 @@ import { queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanst
 import { useCallback, useMemo } from "react";
 import { defineEndpoint, requestJson } from "../../api/client.ts";
 import { freezeOperationJson } from "../../api/operation-utils.ts";
-import { readCommittedQuery, readWithQuerySignal, UncommittedQueryError } from "../../api/query-cache.ts";
+import {
+  queryReadSignal,
+  readCommittedQuery,
+  readWithQuerySignal,
+  UncommittedQueryError
+} from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { queryInvalidationGeneration } from "../../api/query-policy.ts";
@@ -61,7 +66,10 @@ function options({ project_id, id, chapter_number, volume_id }: Chapter) {
       if (!entry || generation === undefined || isRetiredSessionQueryClient(client))
         throw new UncommittedQueryError("本章安排读取已失效");
       reads.delete(entry);
-      const { data } = await requestJson(endpoint, { input: queryKey[4], context: context(signal) });
+      const { data } = await requestJson(endpoint, {
+        input: queryKey[4],
+        context: context(queryReadSignal({ client, queryKey, signal }))
+      });
       signal.throwIfAborted();
       if (
         isRetiredSessionQueryClient(client) ||

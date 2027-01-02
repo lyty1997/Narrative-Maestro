@@ -29,7 +29,23 @@ const EnvSchema = z
       error:
         "必须显式设置 NODE_ENV=development|test|production（#13：不再默认 development，防生产 fail-open）"
     }),
+    AUTHOR_SETUP_ADMIN: z
+      .string()
+      .regex(/^[0-9a-f-]{36}:[0-9a-f-]{36}$/u)
+      .optional(),
     AUTH_DEV_CREDENTIALS_ENABLED: BoolFromEnv,
+    SELF_HOSTED_ORIGIN: z
+      .string()
+      .refine((s) => {
+        const url = URL.parse(s);
+        return (
+          url?.origin === s &&
+          ((url.protocol === "https:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) ||
+            (url.protocol === "http:" && url.hostname === "localhost"))
+        );
+      }, "原站只接受固定的本机安全来源")
+      .optional(),
+    SELF_HOSTED_PAIRING_ENABLED: BoolFromEnv,
     LOCAL_CLI_ENABLED: BoolFromEnv,
     DEV_AUTH_EMAIL: z.email().optional(),
     DEV_AUTH_PASSWORD: z.string().min(1).optional(),
@@ -41,6 +57,13 @@ const EnvSchema = z
     PORT: z.coerce.number().int().min(1).max(65_535).default(DEFAULT_API_PORT)
   })
   .superRefine((env, ctx) => {
+    if (
+      (env.SELF_HOSTED_ORIGIN &&
+        (env.NODE_ENV !== "production" || process.platform !== "linux" || env.LOCAL_CLI_ENABLED)) ||
+      (env.SELF_HOSTED_PAIRING_ENABLED && !env.SELF_HOSTED_ORIGIN)
+    ) {
+      ctx.addIssue({ code: "custom", message: "原站只允许 Linux 自部署生产实例，禁止混用开发协作开关" });
+    }
     // 生产硬断言（§1.3a）：生产环境绝不允许 dev 登录开关开启——检测到即校验失败 → 启动失败，而非降级。
     if (env.NODE_ENV === "production" && env.AUTH_DEV_CREDENTIALS_ENABLED) {
       ctx.addIssue({
@@ -71,6 +94,9 @@ export type DevCredentials =
   | { readonly enabled: false };
 
 export interface AppConfig {
+  readonly selfHostedOrigin?: string;
+  readonly selfHostedPairing?: boolean;
+  readonly authorSetupAdmin?: string;
   readonly isProduction: boolean;
   readonly localCliEnabled: boolean;
   // HTTP server 监听端口（#46：由 zod 校验后的强类型，server.ts 直接用，不再自读 process.env）。
@@ -89,6 +115,9 @@ const CSRF_COOKIE_NAME = "nm.csrf";
 
 export function loadAppConfig(source: Readonly<Record<string, string | undefined>>): AppConfig {
   const env = EnvSchema.parse({
+    AUTHOR_SETUP_ADMIN: source["AUTHOR_SETUP_ADMIN"],
+    SELF_HOSTED_ORIGIN: source["SELF_HOSTED_ORIGIN"],
+    SELF_HOSTED_PAIRING_ENABLED: source["SELF_HOSTED_PAIRING_ENABLED"],
     NODE_ENV: source["NODE_ENV"],
     LOCAL_CLI_ENABLED: source["LOCAL_CLI_ENABLED"],
     AUTH_DEV_CREDENTIALS_ENABLED: source["AUTH_DEV_CREDENTIALS_ENABLED"],
@@ -112,6 +141,10 @@ export function loadAppConfig(source: Readonly<Record<string, string | undefined
         }
       : { enabled: false };
   return {
+    ...(env.SELF_HOSTED_ORIGIN
+      ? { selfHostedOrigin: env.SELF_HOSTED_ORIGIN, selfHostedPairing: env.SELF_HOSTED_PAIRING_ENABLED }
+      : {}),
+    ...(env.AUTHOR_SETUP_ADMIN ? { authorSetupAdmin: env.AUTHOR_SETUP_ADMIN } : {}),
     isProduction,
     localCliEnabled: !isProduction && env.LOCAL_CLI_ENABLED,
     port: env.PORT,

@@ -4,6 +4,7 @@
  * 文件摘要：持有大纲创建的冻结身份、表单与未知结果，成功后只刷新项目权威树。
  */
 
+import { requestTimeout } from "../../api/request-timeout.ts";
 import {
   createUuidV7,
   OutlineCreateRequestSchema,
@@ -240,7 +241,7 @@ export function createOutlineCreateController(
     const refreshWithDeadline = async (read: typeof refresh): Promise<unknown> => {
       const deadline = new AbortController();
       const timer = setTimeout(() => {
-        deadline.abort(new Error("大纲树刷新超时"));
+        deadline.abort(requestTimeout(new Error("大纲树刷新超时")));
       }, OUTLINE_CREATE_REFRESH_TIMEOUT_MS);
       const signal = AbortSignal.any([abort.signal, deadline.signal]);
       try {

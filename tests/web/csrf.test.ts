@@ -169,3 +169,27 @@ describe("CSRF session epoch coordinator", () => {
     expect(loader).toHaveBeenCalledTimes(2);
   });
 });
+
+it.each(["末位超时", "末位取消", "仍有等待者"] as const)("共享防伪请求限时归属 %s", async (mode) => {
+  const epoch = coordinator.captureLease();
+  const token = deferred<string>();
+  const start = deferred<AbortSignal>();
+  const loader = (signal: AbortSignal) => {
+    start.resolve(signal);
+    return token.promise;
+  };
+  const caller = new AbortController();
+  const first = cache.getOrLoad(epoch, loader, caller.signal);
+  const loading = await start.promise;
+  const second = mode === "仍有等待者" ? cache.getOrLoad(epoch, loader) : undefined;
+  const cause =
+    mode === "末位取消"
+      ? new DOMException("cancel", "AbortError")
+      : new DOMException("deadline", "TimeoutError");
+  caller.abort(cause);
+  await expect(first).rejects.toBe(cause);
+  token.resolve("proof");
+  expect(loading.aborted).toBe(!second);
+  if (!second) expect(loading.reason).toMatchObject({ name: cause.name });
+  if (second) await expect(second).resolves.toBe("proof");
+});

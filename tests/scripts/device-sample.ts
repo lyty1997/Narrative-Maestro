@@ -4,6 +4,7 @@
  * 文件摘要：构造仅含临时测试公钥和虚构名称的双端申请，供严格导入和受限连接共用。
  */
 
+import { assistants } from "../../packages/core/src/pairing/endpoint.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { createUuidV7, type SshDevice } from "@narrative-maestro/shared";
 import {
@@ -19,7 +20,7 @@ export function ephemeral() {
     Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), raw]).toString("base64")
   );
 }
-export function sampleDevice(hello_public_key?: string) {
+export function sampleDevice(hello_public_key?: string, shared = false) {
   const request_id = createUuidV7();
   const entry_id = createUuidV7();
   const request = deviceRequest(
@@ -28,7 +29,12 @@ export function sampleDevice(hello_public_key?: string) {
       request_id,
       device_name: "临时电脑",
       ssh_public_key: ephemeral(),
-      entries: [{ entry_id, assistant: "antigravity" }],
+      entries: shared
+        ? assistants.map((assistant) => ({
+            assistant,
+            entry_id: assistant === "antigravity" ? entry_id : createUuidV7()
+          }))
+        : [{ entry_id, assistant: "antigravity" }],
       hello_public_key
     })
   );

@@ -8,9 +8,15 @@ import { createHash } from "node:crypto";
 import type { CliBeginPayload, CliPreview, SshDevice, SshRegistry } from "@narrative-maestro/shared";
 import type { WithSystemTransaction } from "../db/transaction.ts";
 import { DomainError } from "../errors.ts";
-import type { CliChannel, CliSessionProof } from "../repositories/cli-pair.ts";
+import type { TenantContext } from "../context.ts";
+import type { CliChannel, CliSessionProof, DeviceOwner } from "../repositories/cli-pair.ts";
 
-export function cliSessionProof(channel: CliChannel, sessionId: string, proof: string): CliSessionProof {
+export function cliSessionProof(
+  channel: CliChannel,
+  sessionId: string,
+  proof: string,
+  version: 2 | 3 = 2
+): CliSessionProof {
   const raw = Buffer.from(proof, "base64url");
   try {
     if (raw.length !== 32 || raw.toString("base64url") !== proof) throw new DomainError("cli.grant_invalid");
@@ -18,6 +24,7 @@ export function cliSessionProof(channel: CliChannel, sessionId: string, proof: s
       createHash("sha256").update(prefix, "ascii").update(raw).digest("base64url");
     return {
       channel: structuredClone(channel),
+      ...(version === 3 && { shared: true as const }),
       sessionId,
       pairCode: digest("nm-pair-v2"),
       proofDigest: digest("nm-proof-v2")
@@ -46,30 +53,38 @@ export function createPairService(withSystemTransaction: WithSystemTransaction) 
     async clearDevice(device: SshDevice): Promise<boolean> {
       return withSystemTransaction((tx) => tx.cliIdentity.clearDevice(device));
     },
-    async activateDevice(device: SshDevice): Promise<boolean> {
-      return withSystemTransaction((tx) => tx.cliIdentity.activateDevice(device));
+    async activateDevice(device: SshDevice, owner?: DeviceOwner): Promise<boolean> {
+      return withSystemTransaction((tx) => tx.cliIdentity.activateDevice(device, owner));
     },
     async connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null> {
       return withSystemTransaction((tx) => tx.cliIdentity.connectedDevice(fingerprint, independentSession));
+    },
+    async webOwner(deviceId: string, fingerprint: string): Promise<TenantContext | null> {
+      return withSystemTransaction((tx) => tx.cliIdentity.webOwner(deviceId, fingerprint));
     },
     async begin(source: CliSessionProof, input: CliBeginPayload) {
       const { channel } = source;
       if (
         input.pair_code !== source.pairCode ||
-        (channel !== null &&
-          !channel.entries.some((e) => e.entryId === input.entry_id && e.assistant === input.assistant))
+        ("entry_id" in input
+          ? source.shared ||
+            (channel !== null &&
+              !channel.entries.some((e) => e.entryId === input.entry_id && e.assistant === input.assistant))
+          : !source.shared || !channel || channel.foregroundSession !== undefined)
       )
         throw new DomainError("cli.grant_invalid");
       const until = await withSystemTransaction((tx) => tx.cliIdentity.begin(source, input));
       if (!until) throw new DomainError("cli.grant_invalid");
       return { session_id: source.sessionId, pair_code: source.pairCode, pending_until: until.toISOString() };
     },
-    async preview(code: string): Promise<CliPreview> {
-      const pending = await withSystemTransaction((tx) => tx.cliIdentity.preview(code));
+    async preview(code: string, actor?: TenantContext): Promise<CliPreview> {
+      const pending = await withSystemTransaction((tx) => tx.cliIdentity.preview(code, actor));
       if (!pending) throw new DomainError("cli.grant_invalid");
       return {
         session_id: pending.sessionId,
-        assistant: pending.assistant,
+        ...(pending.assistant === null
+          ? { sharing: "device" as const, mode: "independent" as const }
+          : { assistant: pending.assistant }),
         device_name: pending.deviceName,
         pending_until: pending.pendingUntil.toISOString()
       };

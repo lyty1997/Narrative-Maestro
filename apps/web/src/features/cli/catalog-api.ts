@@ -22,14 +22,15 @@ import { pages } from "./materials.ts";
 
 const url = "/api/v1/cli-catalog-grants";
 const policy = { csrf: "required", idempotency: "required", response: "json" } as const;
-const issue = defineEndpoint({
-  method: "POST",
-  requestSchema: CliCatalogRequestSchema,
-  path: () => url,
-  body: (body) => body,
-  responseSchema: CliCatalogGrantSchema,
-  policy
-});
+const issue = (shared: boolean) =>
+  defineEndpoint({
+    method: "POST",
+    requestSchema: CliCatalogRequestSchema,
+    path: () => url,
+    body: (body) => body,
+    responseSchema: CliCatalogGrantSchema,
+    policy: shared ? { ...policy, cliReadVersion: 3 } : policy
+  });
 const revoke = defineEndpoint({
   method: "POST",
   requestSchema: UuidSchema,
@@ -48,7 +49,7 @@ const list = defineEndpoint({
     return url + "?" + query.toString();
   },
   responseSchema: z.array(CliBoundCatalogGrantSchema).max(limit),
-  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 2 }
+  policy: { csrf: "none", idempotency: "forbidden", response: "json", cliReadVersion: 3 }
 });
 export interface BookChoice {
   id: string;
@@ -68,14 +69,15 @@ export async function catalogPage(cursor: string | null, context: RequestContext
 }
 export async function saveCatalog(
   input: CliCatalogRequest | string,
-  operation: CliMutation
+  operation: CliMutation,
+  shared = false
 ): Promise<CliCatalogGrant> {
   if (typeof input === "string") {
     const { data } = await requestJson(revoke, { input, ...operation });
     if (data.grant_id !== input || data.state === "active") throw new Error("收回的许可不符");
     return data;
   }
-  const { data } = await requestJson(issue, { input, ...operation });
+  const { data } = await requestJson(issue(shared), { input, ...operation });
   if (JSON.stringify(data.project_ids) !== JSON.stringify(input.project_ids)) throw new Error("作品清单不符");
   return data;
 }

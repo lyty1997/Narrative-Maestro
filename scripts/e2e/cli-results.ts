@@ -131,7 +131,7 @@ async function checkRefresh(page: Page, dialog: Locator, detail: string) {
 async function submitTwin(page: Page, operation_id: string) {
   await withTerminal(api, async ({ code, send }) => {
     const dialog = await open(page);
-    await dialog.getByLabel("配对码").fill(code);
+    await dialog.getByLabel("作品分享码").fill(code);
     await dialog.getByLabel("想请助手做什么").fill("这本同名书的开场要怎么写？");
     await dialog.getByRole("checkbox", { name: "讨论建议" }).check();
     await page.getByRole("checkbox", { name: "使用旧版本机前台", exact: true }).check();
@@ -182,7 +182,7 @@ await checkBrowsers(async (context, peer, width) => {
   const receipts = new Map<CliKind, CliContributionReceipt>();
   await withTerminal(api, async ({ code, send }) => {
     const dialog = await open(page);
-    await dialog.getByLabel("配对码").fill(code);
+    await dialog.getByLabel("作品分享码").fill(code);
     await dialog.getByLabel("想请助手做什么").fill(question);
     await dialog.getByLabel("目标章节").selectOption(fixture.chapter.id);
     const choices = dialog.getByRole("group", { name: /允许助手提交的内容/u });
@@ -265,7 +265,7 @@ await checkBrowsers(async (context, peer, width) => {
   await checkRefresh(page, dialog, detailPath);
   await button(page, "关闭").click();
   await page.goto("/projects/" + other.chapter.project_id + "/chapters");
-  await (await open(page)).getByLabel("配对码").waitFor();
+  await (await open(page)).getByLabel("作品分享码").waitFor();
   assert.ok(!(await page.locator("body").innerText()).includes(question));
   await button(page, "取消").click();
   await reenter(page);

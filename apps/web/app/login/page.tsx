@@ -5,6 +5,7 @@
  */
 
 import { LoginScreen } from "../../src/features/auth/components.tsx";
+import { showOrigin } from "../../src/server/local-cli.ts";
 
 export default async function LoginPage({
   searchParams
@@ -12,5 +13,5 @@ export default async function LoginPage({
   searchParams: Promise<{ next?: string | string[] }>;
 }>): Promise<React.ReactElement> {
   const rawNext = (await searchParams).next;
-  return <LoginScreen nextPath={typeof rawNext === "string" ? rawNext : null} />;
+  return <LoginScreen origin={showOrigin()} nextPath={typeof rawNext === "string" ? rawNext : null} />;
 }

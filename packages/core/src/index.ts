@@ -13,7 +13,7 @@
 export * from "./context.ts";
 export * from "./repositories/cli-repository.ts";
 export type { CliCredential, CliSessionProof, CliChannel } from "./repositories/cli-pair.ts";
-export { deviceRegistry, enrollment, transfer } from "./services/cli-device.ts";
+export { deviceRegistry, deviceAnswer, enrollment, transfer } from "./services/cli-device.ts";
 export { cliSessionProof } from "./services/cli-pair.ts";
 export * from "./services/cli-service.ts";
 export * from "./domain/records.ts";
@@ -90,3 +90,5 @@ export * from "./services/material-service.ts";
 export * from "./services/outline-service.ts";
 export * from "./services/chapter-service.ts";
 export * from "./services/auth-service.ts";
+export * from "./services/web-author.ts";
+export * from "./services/origin-auth.ts";

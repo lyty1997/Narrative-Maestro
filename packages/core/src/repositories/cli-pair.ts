@@ -17,6 +17,7 @@ export type CliChannel = null | {
 export interface CliSessionProof {
   readonly sessionId: string;
   readonly channel: CliChannel;
+  readonly shared?: true;
   readonly proofDigest: string;
   readonly pairCode: string;
 }
@@ -25,16 +26,17 @@ export type CliPrincipal = { actor: TenantContext } | { pendingUntil: Date };
 export interface CliPreviewRecord {
   readonly sessionId: string;
   readonly deviceName: string;
-  readonly assistant: CliAssistant;
+  readonly assistant: CliAssistant | null;
   readonly pendingUntil: Date;
 }
 
 export interface CliEndPrincipal {
   readonly actor: TenantContext;
-  readonly entryId: string;
+  readonly entryId: string | null;
   readonly grantId: string;
   readonly projectId: string | null;
 }
+export type DeviceOwner = TenantContext & { readonly loginDigest: string };
 export interface DeviceStates {
   pending: string[];
   disabled: string[];
@@ -46,11 +48,12 @@ export interface CliIdentityReader {
   ): Promise<DeviceStates | null>;
   disableDevice(device: SshDevice): Promise<boolean>;
   clearDevice(device: SshDevice): Promise<boolean>;
-  activateDevice(device: SshDevice): Promise<boolean>;
+  activateDevice(device: SshDevice, owner?: DeviceOwner): Promise<boolean>;
   resolveEnd(source: CliSessionProof, operationId: string): Promise<CliEndPrincipal | null>;
+  webOwner(deviceId: string, fingerprint: string): Promise<TenantContext | null>;
   connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null>;
   resolve(pairCode: string): Promise<TenantContext | null>;
   begin(source: CliSessionProof, input: CliBeginPayload): Promise<Date | null>;
   inspect(source: CliSessionProof): Promise<CliPrincipal | null>;
-  preview(pairCode: string): Promise<CliPreviewRecord | null>;
+  preview(pairCode: string, actor?: TenantContext): Promise<CliPreviewRecord | null>;
 }

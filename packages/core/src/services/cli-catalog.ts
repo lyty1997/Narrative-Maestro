@@ -59,6 +59,7 @@ export function createCatalogService(deps: CliServiceDeps): CliCatalogService {
     authorize(ctx, sessionDigest, input, opts) {
       const grant = {
         pairCode: input.pairCode,
+        ...(input.shared && { shared: true as const }),
         ...(input.pairSessionId !== undefined && { pairSessionId: input.pairSessionId }),
         projectIds: [...new Set(input.projectIds)].sort()
       };

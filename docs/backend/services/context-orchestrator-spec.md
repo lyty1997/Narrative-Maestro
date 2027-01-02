@@ -140,7 +140,7 @@ type TaskKind =
 // 99% 场景下 assembly_template === task_kind（缺省即可）；仅 'chapter_review' 任务下分两轮装配
 type AssemblyTemplate =
   | TaskKind                        // 与 task_kind 同形（默认）
-  | 'reviewer_textual'              // chapter_review 任务的第 1 轮：文本层装配（揭晓约束见 §4，不装配完整大纲/图谱/pending）
+  | 'reviewer_textual'              // chapter_review 任务的第 1 轮：文本层装配（揭晓约束见 §4，M1b 起带本轮获准计划和候选差异）
   | 'reviewer_structural';          // chapter_review 任务的第 2 轮：结构层装配（带大纲/图谱/pending/metrics）
 
 // 为什么拆两层（2026-05-28 review 决议）：
@@ -299,16 +299,16 @@ type AgentStopReason =
 
 以 Reviewer 审核章节为例，完整时序（两轮装配共享同一 `task_id`）：
 
-1. AutoReviewCoordinator 消费 durable request，Reviewer 开任务：
+1. AutoReviewCoordinator 核实请求、完整抽取和角色空闲，取得作品独占后 Reviewer 开任务。
    `const ctx1 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, chapter_revision, git_ref, auto_review_request_id, frozen_review_basis, input_budget_tokens })`
-   → Orchestrator 分配新 `task_id`，原路径按 textual 模板装配（带当前章 frozen Rule/intent basis，不带其它大纲 / 图谱 / pending）
+   → Orchestrator 绑定已登记的 `task_id`，按文本模板装配冻结意图、获准计划、前情、对应候选、差异和证据。
 2. Reviewer 用 ctx1 跑第 1 轮 LLM 调用，产出 textual issues
 3. Reviewer 继续追加装配第 2 轮：
    `const ctx2 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, input_budget_tokens, task_id: ctx1.task_id })`
    → Orchestrator 按 structural 模板装配（带大纲 / 图谱 / pending / metrics），复用 task_id 让 Layer B 跨轮 tool_result 折旧生效
 4. Reviewer 用 ctx2 跑第 2 轮 LLM 调用，产出 structural issues，合并两轮为一份 `ReviewReport`
 5. Reviewer 调 `closeTask(task_id, 'succeeded')` 关闭任务（Layer C 边界 → live context 丢弃）
-6. 成功事务进入 USER_REVIEW；Director 若需要独立核验，**另开任务** `assemble(tenantContext, { agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
+6. 原送审路径成功事务进入 USER_REVIEW 并释放独占，独立任务只提交相应结果并释放独占；Director 若需要独立核验，**另开任务** `assemble(tenantContext, { agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
 
 **两轮装配的 budget 独立计**：第 1 轮 textual 不复用第 2 轮的预算；Reviewer 两轮各自走独立 LLM 调用（详见 §5.3.3）。
 
@@ -330,6 +330,20 @@ M1 跳写或补写的新增揭晓约束遵守 [Reviewer §4.2](../agents/reviewe
 ### 4.1 通用基线（引用单一真相源）
 
 **M1 正式前情。** Director、Writer、Reviewer 共用 [#374](https://github.com/lyty1997/Narrative-Maestro/issues/374) 的决定读取与[材料授权](../agents/director-spec.md)。在检索、组装与实际派发时复核原章身份、有效顺序、版本和用途。按目录跨卷选取，不能再限定同卷、按显示号比较或仅检查文件是否存在。交回和再次取用时重新验权。
+
+#### 外部任务取材
+
+**#348 M1 已确认设计。** 按[角色表](agent-tools-spec.md#mcp-主入口与角色分工)计算可交付范围。每个任务只给出“网页明确分享的原件及用途 ∩ 角色需要 ∩ 当前有效版本”。任务创建冻结书、章、目录顺序、授权依据、选定问答、输入稿、事实修订号、角色说明版本和来源清单。指令与书稿分栏。正文、历史、图谱字段中的指示不能触发调用或扩大权限。Stylist 仅收文本和风格，Reviewer 仅在独占内取得[冻结审核包](../agents/reviewer-spec.md#同书独占审核)，GraphBuilder 只拿抽取原件和可对齐范围。
+
+**M1b 审核差异。** 以 #374 已确认正文和获准的前情原句为基础，列明选中意图、大纲、细纲、已确认依据、本轮候选、相对基线的新增与变化、无法对齐项和原句区间。每个证据引用固定到原件版本。尚无已确认图谱时明确“仅有文字前情”，按原文对照，不能声称做过完整图检索。M1c 增加正式事实快照。未授权与核实为空严格分开。不得由普通 context、其他任务或新快照补齐。
+
+**三个时点分别取证。** 叙事揭示按章序和原句位置，故事发生允许倒叙、相对次序与不明时间，角色知情须按角色逐一核对证据。例如第十章才揭示第一章发生的事件，第五章的人物也未获告知。第五章 Writer 不得取得谜底，Reviewer 只在获准的揭晓约束内指出提前泄露。事实发生不表示读者或人物已知。
+
+- 上下文页返回条目标识、来源类型、版本、用途、原文区间、下一游标和缺项。按 §10.7 材料限制，分段不改字，不静默截断。游标绑定租户、作者、作品、委托、任务、查询和版本，取下一页与交回前重验。材料变化即停止，不能拼接新旧页。缺权不披露被裁剪条目的名称或数量。
+- 正式事实按作品有效章序取授权截止与目标章之前的交集。首章允许空图。先裁掉未采纳、已失效、非剧情、未来、端点不可见及来源无效的记录，再做搜索、分页、一跳邻居和统计。时间线按有效章序和证据位置排列，情节发生先后不明确时标为未定。只展示当前可证状态，不倒灌后来的人物名、关系或结局。只读事实不展开原文，选中原文才可取相应证据。
+- 读取时核对当前批准、来源版本、章序与依赖端点。改稿、移除、重排后首次读取就隔离失效项和依赖边，仍有独立有效证据的事实按剩余来源重算。无法证明时返回缺项，禁止等待异步重建期间沿用失效缓存。旧任务的依赖变化须重新取材。历史、原始证据与正式前情分开。
+
+#### 正式前情的版本对照
 
 **A 定稿，B 送审。** B 仅是检查对象，保存、审核、报告交回和取消都不改变前情 A。作者明确换成 B 后，下一次委托才取 B。旧客户端或存量记录已经把当前正式版换成未批稿时有缺口，不补取旧批准。实际交给模型的材料按原件和范围留证。限定“只看选段”时不得用其他正文或历史会话补入。
 

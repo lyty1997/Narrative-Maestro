@@ -29,7 +29,8 @@ const frame = z.strictObject({
 export type Probe = (
   row: z.infer<typeof frame>,
   reply: (status: number, data: unknown) => void,
-  disconnect: () => void
+  disconnect: () => void,
+  deny: () => void
 ) => void;
 
 interface Binding {
@@ -85,9 +86,17 @@ export async function loopback() {
           res.end(JSON.stringify({ data, meta, page }));
         };
         if (probe) {
-          probe(row, reply, () => {
-            res.destroy();
-          });
+          probe(
+            row,
+            reply,
+            () => {
+              res.destroy();
+            },
+            () => {
+              res.writeHead(401, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+              res.end(JSON.stringify({ error_code: "cli.grant_invalid", ...meta }));
+            }
+          );
           return;
         }
         if (!entry) throw new Error("未登记");

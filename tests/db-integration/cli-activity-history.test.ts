@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：将隔离样书的时间线推进到续期前后，逐一核对材料、问答、交稿和已收原件。
+ * 文件摘要：将隔离样书的时间线推进到旧截止前后，逐一核对材料、问答、交稿和已收原件。
  */
 
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -19,7 +19,7 @@ afterAll(async () => {
   await f.close();
 });
 
-it("10:00 签发，10:50 网页操作，11:00 仍可交稿，11:50 起旧授权不能读写或续答", async () => {
+it("10:00 签发，10:50 网页操作，10:59 仍可交稿，11:00 起旧授权不能读写或续答", async () => {
   const a = await book(f),
     g = await issue(f, a);
   if (!("basis_id" in g.grant)) throw new Error("样书缺少授权依据");
@@ -32,8 +32,8 @@ it("10:00 签发，10:50 网页操作，11:00 仍可交稿，11:50 起旧授权�
   expect(original.status).toBe(200);
   const k = key();
   await g.shift(50);
-  expect(await g.touch(k)).toMatchObject(updated(true));
-  await g.shift(10);
+  expect(await g.touch(k)).toMatchObject(updated(false));
+  await g.shift(9);
   const timestamp = await g.state();
   const deadline = new Date(timestamp.deadline).toISOString();
   expect(await f.cli(g.secret)).toMatchObject({ status: 200, body: { data: { expires_at: deadline } } });
@@ -64,7 +64,7 @@ it("10:00 签发，10:50 网页操作，11:00 仍可交稿，11:50 起旧授权�
   const turn = z.object({ data: z.object({ turn_id: z.uuid() }) }).parse(question.body).data.turn_id;
   expect((await f.cli(g.secret, "receipts/" + op)).status).toBe(200);
   expect(await g.state()).toEqual(timestamp);
-  await g.shift(50);
+  await g.shift(1);
   const stopped = await g.state();
   expect(stopped.live).toBe(false);
   for (const path of [
@@ -88,7 +88,7 @@ it("10:00 签发，10:50 网页操作，11:00 仍可交稿，11:50 起旧授权�
     )
   ).toMatchObject(invalid);
   expect(await g.touch()).toMatchObject(updated(false));
-  expect(await g.touch(k)).toMatchObject(updated(true));
+  expect(await g.touch(k)).toMatchObject(updated(false));
   expect(await g.state()).toEqual(stopped);
   expect(await scope()).toEqual(start);
   expect(await f.web(a, history)).toMatchObject({
@@ -114,11 +114,11 @@ it("已删除的作品不可续期，书目不能读出它，原登录结束后�
     catalog = await issue(f, a, "catalog");
   const old = await single.state();
   await f.admin`UPDATE projects SET deleted_at=clock_timestamp() WHERE id=${a.project}`;
-  // 单书失去有效归属。书目仍然有效，但只能给出空清单。
+  // 单书失去有效归属。历史书目不能提供助手身份。
   await f.admin.begin(async (tx) => {
     await tx`SET LOCAL ROLE ${tx(roles.system)}`;
     for (const g of [single, catalog]) {
-      const count = g === single ? 0 : 1;
+      const count = 0;
       expect(await tx`SELECT count(*)::int AS count FROM cli_principal(${g.code})`).toMatchObject([
         { count }
       ]);
@@ -127,7 +127,7 @@ it("已删除的作品不可续期，书目不能读出它，原登录结束后�
   expect(await single.touch()).toMatchObject(updated(false));
   expect(await single.state()).toEqual(old);
   expect(await f.cli(single.secret)).toMatchObject(invalid);
-  expect(await f.cli(catalog.secret, "projects")).toMatchObject({ status: 200, body: { data: [] } });
+  expect(await f.cli(catalog.secret, "projects")).toMatchObject(invalid);
   await f.logout(a.token);
   expect(await f.cli(catalog.secret)).toMatchObject(invalid);
 });

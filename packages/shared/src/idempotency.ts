@@ -25,6 +25,7 @@ export const OPERATION_TYPES = [
   "outline.delete",
   "rule.create",
   "cli.grant.create",
+  "cli.grant.extend",
   "cli.grant.revoke",
   "cli.contribution.create",
   "cli.catalog.authorize",

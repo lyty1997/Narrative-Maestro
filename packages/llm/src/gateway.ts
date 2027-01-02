@@ -4,6 +4,8 @@
  * 文件摘要：实现 M1 LLM Gateway 的 observer 流、单次重试、attempt 规划与计量闭环。
  */
 
+import { DeepSeekProvider } from "./deepseek-provider.ts";
+import { FLASH_MODEL, isFlashModel } from "./deepseek-models.ts";
 import type {
   ErrorParams,
   LlmMessage,
@@ -29,6 +31,7 @@ import {
   MeteringWriteError,
   ProviderAttemptError,
   meteredLlmStream,
+  ReleasedAttemptError,
   type MeteredLlmCallDeps
 } from "./metered-call.ts";
 import { LlmProviderError } from "./provider-error.ts";
@@ -42,6 +45,14 @@ const M1_CONTEXT_SAFETY_MARGIN_TOKENS = 4_096;
 interface M1TaskBudgetProfile {
   readonly inputBudgetTokens: number;
   readonly maxOutputTokens: number;
+}
+
+function localBudget(taskKind: TaskKind, windowTokens: number): M1TaskBudgetProfile {
+  const normal = m1TaskBudgetProfile(taskKind);
+  const usable = windowTokens - M1_CONTEXT_SAFETY_MARGIN_TOKENS;
+  if (normal.inputBudgetTokens + normal.maxOutputTokens <= usable) return normal;
+  const maxOutputTokens = Math.min(normal.maxOutputTokens, 4096);
+  return { inputBudgetTokens: Math.min(normal.inputBudgetTokens, usable - maxOutputTokens), maxOutputTokens };
 }
 
 function m1TaskBudgetProfile(taskKind: TaskKind): M1TaskBudgetProfile {
@@ -71,6 +82,8 @@ export interface LlmGatewayRoutingRequest {
 }
 
 export interface LlmGatewayRequest extends LlmGatewayRoutingRequest {
+  /** 服务端为多次模型请求分配不同的稳定 ID。单次任务默认复用任务 ID。 */
+  readonly requestId?: UUIDv7;
   readonly taskId: UUIDv7;
   readonly messages: readonly LlmMessage[];
   readonly inputTokensEstimate: number;
@@ -230,10 +243,6 @@ function isAborted(signal?: AbortSignal): boolean {
   return signal?.aborted === true;
 }
 
-function isM1RetryableCode(code: LlmStreamErrorCode): boolean {
-  return code === "llm.network_error" || code === "llm.provider_timeout" || code === "llm.rate_limited";
-}
-
 function retryDelay(error: Readonly<LlmProviderError>): number | null {
   if (error.code !== "llm.rate_limited") return DEFAULT_RETRY_DELAY_MS;
   if (error.retryAfterMs === null) return DEFAULT_RETRY_DELAY_MS;
@@ -278,7 +287,8 @@ export class LlmGateway {
   }
 
   #contextWindowTokens(model: ModelId): number {
-    const value = this.#deps.contextWindowTokensByModel[model];
+    const limits = this.#deps.contextWindowTokensByModel;
+    const value = Object.hasOwn(limits, model) ? limits[model] : undefined;
     if (value === undefined || !Number.isSafeInteger(value) || value < 1) {
       throw new LlmGatewayError("模型缺少有效 context window 配置", {
         code: "llm.provider_unsupported",
@@ -298,7 +308,10 @@ export class LlmGateway {
     const route = this.#deps.resolveRoute(routingRequest);
     const model = request.modelOverride ?? route.defaultModel;
     const contextWindowTokens = this.#contextWindowTokens(model);
-    const profile = m1TaskBudgetProfile(request.taskKind);
+    const profile =
+      route.providerFamily === "local"
+        ? localBudget(request.taskKind, contextWindowTokens)
+        : m1TaskBudgetProfile(request.taskKind);
     if (
       profile.inputBudgetTokens + profile.maxOutputTokens + M1_CONTEXT_SAFETY_MARGIN_TOKENS >
       contextWindowTokens
@@ -350,6 +363,18 @@ export class LlmGateway {
         }
       });
     }
+    if (route.providerFamily === "local") {
+      const plan = localBudget(request.taskKind, contextWindowTokens);
+      if (
+        request.inputTokensEstimate > plan.inputBudgetTokens ||
+        request.maxOutputTokens > plan.maxOutputTokens
+      ) {
+        throw new LlmGatewayError("本地模型请求超出任务预算", {
+          code: "llm.budget_exceeded",
+          retryable: false
+        });
+      }
+    }
     if (request.inputTokensEstimate + request.maxOutputTokens > contextWindowTokens) {
       throw new LlmGatewayError("LLM 输入估算与输出上限超过 context window", {
         code: "llm.prompt_too_long",
@@ -362,7 +387,8 @@ export class LlmGateway {
         }
       });
     }
-    const modelUsed = modelRequested;
+    const modelUsed =
+      route.providerFamily === "deepseek" && isFlashModel(modelRequested) ? FLASH_MODEL : modelRequested;
     const attempts: LlmGatewayAttemptLog[] = [];
     const usageEventIds: UUIDv7[] = [];
     const metering = memoizeMeteringResolvers(this.#deps.metering);
@@ -388,7 +414,10 @@ export class LlmGateway {
     };
 
     // 规划和写作委托的重试必须先核对原尝试。连接失败以及未收到 delta 都不是未执行证明。
-    const managed = request.taskKind === "writer_proposal" || request.taskKind === "director_planning";
+    const managed =
+      route.providerFamily === "local" ||
+      request.taskKind === "writer_proposal" ||
+      request.taskKind === "director_planning";
     const writingAttempt = request.taskKind === "writer_proposal" ? options?.writingAttempt : undefined;
     for (let attemptNo: number = writingAttempt?.number ?? 1; attemptNo <= MAX_M1_ATTEMPTS; attemptNo += 1) {
       if (isAborted(options?.executionSignal)) {
@@ -412,6 +441,7 @@ export class LlmGateway {
         taskId: request.taskId,
         taskKind: request.taskKind,
         modelRequested,
+        requestId: request.requestId ?? request.taskId,
         attempt: { callId, attemptNo, reason, model: modelUsed, providerId: route.providerId },
         messages: request.messages,
         maxOutputTokens: request.maxOutputTokens,
@@ -456,7 +486,7 @@ export class LlmGateway {
             attemptNo,
             reason,
             providerId: route.providerId,
-            model: modelUsed,
+            model: result.modelUsed,
             startedAt,
             endedAt,
             outcome: "succeeded",
@@ -472,41 +502,25 @@ export class LlmGateway {
         }
 
         const code = result.errorCode ?? "llm.provider_protocol_error";
-        const canRetry =
-          !managed && attemptNo < MAX_M1_ATTEMPTS && !readHasSemanticOutput() && isM1RetryableCode(code);
         attempts.push({
           callId,
           attemptNo,
           reason,
           providerId: route.providerId,
-          model: modelUsed,
+          model: result.modelUsed,
           startedAt,
           endedAt,
-          outcome: canRetry ? "retriable_error" : result.status,
+          outcome: result.status,
           errorCode: code,
           usageEventId: result.usageEventId
         });
-        if (!canRetry) {
-          throw new LlmGatewayError("provider attempt 以失败终态结束", {
-            code,
-            retryable: !managed && isM1RetryableCode(code),
-            params: { provider_id: route.providerId },
-            attempts,
-            usageEventIds
-          });
-        }
-        try {
-          await sleep(DEFAULT_RETRY_DELAY_MS, options?.executionSignal);
-        } catch (sleepError) {
-          throw new LlmGatewayError("LLM retry 等待被取消", {
-            code: "llm.cancelled",
-            retryable: false,
-            attempts,
-            usageEventIds,
-            cause: sleepError
-          });
-        }
-        continue;
+        throw new LlmGatewayError("provider attempt 以失败终态结束", {
+          code,
+          retryable: false,
+          params: { provider_id: route.providerId },
+          attempts,
+          usageEventIds
+        });
       } catch (error) {
         if (error instanceof LlmGatewayError) throw error;
 
@@ -539,7 +553,9 @@ export class LlmGateway {
             attemptNo < MAX_M1_ATTEMPTS &&
             !readHasSemanticOutput() &&
             error.retryable &&
-            isM1RetryableCode(error.code) &&
+            provider instanceof DeepSeekProvider &&
+            error instanceof ReleasedAttemptError &&
+            error.code === "llm.rate_limited" &&
             delay !== null;
           attempts.push({
             callId,
@@ -569,7 +585,7 @@ export class LlmGateway {
           }
           throw new LlmGatewayError("provider 流式调用失败", {
             code: error.code,
-            retryable: !managed && error.retryable,
+            retryable: false,
             params: error.params,
             attempts,
             usageEventIds,
