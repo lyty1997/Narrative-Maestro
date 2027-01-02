@@ -3,7 +3,16 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：独立核对航标日志的事实、方向、时点、认知与原文锚点。答案不参与生成和取材。
  */
-import { digest, type Chapter, type Extraction, type Fact } from "./graph.ts";
+import { harborChapterId, seedScope } from "../helpers/fog-harbor.ts";
+import {
+  belongsTo,
+  completeBook,
+  digest,
+  matchesExtraction,
+  type Chapter,
+  type Extraction,
+  type Fact
+} from "./graph.ts";
 
 // 固定的是整个首稿（含作品、章节、顺序、稿次和正文）。更新种子必须独立复核本清单。
 const firstDraft = "57d2e75c7f27489e73f03bce9b64c82153116856e3c0bff3353058ceb428470c";
@@ -90,8 +99,20 @@ function evaluate(row: Extraction, expected?: Expected) {
   return { hit, extra };
 }
 
-export function scoreBook(book: readonly Chapter[], rows: readonly Extraction[]) {
-  if (book.length !== 120 || rows.length !== 120 || digest(book) !== firstDraft)
+export function scoreBook(book: readonly Chapter[], rows: readonly Extraction[], scope = seedScope) {
+  // 只在核实本书映射后投影到独立首稿。正文、顺序、标题和稿次均保留原值。
+  if (
+    !completeBook(book, scope) ||
+    rows.length !== 120 ||
+    digest(
+      book.map((s) => ({
+        ...s,
+        chapterId: harborChapterId(seedScope, s.chapterNumber),
+        projectId: seedScope.projectId,
+        volumeId: seedScope.volumeId
+      }))
+    ) !== firstDraft
+  )
     throw Error("长篇基准来源或稿次不符");
   const hits: number[] = [];
   const missed: number[] = [];
@@ -100,7 +121,7 @@ export function scoreBook(book: readonly Chapter[], rows: readonly Extraction[])
   for (const [index, row] of rows.entries()) {
     const n = index + 1;
     const chapter = book[index];
-    if (!chapter || row.data.chapter !== n || row.sourceHash !== digest(chapter))
+    if (!chapter || row.data.chapter !== n || !matchesExtraction(chapter, row))
       throw Error("长篇抽取出处不符");
     const expected = initial.find((item) => item.chapter === n);
     const { hit, extra } = evaluate(row, expected);
@@ -112,9 +133,15 @@ export function scoreBook(book: readonly Chapter[], rows: readonly Extraction[])
   return { hits, missed, unexpected, invalid };
 }
 
-export function checkRevision(key: Revision, chapter: Chapter, row: Extraction) {
+export function checkRevision(key: Revision, chapter: Chapter, row: Extraction, scope = seedScope) {
   const expected = revisions[key];
   const { hit, extra } = evaluate(row, expected);
-  if (row.sourceHash !== digest(chapter) || chapter.chapterNumber !== expected.chapter || !hit || extra)
+  if (
+    !belongsTo(chapter, scope) ||
+    !matchesExtraction(chapter, row) ||
+    chapter.chapterNumber !== expected.chapter ||
+    !hit ||
+    extra
+  )
     throw Error("新稿基准不符 " + String(expected.chapter));
 }

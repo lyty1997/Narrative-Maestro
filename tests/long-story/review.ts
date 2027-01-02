@@ -7,16 +7,18 @@
 import { estimateLlmMessagesTokens, ReviewerTextualOutputSchema } from "@narrative-maestro/core";
 import { parseUniqueJson } from "@narrative-maestro/shared";
 import type { LlmMessage } from "@narrative-maestro/llm";
+import { CHAPTER, CTX, REVIEW_BASIS, orchestrator, request, sources } from "../helpers/reviewer-sources.ts";
+import { seedScope } from "../helpers/fog-harbor.ts";
 import {
-  CHAPTER,
-  CTX,
-  IDS,
-  REVIEW_BASIS,
-  orchestrator,
-  request,
-  sources
-} from "../helpers/reviewer-sources.ts";
-import { digest, validateBook, type Chapter, type Extraction, type Fact } from "./graph.ts";
+  belongsTo,
+  completeBook,
+  digest,
+  matchesExtraction,
+  validateBook,
+  type Chapter,
+  type Extraction,
+  type Fact
+} from "./graph.ts";
 
 // 只有在原文能直接还原发言人、言语动作、话语内容时才标记转述。
 export function speechScope(fact: Fact) {
@@ -63,17 +65,19 @@ export function recall(
   rows: readonly Extraction[],
   approved: ReadonlySet<string>,
   query: string,
-  before: number
+  before: number,
+  scope = seedScope
 ) {
   const keys = terms(query);
   return book
     .flatMap((s, i) => {
       const row = rows[i];
       if (
-        row?.sourceHash !== digest(s) ||
-        s.projectId !== IDS.project ||
+        !row ||
+        !belongsTo(s, scope) ||
         s.chapterNumber >= before ||
-        !approved.has(row.sourceHash)
+        !approved.has(row.sourceHash) ||
+        !matchesExtraction(s, row)
       )
         return [];
       const hits = new Map<number, { source: Chapter; paragraph: number; quote: string; score: number }>();
@@ -101,13 +105,9 @@ export function evidenceText(hits: ReturnType<typeof recall>) {
     )
     .join("\n");
 }
-export function freeze(book: readonly Chapter[], input: readonly unknown[]) {
+export function freeze(book: readonly Chapter[], input: readonly unknown[], scope = seedScope) {
+  if (!completeBook(book, scope)) throw new Error("来源不属于同一有序样书");
   const rows = validateBook(book, input);
-  if (
-    book.some((s, i) => s.projectId !== IDS.project || s.chapterNumber !== i + 1) ||
-    new Set(book.map((s) => s.chapterId)).size !== book.length
-  )
-    throw new Error("来源不属于同一有序样书");
   return { rows, version: digest(rows.map((row) => row.candidateHash)) };
 }
 export async function assemble(
@@ -115,9 +115,10 @@ export async function assemble(
   input: readonly unknown[],
   approved: ReadonlySet<string>,
   augmented: boolean,
-  omit?: "speaker" | "recent"
+  omit?: "speaker" | "recent",
+  scope = seedScope
 ) {
-  const { rows, version } = freeze(book, input);
+  const { rows, version } = freeze(book, input, scope);
   const current = book.at(-1);
   const last = rows.at(-1);
   if (!current || !last || book.length < 4) throw new Error("缺少审核依据");
@@ -125,6 +126,8 @@ export async function assemble(
   if (prior.some((s) => !approved.has(digest(s)))) throw new Error("近章未核对");
   const chapter = {
     ...CHAPTER,
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
     id: current.chapterId,
     volumeId: current.volumeId,
     gitRef: current.gitRef,
@@ -132,8 +135,17 @@ export async function assemble(
     title: current.title,
     filePath: "chapters/v01/ch120.md"
   };
-  const value = sources({ chapter, currentChapter: current, recentChapters: prior });
+  const template = sources().project;
+  if (!template) throw Error("缺少样书模板");
+  const project = {
+    ...template,
+    id: scope.projectId,
+    tenantId: scope.tenantId,
+    gitRepoPath: "repos/" + scope.projectId
+  };
+  const value = sources({ project, chapter, currentChapter: current, recentChapters: prior });
   const frozen = request({
+    projectId: scope.projectId,
     chapterId: current.chapterId,
     gitRef: current.gitRef,
     reviewerBasis: {
@@ -145,7 +157,7 @@ export async function assemble(
     },
     reviewerRecentChapterRefs: prior.map(({ chapterId, gitRef }) => ({ chapterId, gitRef }))
   });
-  const result = await orchestrator(value).assemble(CTX, frozen);
+  const result = await orchestrator(value).assemble({ ...CTX, tenantId: scope.tenantId }, frozen);
   const snap = result.metadata.sourceSnapshot;
   if (
     snap.kind !== "reviewer_textual" ||
@@ -158,8 +170,8 @@ export async function assemble(
   )
     throw new Error("近章或本章被裁剪");
   const query = last.edges.map((e) => e.quote).join("\n");
-  const refs = augmented ? recall(book, rows, approved, query, current.chapterNumber - 3) : [];
-  const recent = recall(prior, rows.slice(-4, -1), approved, query, current.chapterNumber);
+  const refs = augmented ? recall(book, rows, approved, query, current.chapterNumber - 3, scope) : [];
+  const recent = recall(prior, rows.slice(-4, -1), approved, query, current.chapterNumber, scope);
   const ranges: Record<string, RangeMap[string]> = { ...snap.evidenceParagraphRanges };
   for (const r of refs)
     ranges[r.source.chapterId] = [...(ranges[r.source.chapterId] ?? []), [r.paragraph, r.paragraph]];

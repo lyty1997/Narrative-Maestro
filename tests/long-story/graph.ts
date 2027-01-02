@@ -5,14 +5,32 @@
  */
 
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { parseUniqueJson } from "@narrative-maestro/shared";
-import { fogHarbor } from "../helpers/fog-harbor.ts";
-import { IDS } from "../llm/test-helpers.ts";
+import { fogHarbor, harborChapterId, seedScope, type HarborScope } from "../helpers/fog-harbor.ts";
 import type { LlmMessage } from "@narrative-maestro/llm";
 
-export const novel = () => fogHarbor(IDS.project, "00000000-0000-7000-8002-000000000001");
+export const novel = (scope = seedScope) => fogHarbor(scope.projectId, scope.volumeId, scope.tenantId);
 export type Chapter = ReturnType<typeof novel>[number];
+export function belongsTo(s: Chapter, scope: HarborScope) {
+  return (
+    s.projectId === scope.projectId &&
+    s.volumeId === scope.volumeId &&
+    s.chapterId === harborChapterId(scope, s.chapterNumber)
+  );
+}
+// 整书审核与评分共用同一边界。切片可以取材，不能把同步裁短的正文和候选当成完整样书。
+export function completeBook(book: readonly Chapter[], scope: HarborScope) {
+  if (book.length !== 120) return false;
+  const ids = new Set<string>();
+  for (let i = 0; i < book.length; i++) {
+    const s = book[i];
+    if (s?.chapterNumber !== i + 1 || !belongsTo(s, scope) || ids.has(s.chapterId)) return false;
+    ids.add(s.chapterId);
+  }
+  return true;
+}
 const atom = z.string().trim().min(1).max(160);
 const candidate = z.strictObject({
   paragraph: z.number().int().positive(),
@@ -82,6 +100,10 @@ export function bind(source: Chapter, raw: unknown) {
   return { sourceHash: digest(source), candidateHash: digest([source, data]), data, edges };
 }
 export type Extraction = ReturnType<typeof bind>;
+// 来源摘要只证明稿件。直接接收已绑定候选的入口还要重建关系和原文锚点。
+export function matchesExtraction(source: Chapter, row: Extraction) {
+  return row.sourceHash === digest(source) && isDeepStrictEqual(row, bind(source, row.data));
+}
 export function batch(sources: readonly Chapter[], output: string) {
   const { chapters } = z
     .strictObject({ chapters: z.array(chapter).length(sources.length) })
