@@ -406,7 +406,7 @@ function coldController(fault: string) {
   if (fault === "halted-stage") {
     // 固定服务真实的停用位。清单签回后中止驱动，停用后不能再用普通快照代签回读。
     const drivers = writerDrivers(
-      { ...host, drain: vi.fn(), removed: vi.fn() },
+      { ...host, drain: vi.fn(), removed: vi.fn(), awaitCompletion: vi.fn().mockResolvedValue(undefined) },
       {
         signal,
         pins: { gate: "gate", hostKey: "host" },
@@ -892,6 +892,165 @@ it("开批前显示已核验的容量预警，保留原批准流程", { timeout:
     expect(warning).toHaveBeenCalledTimes(1);
   } finally {
     warning.mockRestore();
+  }
+});
+
+it.each(["open", "reserve", "retire", "collect", "query"] as const)(
+  "写作机 %s 回件已到但末次核签过期，控制端不能凭旧证据推进",
+  { timeout: 30000 },
+  async (action) => {
+    const f = coldController("complete");
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    const exchange = site.writer.exchange.bind(site.writer);
+    const original = site.policy.bind(site);
+    let elapsed = 0;
+    let reads = 0;
+    let delivered = false;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    site.writer.exchange = async (...args) => {
+      const result = await exchange(...args);
+      if (f.log.at(-1) === action) delivered = true;
+      return result;
+    };
+    site.policy = () => {
+      // 首次读取用于检查入帧，第二次使用当前许可核实响应中的签名。
+      if (delivered && ++reads === 2) {
+        elapsed += 31000;
+        f.monitor.elapsedMs += 31000;
+      }
+      return original();
+    };
+    try {
+      await expect(runControllerRound(site)).rejects.not.toThrow("停机未核实");
+      expect(elapsed).toBe(31000);
+      expect(f.reopen().inspect()).toMatchObject({ completed: 0, pending: { run } });
+      expect(f.log.filter((stage) => stage === action)).toHaveLength(1);
+      if (action === "query") {
+        // 远端已结算，只可用原号核实，不能发停机或再次执行。
+        expect(f.log).not.toContain("stop");
+        expect(f.ledger.status().pendingRun).toBeNull();
+        const cursor = f.log.length;
+        expect(await confirmRound(f.dispatch(f.reopen()))).toBe(true);
+        expect(f.log.slice(cursor)).toEqual(["query", "snapshot"]);
+        expect(f.reopen().inspect().completed).toBe(1);
+      } else {
+        expect(f.log.filter((stage) => stage === "stop")).toHaveLength(1);
+        expect(f.log).not.toContain("finish");
+        expect(f.log).not.toContain(
+          { open: "reserve", reserve: "stage", retire: "collect", collect: "windows-clean" }[action]
+        );
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  }
+);
+
+it.each(["stage", "collect"] as const)(
+  "桌面 %s 末次核验后回执迟到，控制端停机并保留原号",
+  { timeout: 30000 },
+  async (action) => {
+    const f = coldController("complete");
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    // 回件已由对端合法签发。模拟最后一次核对后的传送阻塞，定时器还没机会通知。
+    async function late<T>(reply: Promise<T>) {
+      const signed = await reply;
+      elapsed += 30000;
+      f.monitor.elapsedMs += 30000;
+      return signed;
+    }
+    const desktop = site.desktop;
+    const stage = desktop.stage.bind(desktop),
+      collect = desktop.collect.bind(desktop);
+    if (action === "stage") desktop.stage = (...args) => late(stage(...args));
+    else desktop.collect = (...args) => late(collect(...args));
+    try {
+      await expect(runControllerRound(site)).rejects.not.toThrow("停机未核实");
+      expect(elapsed).toBe(30000);
+      expect(f.log.filter((s) => s === "stop")).toHaveLength(1);
+      expect(f.log).not.toContain(action === "stage" ? "start" : "finish");
+      expect(existsSync(f.receiptPath("finish"))).toBe(false);
+      expect(f.reopen().inspect()).toMatchObject({ stop: "unknown", completed: 0, pending: { run } });
+      expect(f.ledger.status()).toMatchObject({ stopped: "manual", rounds: 1, pendingRun: run });
+      expect(f.trace.filter((s) => s === "release")).toHaveLength(action === "stage" ? 0 : 1);
+    } finally {
+      clock.mockRestore();
+    }
+  }
+);
+
+it.each(["stage", "collect"] as const)(
+  "桌面 %s 无响应时传递超时取消并等待监听者退出",
+  { timeout: 30000 },
+  async (action) => {
+    const f = coldController("complete");
+    await f.init();
+    const site = f.dispatch(f.reopen());
+    const deadlines: AbortController[] = [];
+    const timer = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const cutoff = new AbortController();
+      if (ms <= 30000) deadlines.push(cutoff);
+      return cutoff.signal;
+    });
+    let interrupted = false,
+      stopping = false,
+      returned = false;
+    async function lost(signal: AbortSignal): Promise<never> {
+      // 仅触发目前已建立的超时信号，父任务仍健康，后续停机核实使用独立窗口。
+      for (const limit of deadlines.splice(0)) limit.abort();
+      interrupted = signal.aborted;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      stopping = f.log.includes("stop");
+      returned = true;
+      throw Error("desktop disconnected");
+    }
+    site.desktop[action] = (_, signal) => lost(signal);
+    try {
+      await expect(runControllerRound(site)).rejects.not.toThrow("停机未核实");
+      expect({ interrupted, stopping, returned }).toEqual({
+        interrupted: true,
+        stopping: true,
+        returned: true
+      });
+      expect(f.log.filter((s) => s === "stop")).toHaveLength(1);
+      expect(f.log).not.toContain(action === "stage" ? "start" : "finish");
+      expect(existsSync(f.receiptPath("finish"))).toBe(false);
+      expect(f.ledger.status()).toMatchObject({ stopped: "manual", rounds: 1, pendingRun: run });
+    } finally {
+      timer.mockRestore();
+    }
+  }
+);
+
+it("控制端在桌面启动就绪后允许业务超过五分钟再完成", { timeout: 30000 }, async () => {
+  const f = coldController("complete");
+  await f.init();
+  const site = f.dispatch(f.reopen());
+  const start = site.desktop.start.bind(site.desktop);
+  let elapsed = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  site.desktop.start = async (...args) => {
+    const started = await start(...args);
+    // 让并发启动的写作端先交付就绪回执，后续业务仍按原号探活。
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 2; i++) {
+      elapsed += 180000;
+      f.monitor.elapsedMs += 180000;
+      site.queue.inspect();
+    }
+    return started;
+  };
+  try {
+    expect(await runControllerRound(site)).toBe(true);
+    expect(elapsed).toBe(360000);
+    expect(f.reopen().inspect()).toMatchObject({ stop: null, completed: 1 });
+    expect(f.trace).toEqual(["prepare", "launch", "freeze", "remove", "remove", "archive", "release"]);
+  } finally {
+    clock.mockRestore();
   }
 });
 

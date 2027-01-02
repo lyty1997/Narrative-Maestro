@@ -6,17 +6,12 @@
 import type { KeyObject } from "node:crypto";
 import { guard } from "./lab.ts";
 import { checkDesktop, type DesktopProbe } from "./desktop-preflight.ts";
-import {
-  candidateId,
-  verifyLabOperation,
-  verifyLabReceipt,
-  type LabPolicy,
-  type SignedLabRecord
-} from "./lab-admission.ts";
+import { verifyLabOperation, type LabPolicy, type SignedLabRecord } from "./lab-admission.ts";
 import type { SoakQueue } from "./lab-controller.ts";
 import { verifiedCleanup, type CleanupEvidence } from "./lab-soak.ts";
 import { controllerWriter, type WriterLink, type DesktopChallenge } from "./controller-writer.ts";
 import type { WritePermit } from "./managed-service-wire-precommit.ts";
+import { wireBudget } from "./managed-service-wire-io.ts";
 import { whileActive } from "./managed-service-pipe-io.ts";
 import type { stageDesktop } from "./managed-desktop.ts";
 import type { collectManagedTasks, startManagedTasks } from "./managed-dispatch.ts";
@@ -215,20 +210,16 @@ export async function runControllerRound(site: Dispatch) {
       const prepared = { reserve, stage, reserved };
       const staged = await writer.interactive(stage, queue, key);
       pending(true);
-      const desktop = await writer.desktop(stage, queue, key, (confirm) =>
-        trackDesktop(site.desktop.stage(structuredClone(prepared), signal, confirm))
+      const desktop = await writer.desktop(stage, queue, key, (confirm, active) =>
+        trackDesktop(site.desktop.stage(structuredClone(prepared), active, confirm))
       );
-      const local = pending(true);
-      const op = verifyLabOperation(local, stage);
-      const proof = verifyLabReceipt(local, "desktop", desktop, op);
-      guard(proof.result === "done" && proof.evidence === candidateId(op.claim));
       pending(true);
       await Promise.all([
         writer.interactive(start, queue, key, { stage, desktop }),
         (async () => {
           pending(true);
-          const started = await writer.desktop(start, queue, key, (confirm) =>
-            trackDesktop(site.desktop.start(structuredClone({ ...prepared, start, staged }), signal, confirm))
+          const started = await writer.desktop(start, queue, key, (confirm, active) =>
+            trackDesktop(site.desktop.start(structuredClone({ ...prepared, start, staged }), active, confirm))
           );
           guard(Object.is(started, true));
         })()
@@ -239,17 +230,21 @@ export async function runControllerRound(site: Dispatch) {
       pending(true);
       const origin = await writer.collect(collect);
       pending(true);
+      // 与写作机的回收请求一样，控制端和桌面监听者共用本次回收时限。
+      // 先核实双端凭证和剩余时间，迟到的答复不得存作可结算的证据。
+      const cleanup = wireBudget(signal).normal;
       const client = await whileActive(
-        signal,
+        cleanup.signal,
         trackDesktop(
           site.desktop.collect(
             structuredClone({ ...prepared, start, retire, retired, collect, writer: origin }),
-            signal
+            cleanup.signal
           )
         )
       );
       const evidence = { writer: origin, desktop: client };
       verifiedCleanup(pending(true), collect, evidence);
+      cleanup.check();
       receipts.save(evidence, checkpoint);
       settlement = receipts.read(checkpoint);
       pending(true);
